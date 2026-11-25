@@ -126,6 +126,23 @@ async fn update_settings_inner(
     Ok(ApiResponse::success_with_raw("Docker daemon settings applied", settings).into_response())
 }
 
+/// 读取已启用的代理；与设置应用过程互斥，避免使用尚未生效或正在回滚的配置。
+pub(super) async fn active_proxy() -> ApiResult<Option<String>> {
+    let _guard = DAEMON_SETTINGS_LOCK.lock().await;
+    read_active_proxy(Path::new(DOCKER_DAEMON_CONFIG_PATH)).await
+}
+
+/// 从配置文件读取代理，不使用仅供界面回显的历史地址。
+async fn read_active_proxy(path: &Path) -> ApiResult<Option<String>> {
+    let config = read_daemon_config(path).await?;
+    let (_, proxy) = extract_daemon_settings(&config)?;
+    if proxy.is_empty() {
+        return Ok(None);
+    }
+    validate_proxy_url(&proxy)?;
+    Ok(Some(proxy))
+}
+
 async fn read_daemon_config(path: &Path) -> ApiResult<Value> {
     let content = read_optional_file(path).await?;
     parse_daemon_config(content.as_deref())
@@ -405,11 +422,38 @@ fn format_result(result: Result<(), String>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::read_active_proxy;
     use super::{
         DockerDaemonSettings, extract_daemon_settings, merge_settings,
         normalize_and_validate_settings,
     };
     use serde_json::json;
+
+    /// 验证文件缺失、开关变更及错误配置都直接反映到代理读取结果。
+    #[tokio::test]
+    async fn active_proxy_tracks_config_changes() {
+        let path = std::env::temp_dir().join(format!("docker-proxy-{}.json", uuid::Uuid::new_v4()));
+        assert_eq!(read_active_proxy(&path).await.unwrap(), None);
+        tokio::fs::write(
+            &path,
+            br#"{"proxies":{"https-proxy":"http://user:pass@127.0.0.1:7890"}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_active_proxy(&path).await.unwrap().as_deref(),
+            Some("http://user:pass@127.0.0.1:7890")
+        );
+        tokio::fs::write(&path, b"{}").await.unwrap();
+        assert_eq!(read_active_proxy(&path).await.unwrap(), None);
+        tokio::fs::write(&path, br#"{"proxies":{"https-proxy":"invalid"}}"#)
+            .await
+            .unwrap();
+        assert!(read_active_proxy(&path).await.is_err());
+        tokio::fs::write(&path, b"invalid json").await.unwrap();
+        assert!(read_active_proxy(&path).await.is_err());
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 
     #[test]
     fn merge_settings_preserves_unmanaged_fields() {

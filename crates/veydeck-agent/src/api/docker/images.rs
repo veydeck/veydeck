@@ -1,6 +1,7 @@
 //! Docker 镜像 API：镜像列表与管理操作。
 
 use crate::api::docker::context::DockerOperationContext;
+use crate::api::docker::daemon_settings;
 use crate::models::docker;
 use crate::state::AppState;
 use crate::types::{AgentError, ApiError, ApiResponse, ApiResult};
@@ -29,6 +30,7 @@ use std::sync::{
     Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio_util::codec::{BytesCodec, FramedRead};
@@ -478,7 +480,8 @@ pub async fn search_images(Json(payload): Json<ImageSearchRequest>) -> ApiResult
 
     let page = payload.page.unwrap_or(1).max(1);
     let page_size = clamp_page_size(payload.page_size);
-    let response = reqwest::Client::new()
+    let response = docker_hub_client()
+        .await?
         .get(DOCKER_HUB_SEARCH_URL)
         .query(&[
             ("query", keyword.to_string()),
@@ -487,9 +490,7 @@ pub async fn search_images(Json(payload): Json<ImageSearchRequest>) -> ApiResult
         ])
         .send()
         .await
-        .map_err(|err| {
-            AgentError::DockerOperation(format!("failed to search Docker Hub images: {err}"))
-        })?;
+        .map_err(|err| docker_hub_request_error("search Docker Hub images", &err))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -599,16 +600,52 @@ pub async fn resolve_image(Json(payload): Json<ResolveRequest>) -> ApiResult<Res
     .into_response())
 }
 
+/// 根据当前节点的 Docker 代理设置创建查询客户端。
+async fn docker_hub_client() -> ApiResult<reqwest::Client> {
+    build_docker_hub_client(daemon_settings::active_proxy().await?.as_deref()).map_err(Into::into)
+}
+
+/// 显式禁用环境变量代理，使查询行为遵循 Docker 应用的代理开关。
+fn build_docker_hub_client(proxy: Option<&str>) -> Result<reqwest::Client, AgentError> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    if let Some(address) = proxy {
+        let proxy = reqwest::Proxy::all(address).map_err(|_| {
+            AgentError::DockerOperation("invalid Docker Hub proxy configuration".to_string())
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|_| {
+        AgentError::DockerOperation("failed to build Docker Hub HTTP client".to_string())
+    })
+}
+
+/// 仅返回安全的错误类别，避免底层连接错误携带代理凭据。
+fn docker_hub_request_error(operation: &str, error: &reqwest::Error) -> AgentError {
+    let reason = if error.is_timeout() {
+        "request timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else {
+        "request failed"
+    };
+    AgentError::DockerOperation(format!("failed to {operation}: {reason}"))
+}
+
+/// 使用当前节点代理分页查询 Docker Hub 标签。
 async fn fetch_docker_hub_tags(
     image_ref: &DockerHubImageRef,
     page: u32,
     page_size: u32,
-) -> Result<DockerHubTagsResponse, AgentError> {
+) -> ApiResult<DockerHubTagsResponse> {
     let url = format!(
         "{}/{}/{}/tags",
         DOCKER_HUB_TAGS_URL, image_ref.namespace, image_ref.repository
     );
-    let response = reqwest::Client::new()
+    let response = docker_hub_client()
+        .await?
         .get(url)
         .query(&[
             ("page", page.to_string()),
@@ -616,22 +653,23 @@ async fn fetch_docker_hub_tags(
         ])
         .send()
         .await
-        .map_err(|err| {
-            AgentError::DockerOperation(format!("failed to query Docker Hub tags: {err}"))
-        })?;
+        .map_err(|err| docker_hub_request_error("query Docker Hub tags", &err))?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         return Err(AgentError::DockerOperation(format!(
             "Docker Hub tag query failed with status {status}: {body}"
-        )));
+        ))
+        .into());
     }
 
     response
         .json::<DockerHubTagsResponse>()
         .await
-        .map_err(|err| AgentError::DockerOperation(format!("failed to parse tag response: {err}")))
+        .map_err(|err| {
+            AgentError::DockerOperation(format!("failed to parse tag response: {err}")).into()
+        })
 }
 
 fn clamp_page_size(page_size: Option<u32>) -> u32 {
@@ -1411,6 +1449,167 @@ async fn load_image_inner(state: Arc<AppState>, mut multipart: Multipart) -> Api
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 接收单次 HTTP 请求并返回完整请求头，支持验证代理的 CONNECT 行为。
+    async fn mock_http_endpoint() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                loop {
+                    let byte = stream.read_u8().await.unwrap();
+                    headers.push(byte);
+                    assert!(headers.len() < 16384);
+                    if headers.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                String::from_utf8(headers).unwrap()
+            })
+            .await
+            .unwrap()
+        });
+        (address, task)
+    }
+
+    /// 无法解析的目标仍可通过显式代理访问，搜索和标签路径均保留分页参数。
+    #[tokio::test]
+    async fn docker_hub_queries_use_explicit_proxy() {
+        for path in [
+            "/v2/search/repositories/?query=nginx&page=2&page_size=10",
+            "/v2/repositories/library/nginx/tags?page=2&page_size=10",
+        ] {
+            let (proxy, request) = mock_http_endpoint().await;
+            let client = build_docker_hub_client(Some(&proxy)).unwrap();
+            let target = format!("http://docker-hub.invalid{path}");
+            assert!(
+                client
+                    .get(&target)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+            assert!(
+                request
+                    .await
+                    .unwrap()
+                    .starts_with(&format!("GET {target} HTTP/1.1\r\n"))
+            );
+        }
+    }
+
+    /// HTTPS 查询通过代理建立隧道，并携带配置中的代理认证信息。
+    #[tokio::test]
+    async fn docker_hub_https_uses_authenticated_connect() {
+        let (proxy, request) = mock_http_endpoint().await;
+        let proxy = proxy.replacen("http://", "http://user:secret@", 1);
+        let client = build_docker_hub_client(Some(&proxy)).unwrap();
+        // 模拟代理不转发 TLS；只验证隧道请求，不连接真实 Docker Hub。
+        assert!(client.get(DOCKER_HUB_SEARCH_URL).send().await.is_err());
+        let headers = request.await.unwrap();
+        assert!(headers.starts_with("CONNECT hub.docker.com:443 HTTP/1.1\r\n"));
+        assert!(
+            headers
+                .to_lowercase()
+                .contains("proxy-authorization: basic dxnlcjpzzwnyzxq=")
+        );
+    }
+
+    /// 代理不可达时不能绕过代理访问可用目标，错误不包含凭据。
+    #[tokio::test]
+    async fn docker_hub_proxy_failure_does_not_fall_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unavailable = listener.local_addr().unwrap();
+        drop(listener);
+        let (target, request) = mock_http_endpoint().await;
+        let client =
+            build_docker_hub_client(Some(&format!("http://user:secret@{unavailable}"))).unwrap();
+        let error = client.get(target).send().await.unwrap_err();
+        let message = docker_hub_request_error("search Docker Hub images", &error).to_string();
+        assert!(message.contains("connection failed"));
+        assert!(!message.contains("secret"));
+        assert!(!request.is_finished());
+        request.abort();
+    }
+
+    /// 在独立子进程中验证环境变量代理和绕过规则不会覆盖应用开关。
+    #[tokio::test]
+    async fn docker_hub_proxy_ignores_environment() {
+        const CHILD: &str = "VEYDECK_DOCKER_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::docker::images::tests::docker_hub_proxy_ignores_environment",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", "http://127.0.0.1:1")
+                .env("HTTPS_PROXY", "http://127.0.0.1:1")
+                .env("ALL_PROXY", "http://127.0.0.1:1")
+                .env("http_proxy", "http://127.0.0.1:1")
+                .env("https_proxy", "http://127.0.0.1:1")
+                .env("all_proxy", "http://127.0.0.1:1")
+                .env("NO_PROXY", "docker-hub.invalid")
+                .env("no_proxy", "docker-hub.invalid")
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (target, request) = mock_http_endpoint().await;
+        assert!(
+            build_docker_hub_client(None)
+                .unwrap()
+                .get(target)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(request.await.unwrap().starts_with("GET / HTTP/1.1"));
+        docker_hub_queries_use_explicit_proxy_inner().await;
+    }
+
+    /// 验证显式代理不受环境变量 NO_PROXY 绕过。
+    async fn docker_hub_queries_use_explicit_proxy_inner() {
+        let (proxy, request) = mock_http_endpoint().await;
+        let target = "http://docker-hub.invalid/v2/search/repositories/";
+        assert!(
+            build_docker_hub_client(Some(&proxy))
+                .unwrap()
+                .get(target)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            request
+                .await
+                .unwrap()
+                .starts_with(&format!("GET {target} HTTP/1.1"))
+        );
+    }
 
     fn image(id: &str, tags: &[&str], size: i64, containers: i64) -> ImageSummary {
         ImageSummary {
