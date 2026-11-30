@@ -95,7 +95,7 @@ export const useFileBrowserStore = defineStore('file-browser', () => {
     clipboardGeneration?: string,
   ) {
     const generation = session
-    const reason = validateFileAction(source.nodeId, targetNode, source.entries, directory)
+    const reason = validateFileAction(source.nodeId, targetNode, source.entries, directory, mode)
     if (reason) fail(reason)
     if (
       source.entries.some(

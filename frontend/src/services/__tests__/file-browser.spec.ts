@@ -16,6 +16,9 @@ describe('file browser rules', () => {
     const files = [entry('folder', 'directory')]
     expect(validateFileAction('a', 'b', files, '/target')).toBe('differentNode')
     expect(validateFileAction('a', 'a', files, '/source')).toBe('invalidTarget')
+    expect(validateFileAction('a', 'a', files, '/source', 'copy')).toBeUndefined()
+    expect(validateFileAction('a', 'a', files, '/source/folder', 'copy')).toBe('invalidTarget')
+    expect(validateFileAction('a', 'a', files, '/source/folder/sub', 'copy')).toBe('invalidTarget')
     expect(validateFileAction('a', 'a', files, '/source/folder/sub')).toBe('invalidTarget')
     expect(validateFileAction('a', 'a', files, '/source/folder-other')).toBeUndefined()
     expect(

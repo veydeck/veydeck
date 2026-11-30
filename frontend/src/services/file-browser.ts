@@ -28,6 +28,7 @@ export function validateFileAction(
   targetNode: string,
   entries: FsEntry[],
   directory: string,
+  mode: 'copy' | 'move' = 'move',
 ): string | undefined {
   if (sourceNode !== targetNode) return 'differentNode'
   if (!entries.length) return 'emptySelection'
@@ -37,7 +38,7 @@ export function validateFileAction(
     entries.some((entry) => {
       const destination = fileTarget(target, entry.name)
       return (
-        destination === entry.path ||
+        (mode === 'move' && destination === entry.path) ||
         (entry.kind === 'directory' &&
           (target === entry.path || target.startsWith(entry.path + '/')))
       )

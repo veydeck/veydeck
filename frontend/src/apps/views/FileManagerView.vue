@@ -572,7 +572,13 @@ function dragOver(event: DragEvent, entry?: FsEntry, targetDirectory?: string) {
     (entry ? entry.capabilities.canCreateChild : targetDirectory ? true : canCreate.value) &&
     (internal
       ? !!browser.drag &&
-        !validateFileAction(browser.drag.nodeId, nodeId.value, browser.drag.entries, target)
+        !validateFileAction(
+          browser.drag.nodeId,
+          nodeId.value,
+          browser.drag.entries,
+          target,
+          event.ctrlKey ? 'copy' : 'move',
+        )
       : files)
   dropPath.value = allowed ? target : undefined
   dropDescription.value = allowed

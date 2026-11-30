@@ -73,6 +73,38 @@ pub async fn initialize(pool: &DbPool) -> ApiResult<()> {
     Ok(())
 }
 
+/// 为原位置复制选择保留扩展名且未被占用的副本路径。
+async fn copy_destination(source: &Path) -> ApiResult<PathBuf> {
+    let metadata = tokio::fs::symlink_metadata(source).await?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| ApiError::validation("source has no name"))?;
+    let (stem, extension) = if metadata.is_file() {
+        (source.file_stem().unwrap_or(name), source.extension())
+    } else {
+        (name, None)
+    };
+    for index in 1_u64.. {
+        let mut candidate = stem.to_os_string();
+        candidate.push(if index == 1 {
+            " (copy)".to_string()
+        } else {
+            format!(" (copy {index})")
+        });
+        if let Some(extension) = extension {
+            candidate.push(".");
+            candidate.push(extension);
+        }
+        let path = source.with_file_name(candidate);
+        match tokio::fs::symlink_metadata(&path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    unreachable!()
+}
+
 /// 校验并创建幂等后台任务，然后立即调度执行。
 pub async fn create(
     pool: &DbPool,
@@ -94,7 +126,7 @@ pub async fn create(
     let mut normalized = Vec::with_capacity(request.items.len());
     for (ordinal, item) in request.items.iter().enumerate() {
         let source = normalize_absolute_path(&item.path)?;
-        let target = item
+        let mut target = item
             .target_path
             .as_deref()
             .map(normalize_absolute_path)
@@ -104,6 +136,9 @@ pub async fn create(
                     directory.join(source.file_name().unwrap_or(source.as_os_str()))
                 })
             });
+        if request.operation == FileOperation::Copy && target.as_ref() == Some(&source) {
+            target = Some(copy_destination(&source).await?);
+        }
         if target
             .as_ref()
             .is_some_and(|target| target == &source || target.starts_with(&source))
@@ -1225,6 +1260,31 @@ mod tests {
         panic!("file task did not reach a terminal state");
     }
 
+    /// 验证文件扩展名、连续副本和带点目录的命名。
+    #[tokio::test]
+    async fn same_directory_copy_names_preserve_extensions() {
+        let root = TestDirectory::new("copy-names").await;
+        let source = root.0.join("report.txt");
+        tokio::fs::write(&source, "original").await.unwrap();
+        assert_eq!(
+            copy_destination(&source).await.unwrap(),
+            root.0.join("report (copy).txt")
+        );
+        tokio::fs::write(root.0.join("report (copy).txt"), "existing")
+            .await
+            .unwrap();
+        assert_eq!(
+            copy_destination(&source).await.unwrap(),
+            root.0.join("report (copy 2).txt")
+        );
+        let directory = root.0.join("folder.data");
+        tokio::fs::create_dir(&directory).await.unwrap();
+        assert_eq!(
+            copy_destination(&directory).await.unwrap(),
+            root.0.join("folder.data (copy)")
+        );
+    }
+
     #[test]
     fn overlapping_paths_include_descendants() {
         assert!(paths_overlap(Path::new("/tmp/a"), Path::new("/tmp/a/b")));
@@ -1246,6 +1306,53 @@ mod tests {
             },
         ];
         assert!(ensure_no_internal_overlap(&items).is_err());
+    }
+
+    /// 原位置复制任务必须生成完整副本并保留原始内容。
+    #[tokio::test]
+    async fn same_directory_copy_tasks_create_file_and_directory_duplicates() {
+        let pool = crate::test_support::setup_test_db().await;
+        let root = TestDirectory::new("same-directory").await;
+        let directory = root.0.join("folder");
+        tokio::fs::create_dir(&directory).await.unwrap();
+        tokio::fs::write(directory.join("child.txt"), b"content")
+            .await
+            .unwrap();
+        let file = root.0.join("report.txt");
+        tokio::fs::write(&file, b"content").await.unwrap();
+        for source in [&file, &directory] {
+            let task = create(
+                &pool,
+                "local",
+                actor(),
+                CreateFileOperationTaskRequest {
+                    operation: FileOperation::Copy,
+                    items: vec![FileOperationItemRequest {
+                        path: source.to_string_lossy().into_owned(),
+                        expected_revision: None,
+                        target_path: Some(source.to_string_lossy().into_owned()),
+                    }],
+                    target_directory: None,
+                    recursive: true,
+                    overwrite: false,
+                    idempotency_key: Uuid::now_v7().to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                wait_for_terminal(&pool, &task.task_id).await.status,
+                FileTaskStatus::Succeeded
+            );
+        }
+        for path in [
+            &file,
+            &directory.join("child.txt"),
+            &root.0.join("report (copy).txt"),
+            &root.0.join("folder (copy)/child.txt"),
+        ] {
+            assert_eq!(tokio::fs::read(path).await.unwrap(), b"content");
+        }
     }
 
     #[tokio::test]
