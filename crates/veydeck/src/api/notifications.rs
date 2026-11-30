@@ -104,40 +104,66 @@ async fn query_notifications(
     Json(query): Json<NotificationQuery>,
 ) -> ApiResult<Response> {
     validate_query(&query)?;
-    let offset = i64::from(query.page - 1) * i64::from(query.page_size);
+    let result = query_notification_batch(&state.metadata_db, admin.id, &query).await?;
+    Ok(ApiResponse::success_with_raw("Notifications loaded", Some(result)).into_response())
+}
 
-    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM user_notifications");
-    push_query_filters(&mut count, admin.id, &query);
-    let total = count
-        .build_query_scalar::<i64>()
-        .fetch_one(&state.metadata_db)
-        .await?;
-
+/// 使用时间与 ID 组成稳定游标，读取下一批并预取一条判断是否结束。
+async fn query_notification_batch(
+    pool: &DbPool,
+    recipient_user_id: i64,
+    query: &NotificationQuery,
+) -> ApiResult<NotificationPage> {
+    let cursor = decode_notification_cursor(query.cursor.as_deref())?;
     let mut select = QueryBuilder::<Sqlite>::new("SELECT * FROM user_notifications");
-    push_query_filters(&mut select, admin.id, &query);
+    push_query_filters(&mut select, recipient_user_id, query);
+    if let Some((created_at, notification_id)) = &cursor {
+        select
+            .push(" AND (created_at, notification_id) < (")
+            .push_bind(created_at)
+            .push(", ")
+            .push_bind(notification_id)
+            .push(")");
+    }
     select
         .push(" ORDER BY created_at DESC, notification_id DESC LIMIT ")
-        .push_bind(i64::from(query.page_size))
-        .push(" OFFSET ")
-        .push_bind(offset);
-    let items = select
+        .push_bind(i64::from(query.page_size) + 1);
+    let mut rows = select
         .build_query_as::<NotificationRow>()
-        .fetch_all(&state.metadata_db)
-        .await?
+        .fetch_all(pool)
+        .await?;
+    let has_more = rows.len() > query.page_size as usize;
+    rows.truncate(query.page_size as usize);
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|row| serde_json::to_string(&(&row.created_at, &row.notification_id)))
+            .transpose()
+            .map_err(|_| ApiError::internal("failed to encode notification cursor"))?
+    } else {
+        None
+    };
+    let items = rows
         .into_iter()
         .map(NotificationRow::into_summary)
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(NotificationPage { next_cursor, items })
+}
 
-    Ok(ApiResponse::success_with_raw(
-        "Notifications loaded",
-        Some(NotificationPage {
-            total,
-            page: query.page,
-            page_size: query.page_size,
-            items,
-        }),
-    )
-    .into_response())
+/// 校验游标结构和时间格式；游标不承载用户身份或授权信息。
+fn decode_notification_cursor(cursor: Option<&str>) -> ApiResult<Option<(String, String)>> {
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    if cursor.len() > 512 {
+        return Err(invalid_query("invalid notification cursor"));
+    }
+    let (created_at, notification_id): (String, String) =
+        serde_json::from_str(cursor).map_err(|_| invalid_query("invalid notification cursor"))?;
+    parse_optional_time(Some(&created_at), "invalid notification cursor")?;
+    if created_at.is_empty() || notification_id.is_empty() || notification_id.len() > 128 {
+        return Err(invalid_query("invalid notification cursor"));
+    }
+    Ok(Some((created_at, notification_id)))
 }
 
 /// 查询当前用户未归档通知的未读摘要。
@@ -512,9 +538,10 @@ fn notification_action(
 }
 
 fn validate_query(query: &NotificationQuery) -> Result<(), ApiError> {
-    if query.page == 0 || !matches!(query.page_size, 20 | 50 | 100) {
+    if !matches!(query.page_size, 20 | 50 | 100) {
         return Err(invalid_query("invalid notification pagination"));
     }
+    decode_notification_cursor(query.cursor.as_deref())?;
     for count in [
         query.categories.as_ref().map_or(0, Vec::len),
         query.attention_levels.as_ref().map_or(0, Vec::len),
@@ -731,7 +758,7 @@ mod tests {
 
     fn query() -> NotificationQuery {
         NotificationQuery {
-            page: 1,
+            cursor: None,
             page_size: 20,
             archive_scope: NotificationArchiveScope::Active,
             read_filter: NotificationReadFilter::All,
@@ -799,6 +826,74 @@ mod tests {
         value.created_from = Some("2026-07-18T10:00:00Z".to_string());
         value.created_to = Some("2026-07-18T09:00:00Z".to_string());
         assert!(validate_query(&value).is_err());
+    }
+
+    #[test]
+    fn query_rejects_invalid_cursors() {
+        for cursor in [
+            "",
+            "broken",
+            r#"["invalid", "id"]"#,
+            r#"["2026-07-18T00:00:00Z", ""]"#,
+        ] {
+            let mut value = query();
+            value.cursor = Some(cursor.to_string());
+            assert!(validate_query(&value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_batches_survive_insertions_and_archiving_at_equal_timestamps() {
+        let pool = crate::test_support::setup_test_db().await;
+        seed_user(&pool, 1).await;
+        seed_user(&pool, 2).await;
+        let timestamp = "2026-07-18T00:00:00Z";
+        for index in 0..25 {
+            seed_notification(
+                &pool,
+                1,
+                &format!("n-{index:02}"),
+                timestamp,
+                "Script",
+                None,
+                None,
+            )
+            .await;
+        }
+        seed_notification(&pool, 2, "foreign", timestamp, "Other", None, None).await;
+        let mut value = query();
+        let first = query_notification_batch(&pool, 1, &value).await.unwrap();
+        assert_eq!(first.items.len(), 20);
+        assert_eq!(first.items.first().unwrap().notification_id, "n-24");
+        assert_eq!(first.items.last().unwrap().notification_id, "n-05");
+        value.cursor = first.next_cursor;
+        assert!(value.cursor.is_some());
+        set_notification_archive_state(&pool, 1, "n-05", true)
+            .await
+            .unwrap();
+        seed_notification(
+            &pool,
+            1,
+            "newest",
+            "2026-07-19T00:00:00Z",
+            "New",
+            None,
+            None,
+        )
+        .await;
+        let second = query_notification_batch(&pool, 1, &value).await.unwrap();
+        let ids: Vec<_> = second
+            .items
+            .iter()
+            .map(|item| item.notification_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["n-04", "n-03", "n-02", "n-01", "n-00"]);
+        assert!(second.next_cursor.is_none());
+        value.archive_scope = NotificationArchiveScope::Archived;
+        value.cursor = None;
+        let archived = query_notification_batch(&pool, 1, &value).await.unwrap();
+        assert_eq!(archived.items.len(), 1);
+        assert_eq!(archived.items[0].notification_id, "n-05");
     }
 
     #[tokio::test]

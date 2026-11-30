@@ -3,7 +3,8 @@ import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { notificationsApi } from '@/api/modules/notifications'
-import type { NotificationDetail, NotificationSummary } from '@/api/generated'
+import { useNotificationCenterStore } from '@/stores/notification-center'
+import type { NotificationDetail, NotificationSummary, NotificationPage } from '@/api/generated'
 import NotificationCenterView from '@/apps/views/NotificationCenterView.vue'
 import en from '@/locales/en'
 import zh from '@/locales/zh'
@@ -28,14 +29,14 @@ vi.mock('@/stores/window-manager', () => ({
   }),
 }))
 
-const response = (notificationId: string) => ({
+const response = (
+  notificationId: string,
+): { success: boolean; code: number; message: string; data: NotificationPage } => ({
   success: true,
   code: 200,
   message: '',
   data: {
-    total: 1,
-    page: 1,
-    pageSize: 20,
+    nextCursor: null,
     items: [
       {
         notificationId,
@@ -116,7 +117,7 @@ describe('NotificationCenterView', () => {
     wrapper.unmount()
   })
 
-  it('使用表格当前页全选并通过选择栏清除选择', async () => {
+  it('使用表格已加载通知全选并通过选择栏清除选择', async () => {
     vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(response('selectable'))
     const wrapper = mountView()
     await flushPromises()
@@ -139,6 +140,110 @@ describe('NotificationCenterView', () => {
     expect(wrapper.find('[data-ui="selection-bar"]').exists()).toBe(false)
     expect(wrapper.get('[data-ui="table-row-selection"] input').element.checked).toBe(false)
     expect(wrapper.findAll('tbody .vl-table-row.is-selected')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('滚动接近底部时追加通知并沿用已应用条件，保留选择', async () => {
+    const first = response('first')
+    first.data.nextCursor = 'cursor-1'
+    vi.mocked(notificationsApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(response('second'))
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-ui="table-select-all"] input').setValue(true)
+    await wrapper.get('#notification-keyword').setValue('unsubmitted')
+    const viewport = wrapper.get('.vl-table-wrapper')
+    Object.defineProperties(viewport.element, {
+      clientHeight: { value: 300, configurable: true },
+      scrollHeight: { value: 600, configurable: true },
+      scrollTop: { value: 250, configurable: true },
+    })
+    await viewport.trigger('scroll')
+    await flushPromises()
+    expect(vi.mocked(notificationsApi.query).mock.calls[1]?.[0]).toMatchObject({
+      cursor: 'cursor-1',
+    })
+    expect(vi.mocked(notificationsApi.query).mock.calls[1]?.[0].keyword).toBeUndefined()
+    expect(wrapper.text()).toContain('first')
+    expect(wrapper.text()).toContain('second')
+    expect(wrapper.get('[data-ui="selection-bar"] .vl-selection-count').text()).toBe('1')
+    expect(wrapper.find('[data-slot="load-more"]').exists()).toBe(false)
+    expect(wrapper.find('[data-slot="pagination"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('追加失败保留列表与游标，重试后搜索从头加载', async () => {
+    const first = response('first')
+    first.data.nextCursor = 'cursor-1'
+    vi.mocked(notificationsApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce(response('second'))
+      .mockResolvedValueOnce(response('filtered'))
+    const wrapper = mountView()
+    await flushPromises()
+    void (wrapper.vm as unknown as { loadMore: () => void }).loadMore()
+    await flushPromises()
+    expect(wrapper.text()).toContain('first')
+    await wrapper.get('[data-ui="retry-load-more"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(notificationsApi.query).mock.calls[2]?.[0].cursor).toBe('cursor-1')
+    await wrapper.get('#notification-keyword').setValue('filter')
+    await wrapper.get('[data-ui="search-notifications"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(notificationsApi.query).mock.calls[3]?.[0]).toMatchObject({
+      keyword: 'filter',
+    })
+    expect(vi.mocked(notificationsApi.query).mock.calls[3]?.[0].cursor).toBeUndefined()
+    expect(wrapper.text()).not.toContain('second')
+    expect(wrapper.text()).toContain('filtered')
+    wrapper.unmount()
+  })
+
+  it('新搜索取消正在追加的请求并忽略旧批次结果', async () => {
+    const first = response('first')
+    first.data.nextCursor = 'cursor-1'
+    const pending = deferred<ReturnType<typeof response>>()
+    vi.mocked(notificationsApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(response('filtered'))
+    const wrapper = mountView()
+    await flushPromises()
+    void (wrapper.vm as unknown as { loadMore: () => void }).loadMore()
+    await wrapper.get('#notification-keyword').setValue('new-filter')
+    await wrapper.get('[data-ui="search-notifications"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(notificationsApi.query).mock.calls[1]?.[1]?.aborted).toBe(true)
+    pending.resolve(response('stale-batch'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('filtered')
+    expect(wrapper.text()).not.toContain('stale-batch')
+    wrapper.unmount()
+  })
+
+  it('通知变化仅提示刷新，点击后重新加载已应用条件', async () => {
+    vi.mocked(notificationsApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(response('first'))
+      .mockResolvedValueOnce(response('updated'))
+    const wrapper = mountView()
+    await flushPromises()
+    const store = useNotificationCenterStore()
+    store.version = 'version-1'
+    await flushPromises()
+    store.version = 'version-2'
+    await flushPromises()
+    expect(vi.mocked(notificationsApi.query)).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('first')
+    await wrapper.get('[data-ui="notification-updates"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('updated')
+    expect(wrapper.find('[data-ui="notification-updates"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -170,7 +275,7 @@ describe('NotificationCenterView', () => {
         success: true,
         code: 200,
         message: '',
-        data: { total: 1, page: 1, pageSize: 20, items: [notification] },
+        data: { nextCursor: null, items: [notification] },
       })
     vi.mocked(notificationsApi.detail).mockResolvedValue({
       success: true,

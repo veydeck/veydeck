@@ -1696,10 +1696,12 @@ const en = {
       },
     },
     notificationCenter: {
+      updatesAvailable: 'Notifications updated. Click to refresh',
+      loadingMore: 'Loading more notifications…',
+      loadMoreFailed: 'Failed to load more notifications',
       appName: 'Notification Center',
       searchPlaceholder: 'Search notifications, sources, or targets',
       refresh: '@:common.refresh',
-      pageSize: 'Items per page',
       markAllRead: 'Mark All Read',
       archiveSelected: 'Archive Selected',
       restoreSelected: 'Restore Selected',
@@ -1722,7 +1724,7 @@ const en = {
         selected: 'Selected',
         summary: '{count} notifications selected',
         clear: 'Clear Selection',
-        all: 'Select all notifications on this page',
+        all: 'Select all loaded notifications',
         row: 'Select notification “{name}”',
       },
       filters: {

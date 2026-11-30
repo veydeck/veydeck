@@ -192,13 +192,13 @@ pub struct NotificationDetail {
     pub trace_id: String,
 }
 
-/// 通知分页查询。
+/// 通知游标查询。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "notification/", optional_fields)]
 pub struct NotificationQuery {
-    #[serde(default = "default_page")]
-    pub page: u32,
+    /// 上一批结果返回的续查游标。
+    pub cursor: Option<String>,
     #[serde(default = "default_page_size")]
     pub page_size: u32,
     #[serde(default = "default_archive_scope")]
@@ -214,14 +214,13 @@ pub struct NotificationQuery {
     pub keyword: Option<String>,
 }
 
-/// 通知分页结果。
+/// 通知批次结果。
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "notification/")]
 pub struct NotificationPage {
-    pub total: i64,
-    pub page: u32,
-    pub page_size: u32,
+    /// 存在后续结果时返回续查游标。
+    pub next_cursor: Option<String>,
     pub items: Vec<NotificationSummary>,
 }
 
@@ -258,10 +257,6 @@ pub struct NotificationArchiveStateRequest {
 pub struct NotificationBatchArchiveStateRequest {
     pub notification_ids: Vec<String>,
     pub archived: bool,
-}
-
-fn default_page() -> u32 {
-    1
 }
 
 fn default_page_size() -> u32 {

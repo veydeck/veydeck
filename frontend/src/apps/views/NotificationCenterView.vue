@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { localizeErrorSummary } from '@/api/error'
 import type {
@@ -9,6 +9,7 @@ import type {
   NotificationCode,
   NotificationDetail,
   NotificationReadFilter,
+  NotificationQuery,
   NotificationSummary,
   OperationModule,
 } from '@/api/generated'
@@ -29,7 +30,6 @@ import {
   VeyFormItem,
   VeyInput,
   VeyLoading,
-  VeyPagination,
   VeySelect,
   VeySelectionBar,
   VeyTable,
@@ -48,9 +48,12 @@ const toastStore = useToastStore()
 const centerStore = useNotificationCenterStore()
 const windowStore = useWindowManagerStore()
 
-const page = ref(1)
-const pageSize = ref(20)
-const total = ref(0)
+const nextCursor = ref<string | null>(null)
+const loadingMore = ref(false)
+const loadMoreError = ref<string>()
+const updatesAvailable = ref(false)
+const listShell = ref<HTMLElement>()
+let resizeObserver: ResizeObserver | undefined
 const items = ref<NotificationSummary[]>([])
 const archiveScope = ref<NotificationArchiveScope>('active')
 const readFilter = ref<NotificationReadFilter>('all')
@@ -91,7 +94,6 @@ let listController: AbortController | undefined
 let detailSequence = 0
 let detailController: AbortController | undefined
 
-const pageSizeOptions = [20, 50, 100].map((value) => ({ label: String(value), value }))
 const readOptions = computed(() => [
   { label: t('app.notificationCenter.filters.all'), value: 'all' },
   { label: t('app.notificationCenter.filters.unread'), value: 'unread' },
@@ -165,16 +167,15 @@ const tableColumns = computed<VeyTableColumn[]>(() => [
   },
 ])
 
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hasQueryFilters = computed(
   () =>
-    readFilter.value !== 'all' ||
-    category.value !== 'all' ||
-    attentionLevel.value !== 'all' ||
-    module.value !== 'all' ||
-    keyword.value.trim() !== '' ||
-    createdRange.value.startAt !== null ||
-    createdRange.value.endAt !== null,
+    appliedQuery.value.readFilter !== 'all' ||
+    Boolean(appliedQuery.value.categories?.length) ||
+    Boolean(appliedQuery.value.attentionLevels?.length) ||
+    Boolean(appliedQuery.value.modules?.length) ||
+    Boolean(appliedQuery.value.keyword) ||
+    Boolean(appliedQuery.value.createdFrom) ||
+    Boolean(appliedQuery.value.createdTo),
 )
 const emptyDescription = computed(() => {
   if (hasQueryFilters.value) return t('app.notificationCenter.emptyFiltered')
@@ -256,10 +257,10 @@ const detailItems = computed(() => {
   return values.filter((value): value is NonNullable<typeof value> => value !== null)
 })
 
+/** 将当前筛选输入转换为查询条件。 */
 function buildQuery() {
   return {
-    page: page.value,
-    pageSize: pageSize.value,
+    pageSize: 20,
     archiveScope: archiveScope.value,
     readFilter: readFilter.value,
     categories: category.value === 'all' ? undefined : [category.value],
@@ -277,42 +278,94 @@ function buildQuery() {
   }
 }
 
-/** 执行 latest-request-wins 列表查询；静默刷新失败时保留现有结果。 */
-async function loadNotifications(silent = false) {
+const appliedQuery = ref<NotificationQuery>(buildQuery())
+
+/** 按已应用条件加载首批或追加结果；新查询取消旧请求。 */
+async function loadNotifications(silent = false, append = false) {
+  if (
+    append &&
+    (!nextCursor.value || loadingMore.value || refreshing.value || initialLoading.value)
+  )
+    return
+  const cursor = append ? (nextCursor.value ?? undefined) : undefined
+  const versionAtStart = centerStore.version
   const sequence = ++listSequence
   listController?.abort()
   const controller = new AbortController()
   listController = controller
-  if (loadedOnce.value || silent) refreshing.value = true
-  else initialLoading.value = true
+  loadingMore.value = append
+  loadMoreError.value = undefined
+  if (!append && (loadedOnce.value || silent)) refreshing.value = true
+  else if (!append) initialLoading.value = true
   if (!silent) loadError.value = undefined
   refreshError.value = undefined
   try {
-    const response = await notificationsApi.query(buildQuery(), controller.signal)
+    const response = await notificationsApi.query(
+      { ...appliedQuery.value, cursor },
+      controller.signal,
+    )
     if (sequence !== listSequence || controller.signal.aborted) return
     if (!response.success || !response.data) throw new Error(response.message)
-    items.value = response.data.items
-    total.value = response.data.total
+    const existing = new Set(items.value.map((item) => item.notificationId))
+    items.value = append
+      ? [
+          ...items.value,
+          ...response.data.items.filter((item) => !existing.has(item.notificationId)),
+        ]
+      : response.data.items
+    nextCursor.value = response.data.nextCursor
+    if (!append) updatesAvailable.value = centerStore.version !== versionAtStart
     selectedIds.value = selectedIds.value.filter((id) =>
-      response.data?.items.some((item) => item.notificationId === id),
+      items.value.some((item) => item.notificationId === id),
     )
     loadedOnce.value = true
   } catch (cause) {
     if (sequence !== listSequence || controller.signal.aborted) return
     const message = cause instanceof Error ? cause.message : t('app.notificationCenter.fetchFailed')
-    if (loadedOnce.value) refreshError.value = message
+    if (append) loadMoreError.value = message
+    else if (items.value.length || silent) refreshError.value = message
     else loadError.value = message
   } finally {
     if (sequence === listSequence) {
+      loadingMore.value = false
       initialLoading.value = false
       refreshing.value = false
       listController = undefined
+      if (!loadMoreError.value && !refreshError.value && !loadError.value) {
+        await nextTick()
+        checkLoadMore()
+      }
     }
   }
 }
 
+/** 应用筛选并重置列表、游标和选择。 */
 function applyFilters() {
-  page.value = 1
+  appliedQuery.value = buildQuery()
+  refreshUpdates()
+}
+
+/** 列表接近底部时加载后续批次，错误时等待用户重试。 */
+function checkLoadMore() {
+  const viewport = listShell.value?.querySelector('.vl-table-wrapper')
+  if (!viewport || viewport.clientHeight === 0 || loadMoreError.value) return
+  if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 120) {
+    void loadNotifications(false, true)
+  }
+}
+
+/** 重试或手动读取下一批通知。 */
+function loadMore() {
+  void loadNotifications(false, true)
+}
+
+/** 刷新已应用条件下的通知，保留尚未提交的筛选输入。 */
+function refreshUpdates() {
+  items.value = []
+  nextCursor.value = null
+  selectedIds.value = []
+  const viewport = listShell.value?.querySelector('.vl-table-wrapper')
+  if (viewport) viewport.scrollTop = 0
   void loadNotifications()
 }
 
@@ -336,8 +389,17 @@ async function updateReadState(item: NotificationSummary, read: boolean) {
     if (!response.success) throw new Error(response.message)
     const readAt = read ? new Date().toISOString() : undefined
     item.readAt = readAt
+    if (
+      (appliedQuery.value.readFilter === 'unread' && read) ||
+      (appliedQuery.value.readFilter === 'read' && !read)
+    ) {
+      items.value = items.value.filter((row) => row.notificationId !== item.notificationId)
+      selectedIds.value = selectedIds.value.filter((id) => id !== item.notificationId)
+    }
     if (detail.value?.notificationId === item.notificationId) detail.value.readAt = readAt
     await centerStore.refreshUnreadSummary()
+    await nextTick()
+    checkLoadMore()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
@@ -352,10 +414,11 @@ async function updateArchiveState(item: NotificationSummary, archived: boolean) 
     const response = await notificationsApi.updateArchiveState(item.notificationId, { archived })
     if (!response.success) throw new Error(response.message)
     items.value = items.value.filter((row) => row.notificationId !== item.notificationId)
-    total.value = Math.max(0, total.value - 1)
     selectedIds.value = selectedIds.value.filter((id) => id !== item.notificationId)
     if (detail.value?.notificationId === item.notificationId) drawerOpen.value = false
     await centerStore.refreshUnreadSummary()
+    await nextTick()
+    checkLoadMore()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
@@ -373,7 +436,13 @@ async function markAllRead() {
     items.value.forEach((item) => {
       item.readAt ??= now
     })
+    if (appliedQuery.value.readFilter === 'unread') {
+      items.value = []
+      selectedIds.value = []
+    }
     await centerStore.refreshUnreadSummary()
+    await nextTick()
+    checkLoadMore()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
@@ -392,9 +461,10 @@ async function updateSelectedArchiveState() {
     if (!response.success) throw new Error(response.message)
     const selected = new Set(selectedIds.value)
     items.value = items.value.filter((item) => !selected.has(item.notificationId))
-    total.value = Math.max(0, total.value - selected.size)
     selectedIds.value = []
     await centerStore.refreshUnreadSummary()
+    await nextTick()
+    checkLoadMore()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
@@ -493,7 +563,6 @@ function outcomeTagType(
   return 'danger'
 }
 
-watch([page, pageSize], () => void loadNotifications())
 watch(archiveScope, () => {
   selectedIds.value = []
   applyFilters()
@@ -501,7 +570,7 @@ watch(archiveScope, () => {
 watch(
   () => centerStore.version,
   (next, previous) => {
-    if (previous && next !== previous && loadedOnce.value) void loadNotifications(true)
+    if (previous && next !== previous && loadedOnce.value) updatesAvailable.value = true
   },
 )
 watch(drawerOpen, (open) => {
@@ -512,8 +581,16 @@ watch(drawerOpen, (open) => {
   }
 })
 
-onMounted(() => void loadNotifications())
+onMounted(() => {
+  void loadNotifications()
+  const viewport = listShell.value?.querySelector('.vl-table-wrapper')
+  if (viewport && typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(checkLoadMore)
+    resizeObserver.observe(viewport)
+  }
+})
 onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
   listSequence += 1
   detailSequence += 1
   listController?.abort()
@@ -663,7 +740,15 @@ onBeforeUnmount(() => {
       data-slot="load-error"
     />
 
-    <div class="table-shell" data-slot="notification-list">
+    <VeyButton v-if="updatesAvailable" data-ui="notification-updates" @click="refreshUpdates">
+      {{ t('app.notificationCenter.updatesAvailable') }}
+    </VeyButton>
+    <div
+      ref="listShell"
+      class="table-shell"
+      data-slot="notification-list"
+      @scroll.capture="checkLoadMore"
+    >
       <VeySelectionBar
         v-if="selectedIds.length"
         class="selection-bar"
@@ -741,21 +826,17 @@ onBeforeUnmount(() => {
       <VeyLoading :loading="initialLoading" cover />
     </div>
 
-    <div class="footer" data-slot="pagination">
-      <div class="pagination-controls" data-ui="pagination-controls">
-        <VeyPagination
-          :current-page="page"
-          :total-pages="totalPages"
-          @page-change="(value) => (page = value)"
-        />
-        <VeySelect
-          id="notification-page-size"
-          v-model="pageSize"
-          name="notificationPageSize"
-          :aria-label="t('app.notificationCenter.pageSize')"
-          :options="pageSizeOptions"
-        />
-      </div>
+    <div
+      v-if="loadingMore || loadMoreError"
+      class="footer"
+      data-slot="load-more"
+      aria-live="polite"
+    >
+      <span v-if="loadingMore">{{ t('app.notificationCenter.loadingMore') }}</span>
+      <template v-else-if="loadMoreError">
+        <span>{{ t('app.notificationCenter.loadMoreFailed') }}</span>
+        <VeyButton data-ui="retry-load-more" @click="loadMore">{{ t('common.retry') }}</VeyButton>
+      </template>
     </div>
 
     <VeyDrawer
@@ -933,18 +1014,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-height: 32px;
-}
-
-.pagination-controls {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vdl-space-3);
-}
-
-.pagination-controls :deep(.vl-select) {
-  flex: 0 0 72px;
-  width: 72px;
 }
 
 .detail-content h3 {

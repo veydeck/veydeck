@@ -1668,10 +1668,12 @@ const zh: typeof en = {
       },
     },
     notificationCenter: {
+      updatesAvailable: '通知已更新，点击刷新',
+      loadingMore: '正在加载更多通知…',
+      loadMoreFailed: '加载更多通知失败',
       appName: '通知中心',
       searchPlaceholder: '搜索通知、来源或目标',
       refresh: '@:common.refresh',
-      pageSize: '每页条数',
       markAllRead: '全部已读',
       archiveSelected: '归档选中项',
       restoreSelected: '恢复选中项',
@@ -1694,7 +1696,7 @@ const zh: typeof en = {
         selected: '已选择',
         summary: '已选择 {count} 项通知',
         clear: '清除选择',
-        all: '选择当前页全部通知',
+        all: '选择已加载的全部通知',
         row: '选择通知“{name}”',
       },
       filters: {
