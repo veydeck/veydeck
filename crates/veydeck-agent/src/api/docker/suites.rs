@@ -1159,7 +1159,7 @@ pub(crate) async fn authenticate_suite_runtime(token: &str) -> ApiResult<SuiteRu
         ));
     }
     let token_hash = hash_access_token(token);
-    let root = config::compose_root_dir().join("suite");
+    let root = config::suite_root_dir();
     let mut entries = match tokio::fs::read_dir(&root).await {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1206,7 +1206,7 @@ pub(crate) async fn authenticate_suite_runtime(token: &str) -> ApiResult<SuiteRu
 }
 
 pub(crate) fn suite_project_dir(project: &str) -> PathBuf {
-    config::compose_root_dir().join("suite").join(project)
+    config::suite_root_dir().join(project)
 }
 
 async fn prepare_suite_runtime_files(

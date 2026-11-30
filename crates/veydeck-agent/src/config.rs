@@ -30,7 +30,7 @@ pub struct AgentConfig {
     pub agent_id: Option<String>,
     pub veydeck_url: Option<String>,
     pub enrollment_token: Option<String>,
-    pub compose_root_dir: Option<String>,
+    pub suite_root_dir: Option<String>,
     pub stats_sample_interval_secs: Option<u64>,
     pub stats_retention_hours: Option<u64>,
     #[serde(default)]
@@ -210,14 +210,14 @@ pub fn suite_resource_root_dir() -> PathBuf {
     })
 }
 
-/// 返回 Compose 项目根目录路径。
-pub fn compose_root_dir() -> PathBuf {
-    let path = if let Some(path) = get().compose_root_dir.as_ref() {
+/// 返回套件部署根目录，可通过 Agent 的 suiteRootDir 配置覆盖。
+pub fn suite_root_dir() -> PathBuf {
+    let path = if let Some(path) = get().suite_root_dir.as_ref() {
         PathBuf::from(path)
     } else if use_production_layout() {
-        production_home().join("data/compose")
+        production_home().join("data/suite")
     } else {
-        dev_base_dir().join("data/compose")
+        dev_base_dir().join("data/suite")
     };
     to_absolute_path(path)
 }
@@ -309,9 +309,9 @@ mod tests {
 
     #[test]
     fn dev_paths_use_expected_suffixes() {
-        let compose_dir = compose_root_dir();
+        let suite_dir = suite_root_dir();
         let data_dir_path = data_dir();
-        assert!(compose_dir.ends_with("data/compose"));
+        assert!(suite_dir.ends_with("data/suite"));
         assert!(data_dir_path.ends_with("database"));
     }
 

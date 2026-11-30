@@ -306,7 +306,7 @@ async fn control(
             "services.control is required",
         ));
     }
-    let mut dirs = tokio::fs::read_dir(config::compose_root_dir().join("suite")).await?;
+    let mut dirs = tokio::fs::read_dir(config::suite_root_dir()).await?;
     let mut found = None;
     while let Some(dir) = dirs.next_entry().await? {
         let project = dir.file_name().to_string_lossy().into_owned();

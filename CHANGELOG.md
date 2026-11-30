@@ -11,6 +11,7 @@
 
 ### Changed
 
+- 套件部署文件的默认目录调整为 `/opt/veydeck/data/suite/<Compose 项目名>/`，移除中间的 `compose` 层级，Agent 自定义根目录配置项改为 `suiteRootDir`。
 - 删除普通 Compose 项目时保留项目目录、配置文件、挂载数据、Docker 卷和镜像。
 
 ### Fixed

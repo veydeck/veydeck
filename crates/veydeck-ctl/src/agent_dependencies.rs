@@ -23,23 +23,10 @@ pub fn ensure_clear(context: &Context) -> Result<()> {
             directories.insert(PathBuf::from(directory?));
         }
     }
-    let config = context.config_dir.join("agent.toml");
-    let compose_root = if config.try_exists()? {
-        let config: toml::Value = toml::from_str(&std::fs::read_to_string(config)?)?;
-        config
-            .get("composeRootDir")
-            .and_then(toml::Value::as_str)
-            .map(PathBuf::from)
-    } else {
-        None
-    };
-    let root = compose_root.unwrap_or_else(|| context.veydeck_home.join("data/compose"));
-    let root = if root.is_absolute() {
-        root
-    } else {
-        context.veydeck_home.join(root)
-    };
-    let root = root.join("suite");
+    let root = suite_root_dir(
+        &context.veydeck_home,
+        &context.config_dir.join("agent.toml"),
+    )?;
     if root.try_exists()? {
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
@@ -94,6 +81,24 @@ pub fn ensure_clear(context: &Context) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// 读取 Agent 使用的套件部署目录，用于发现未登记的遗留套件。
+fn suite_root_dir(home: &Path, config_file: &Path) -> Result<PathBuf> {
+    let config = match std::fs::read_to_string(config_file) {
+        Ok(content) => Some(toml::from_str::<toml::Value>(&content)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let configured = config
+        .as_ref()
+        .and_then(|value| value.get("suiteRootDir"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    Ok(match configured {
+        Some(path) => home.join(path),
+        None => home.join("data/suite"),
+    })
 }
 
 /// 检查 Docker 命令退出码，不能把守护进程不可用误判为空清单。
@@ -181,6 +186,29 @@ fn container_dependency(container: &Value, socket: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 卸载检测沿用 Agent 的默认目录和自定义根目录语义。
+    #[test]
+    fn resolves_suite_deployment_root_from_agent_config() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home =
+            std::env::temp_dir().join(format!("veydeck-ctl-suite-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let config = home.join("agent.toml");
+        let default = suite_root_dir(&home, &config).unwrap();
+        std::fs::write(&config, r#"suiteRootDir = "deployments/suites""#).unwrap();
+        let relative = suite_root_dir(&home, &config).unwrap();
+        std::fs::write(&config, r#"suiteRootDir = "/srv/veydeck-suites""#).unwrap();
+        let absolute = suite_root_dir(&home, &config).unwrap();
+        std::fs::remove_file(config).unwrap();
+        std::fs::remove_dir(&home).unwrap();
+        assert_eq!(default, home.join("data/suite"));
+        assert_eq!(relative, home.join("deployments/suites"));
+        assert_eq!(absolute, Path::new("/srv/veydeck-suites"));
+    }
 
     /// 停用和登记丢失都不能让依赖穿过卸载检查。
     #[test]

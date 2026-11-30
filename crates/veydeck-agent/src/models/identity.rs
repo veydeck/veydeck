@@ -370,7 +370,7 @@ mod tests {
             agent_id: None,
             veydeck_url: Some("http://10.0.0.43:7310".to_string()),
             enrollment_token: Some("ldt_token_bootstrap".to_string()),
-            compose_root_dir: None,
+            suite_root_dir: None,
             stats_sample_interval_secs: None,
             stats_retention_hours: None,
             ..AgentConfig::default()

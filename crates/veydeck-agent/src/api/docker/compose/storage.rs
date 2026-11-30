@@ -131,7 +131,7 @@ pub(super) async fn selected_directory(state: &AppState, value: &str) -> ApiResu
     let config_file = config::config_path();
     let mut protected = vec![
         config::data_dir(),
-        config::compose_root_dir(),
+        config::suite_root_dir(),
         config::suite_resource_root_dir(),
     ];
     protected.extend(config_file.parent().map(FsPath::to_owned));
