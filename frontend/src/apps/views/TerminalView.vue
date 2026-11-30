@@ -17,8 +17,12 @@ const props = defineProps<{
 
 const { t } = useI18n()
 const windowStore = useWindowManagerStore()
-const nodeId = typeof props.payload?.nodeId === 'string' && props.payload.nodeId ? props.payload.nodeId : 'local'
-const nodeName = typeof props.payload?.nodeName === 'string' && props.payload.nodeName ? props.payload.nodeName : nodeId
+const nodeId =
+  typeof props.payload?.nodeId === 'string' && props.payload.nodeId ? props.payload.nodeId : 'local'
+const nodeName =
+  typeof props.payload?.nodeName === 'string' && props.payload.nodeName
+    ? props.payload.nodeName
+    : nodeId
 const tabs = ref([{ id: 1, number: 1, nodeId, nodeName }])
 const activeId = ref(1)
 let nextId = 2
@@ -45,7 +49,8 @@ const closeSession = (id: number) => {
   const index = tabs.value.findIndex((tab) => tab.id === id)
   if (index < 0) return
   tabs.value.splice(index, 1)
-  if (tabs.value.length > 0 && activeId.value === id) activeId.value = tabs.value[Math.min(index, tabs.value.length - 1)]!.id
+  if (tabs.value.length > 0 && activeId.value === id)
+    activeId.value = tabs.value[Math.min(index, tabs.value.length - 1)]!.id
 }
 
 /** 提供标签栏的方向键、Home 与 End 导航。 */
@@ -53,7 +58,8 @@ const navigateTabs = async (event: KeyboardEvent, id: number) => {
   const index = tabs.value.findIndex((tab) => tab.id === id)
   let nextIndex: number
   if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.value.length
-  else if (event.key === 'ArrowLeft') nextIndex = (index + tabs.value.length - 1) % tabs.value.length
+  else if (event.key === 'ArrowLeft')
+    nextIndex = (index + tabs.value.length - 1) % tabs.value.length
   else if (event.key === 'Home') nextIndex = 0
   else if (event.key === 'End') nextIndex = tabs.value.length - 1
   else return
@@ -64,23 +70,38 @@ const navigateTabs = async (event: KeyboardEvent, id: number) => {
   tablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
 }
 
-watch(hasActiveSession, (active) => {
-  if (!props.windowId) return
-  windowStore.updateWindowRuntimeState(props.windowId, {
-    activeSession: active,
-    allowsNodeSwitch: false,
-    blockLevel: active ? 'active' : 'open',
-    blockReason: active ? t('app.terminal.guardActive') : t('app.terminal.guardOpen'),
-    blockReasonKey: active ? 'app.terminal.guardActive' : 'app.terminal.guardOpen',
-  })
-}, { immediate: true })
+watch(
+  hasActiveSession,
+  (active) => {
+    if (!props.windowId) return
+    windowStore.updateWindowRuntimeState(props.windowId, {
+      activeSession: active,
+      allowsNodeSwitch: false,
+      blockLevel: active ? 'active' : 'open',
+      blockReason: active ? t('app.terminal.guardActive') : t('app.terminal.guardOpen'),
+      blockReasonKey: active ? 'app.terminal.guardActive' : 'app.terminal.guardOpen',
+    })
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
   <div class="terminal-workspace" data-page="terminal" data-ui="terminal-workspace">
-    <div v-if="tabs.length > 0" class="terminal-tabbar" data-ui="terminal-tabbar" data-slot="tabbar">
+    <div
+      v-if="tabs.length > 0"
+      class="terminal-tabbar"
+      data-ui="terminal-tabbar"
+      data-slot="tabbar"
+    >
       <div class="terminal-tabs" role="tablist" :aria-label="t('app.terminal.sessionTabs')">
-        <div v-for="tab in tabs" :key="tab.id" class="terminal-tab" :class="{ 'is-active': tab.id === activeId }" data-ui="terminal-tab">
+        <div
+          v-for="tab in tabs"
+          :key="tab.id"
+          class="terminal-tab"
+          :class="{ 'is-active': tab.id === activeId }"
+          data-ui="terminal-tab"
+        >
           <button
             class="terminal-tab-select"
             role="tab"
@@ -92,15 +113,33 @@ watch(hasActiveSession, (active) => {
             @click="activeId = tab.id"
             @keydown="navigateTabs($event, tab.id)"
           >
-            <span class="terminal-status-dot" :data-status="panes[tab.id]?.statusType" aria-hidden="true"></span>
+            <span
+              class="terminal-status-dot"
+              :data-status="panes[tab.id]?.statusType"
+              aria-hidden="true"
+            ></span>
             <span class="terminal-tab-name">{{ tab.nodeName }} · {{ tab.number }}</span>
             <span class="sr-only" data-ui="terminal-status">{{ panes[tab.id]?.statusLabel }}</span>
           </button>
-          <button class="terminal-tab-close" :aria-label="t('app.terminal.closeSession', { name: tab.nodeName })" data-ui="terminal-close-tab" @click="closeSession(tab.id)">×</button>
+          <button
+            class="terminal-tab-close"
+            :aria-label="t('app.terminal.closeSession', { name: tab.nodeName })"
+            data-ui="terminal-close-tab"
+            @click="closeSession(tab.id)"
+          >
+            ×
+          </button>
         </div>
       </div>
       <VeyTooltip :text="t('app.terminal.newSession')" position="bottom">
-        <button class="terminal-tab-add" :aria-label="t('app.terminal.newSession')" data-ui="terminal-add-tab" @click="addSession">+</button>
+        <button
+          class="terminal-tab-add"
+          :aria-label="t('app.terminal.newSession')"
+          data-ui="terminal-add-tab"
+          @click="addSession"
+        >
+          +
+        </button>
       </VeyTooltip>
     </div>
     <div v-if="tabs.length === 0" class="terminal-empty" data-ui="terminal-empty">
@@ -129,7 +168,12 @@ watch(hasActiveSession, (active) => {
   overflow: hidden;
   background: var(--vdl-bg-canvas);
 }
-.terminal-empty { flex: 1; display: flex; align-items: center; justify-content: center; }
+.terminal-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
 .terminal-tabbar {
   display: flex;
   align-items: stretch;
@@ -170,20 +214,61 @@ watch(hasActiveSession, (active) => {
   font: inherit;
   font-size: var(--vdl-font-body-sm);
 }
-.is-active .terminal-tab-select { color: var(--vdl-text-primary); }
-.terminal-tab-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.is-active .terminal-tab-select {
+  color: var(--vdl-text-primary);
+}
+.terminal-tab-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .terminal-tab-close,
-.terminal-tab-add { padding: 0 var(--vdl-space-2); font-size: 18px; }
-.terminal-tab-add { height: 100%; min-height: 36px; flex-shrink: 0; }
+.terminal-tab-add {
+  padding: 0 var(--vdl-space-2);
+  font-size: 18px;
+}
+.terminal-tab-add {
+  height: 100%;
+  min-height: 36px;
+  flex-shrink: 0;
+}
 .terminal-tab-close:hover,
-.terminal-tab-add:hover { background: var(--vdl-bg-surface); color: var(--vdl-text-primary); }
+.terminal-tab-add:hover {
+  background: var(--vdl-bg-surface);
+  color: var(--vdl-text-primary);
+}
 .terminal-tab-select:focus-visible,
 .terminal-tab-close:focus-visible,
-.terminal-tab-add:focus-visible { outline: 2px solid var(--vdl-border-brand); outline-offset: -2px; }
-.terminal-status-dot { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--vdl-text-secondary); }
-.terminal-status-dot[data-status='success'] { background: var(--vdl-success); }
-.terminal-status-dot[data-status='info'] { background: var(--vdl-info); }
-.terminal-status-dot[data-status='warning'] { background: var(--vdl-warning); }
-.terminal-status-dot[data-status='danger'] { background: var(--vdl-danger); }
-.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+.terminal-tab-add:focus-visible {
+  outline: 2px solid var(--vdl-border-brand);
+  outline-offset: -2px;
+}
+.terminal-status-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--vdl-text-secondary);
+}
+.terminal-status-dot[data-status='success'] {
+  background: var(--vdl-success);
+}
+.terminal-status-dot[data-status='info'] {
+  background: var(--vdl-info);
+}
+.terminal-status-dot[data-status='warning'] {
+  background: var(--vdl-warning);
+}
+.terminal-status-dot[data-status='danger'] {
+  background: var(--vdl-danger);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
 </style>

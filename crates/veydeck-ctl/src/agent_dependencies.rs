@@ -44,7 +44,10 @@ pub fn ensure_clear(context: &Context) -> Result<()> {
         for entry in std::fs::read_dir(root)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
-                bail!("Cannot verify suite directory type: {}", entry.path().display());
+                bail!(
+                    "Cannot verify suite directory type: {}",
+                    entry.path().display()
+                );
             }
             directories.insert(entry.path());
         }
@@ -76,7 +79,9 @@ pub fn ensure_clear(context: &Context) -> Result<()> {
     } else if Path::new("/var/run/docker.sock").try_exists()?
         || Path::new("/var/lib/docker/containers").try_exists()?
     {
-        bail!("Cannot check Agent dependencies: Docker CLI is missing, but a local Docker runtime or container directory still exists");
+        bail!(
+            "Cannot check Agent dependencies: Docker CLI is missing, but a local Docker runtime or container directory still exists"
+        );
     }
     if !dependencies.is_empty() {
         bail!(
@@ -109,7 +114,9 @@ fn checked_docker(args: &[&str]) -> Result<String> {
 
 /// 已停用的授权仍代表安装依赖，不能只检查 enabled 字段。
 fn metadata_dependency(metadata: &Value) -> Result<Option<String>> {
-    let object = metadata.as_object().context("Suite metadata must be an object")?;
+    let object = metadata
+        .as_object()
+        .context("Suite metadata must be an object")?;
     let suite = object
         .get("suiteId")
         .and_then(Value::as_str)
@@ -126,7 +133,9 @@ fn metadata_dependency(metadata: &Value) -> Result<Option<String>> {
         .get("agentAccess")
         .is_some_and(|access| !access.is_null())
     {
-        return Ok(Some(format!("suite={suite} instance={instance} project={project}")));
+        return Ok(Some(format!(
+            "suite={suite} instance={instance} project={project}"
+        )));
     }
     Ok(None)
 }
@@ -141,10 +150,8 @@ fn container_dependency(container: &Value, socket: &Path) -> Option<String> {
             mounts.iter().any(|mount| {
                 let target = mount["Destination"].as_str().unwrap_or("");
                 let source = mount["Source"].as_str().unwrap_or("");
-                matches!(
-                    target,
-                    "/run/veydeck-agent-socket" | "/run/veydeck-agent"
-                ) || Path::new(source) == socket
+                matches!(target, "/run/veydeck-agent-socket" | "/run/veydeck-agent")
+                    || Path::new(source) == socket
             })
         });
     if !required {

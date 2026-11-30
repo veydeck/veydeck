@@ -1136,7 +1136,9 @@ fn run_app(cli: Cli, context: Context) -> Result<()> {
 
             if check {
                 context.ensure_uninstall_allowed(&targets)?;
-                println!("veydeckctl: uninstall checks passed; services and data were not modified");
+                println!(
+                    "veydeckctl: uninstall checks passed; services and data were not modified"
+                );
                 return Ok(());
             }
             run_uninstall_sequence(

@@ -21,7 +21,9 @@ pub fn acquire(path: &Path, exclusive: bool) -> io::Result<File> {
         file.try_lock_shared()
     };
     result.map_err(|error| {
-        io::Error::other(format!("Agent lifecycle operation is in progress; try again later: {error}"))
+        io::Error::other(format!(
+            "Agent lifecycle operation is in progress; try again later: {error}"
+        ))
     })?;
     Ok(file)
 }

@@ -8,11 +8,17 @@ pub(super) async fn set_desired_state(
     project: &str,
     enabled: bool,
 ) -> ApiResult<()> {
-    let updated = sqlx::query("UPDATE suite_lifecycle SET desired_state=?, updated_at=unixepoch() WHERE project_name=?")
-        .bind(if enabled { "enabled" } else { "disabled" }).bind(project)
-        .execute(&state.metadata_db).await?;
+    let updated = sqlx::query(
+        "UPDATE suite_lifecycle SET desired_state=?, updated_at=unixepoch() WHERE project_name=?",
+    )
+    .bind(if enabled { "enabled" } else { "disabled" })
+    .bind(project)
+    .execute(&state.metadata_db)
+    .await?;
     if updated.rows_affected() != 1 {
-        return Err(ApiError::Internal(format!("Suite lifecycle registration is missing: {project}")));
+        return Err(ApiError::Internal(format!(
+            "Suite lifecycle registration is missing: {project}"
+        )));
     }
     Ok(())
 }
@@ -27,9 +33,11 @@ pub(super) async fn apply_managed_suite(state: &Arc<AppState>, project: &str) ->
     .bind(project)
     .execute(&state.metadata_db)
     .await?;
-    let desired: String = sqlx::query_scalar(
-        "SELECT desired_state FROM suite_lifecycle WHERE project_name=?",
-    ).bind(project).fetch_one(&state.metadata_db).await?;
+    let desired: String =
+        sqlx::query_scalar("SELECT desired_state FROM suite_lifecycle WHERE project_name=?")
+            .bind(project)
+            .fetch_one(&state.metadata_db)
+            .await?;
     if let Ok(metadata) = read_suite_metadata(project).await
         && let Err(error) = state
             .controller_runtime
@@ -52,9 +60,11 @@ async fn apply_managed_suite_inner(state: &Arc<AppState>, project: &str) -> ApiR
     let Some(grant) = &metadata.agent_access else {
         return Ok(());
     };
-    let desired: String = sqlx::query_scalar(
-        "SELECT desired_state FROM suite_lifecycle WHERE project_name=?"
-    ).bind(project).fetch_one(&state.metadata_db).await?;
+    let desired: String =
+        sqlx::query_scalar("SELECT desired_state FROM suite_lifecycle WHERE project_name=?")
+            .bind(project)
+            .fetch_one(&state.metadata_db)
+            .await?;
     let file = suite_project_dir(project).join(COMPOSE_FILE_NAME);
     let ps = compose_output(project, &file, &["ps", "--all", "--format", "json"]).await?;
     let containers = parse_compose_ps(&ps)?;
@@ -273,7 +283,9 @@ mod lifecycle_tests {
             .execute(&state.metadata_db).await.unwrap();
         assert!(set_desired_state(&state, "p", true).await.is_err());
         sqlx::query("INSERT INTO suite_lifecycle (project_name) VALUES ('p')")
-            .execute(&state.metadata_db).await.unwrap();
+            .execute(&state.metadata_db)
+            .await
+            .unwrap();
         set_desired_state(&state, "p", true).await.unwrap();
         let result = apply_managed_suite(&state, "p").await;
         assert!(result.is_err());
@@ -427,10 +439,23 @@ mod docker_lifecycle_tests {
             dir: dir.clone(),
         };
         // 安装后保持停用；Master 不在线也按本地持久化意图恢复。
-        let initial: String = sqlx::query_scalar("SELECT desired_state FROM suite_lifecycle WHERE project_name=?")
-            .bind(&project).fetch_one(&state.metadata_db).await.unwrap();
+        let initial: String =
+            sqlx::query_scalar("SELECT desired_state FROM suite_lifecycle WHERE project_name=?")
+                .bind(&project)
+                .fetch_one(&state.metadata_db)
+                .await
+                .unwrap();
         assert_eq!(initial, "disabled");
-        assert!(compose_output(&project, &dir.join(COMPOSE_FILE_NAME), &["ps", "--all", "--quiet"]).await.unwrap().is_empty());
+        assert!(
+            compose_output(
+                &project,
+                &dir.join(COMPOSE_FILE_NAME),
+                &["ps", "--all", "--quiet"]
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
         set_desired_state(&state, &project, true).await.unwrap();
         apply_managed_suite(&state, &project).await.unwrap();
         let file = dir.join(COMPOSE_FILE_NAME);

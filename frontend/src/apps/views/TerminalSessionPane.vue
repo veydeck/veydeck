@@ -158,13 +158,16 @@ const checkAndConnect = async () => {
 }
 
 /** 切回标签时恢复网格与键盘焦点，后台标签保留会话。 */
-watch(() => props.active, async (active) => {
-  if (!active) return
-  await nextTick()
-  if (disposed) return
-  scheduleFit()
-  xterm?.focus()
-})
+watch(
+  () => props.active,
+  async (active) => {
+    if (!active) return
+    await nextTick()
+    if (disposed) return
+    scheduleFit()
+    xterm?.focus()
+  },
+)
 
 defineExpose({
   statusLabel,
@@ -217,11 +220,21 @@ onBeforeUnmount(() => {
     data-ui="terminal-session"
     :style="{ '--terminal-background': terminalBackground }"
   >
-    <div v-if="idleWarningSeconds !== null || (sessionError?.recoverable && sessionErrorText)" class="terminal-notice" data-ui="terminal-notice">
-      <span v-if="idleWarningSeconds !== null" class="context-notice-warning" data-ui="terminal-idle-warning">
+    <div
+      v-if="idleWarningSeconds !== null || (sessionError?.recoverable && sessionErrorText)"
+      class="terminal-notice"
+      data-ui="terminal-notice"
+    >
+      <span
+        v-if="idleWarningSeconds !== null"
+        class="context-notice-warning"
+        data-ui="terminal-idle-warning"
+      >
         {{ t('app.terminal.idleWarning', { seconds: idleWarningSeconds }) }}
       </span>
-      <span v-else class="context-notice-error" data-ui="terminal-session-error">{{ sessionErrorText }}</span>
+      <span v-else class="context-notice-error" data-ui="terminal-session-error">{{
+        sessionErrorText
+      }}</span>
     </div>
 
     <div class="sr-only" role="status" aria-live="polite" data-slot="announcements">
@@ -388,5 +401,4 @@ onBeforeUnmount(() => {
 :deep(.xterm-screen) {
   background: var(--terminal-background);
 }
-
 </style>

@@ -40,19 +40,22 @@ const navigate = (event: KeyboardEvent) => {
   }
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
   event.preventDefault()
-  const buttons = Array.from(menu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
+  const buttons = Array.from(
+    menu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [],
+  )
   if (buttons.length === 0) return
   const current = buttons.indexOf(document.activeElement as HTMLButtonElement)
-  const index = event.key === 'Home'
-    ? 0
-    : event.key === 'End'
-      ? buttons.length - 1
-      : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
+  const index =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? buttons.length - 1
+        : (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
   buttons[index]?.focus()
 }
 
 /** 点击操作前关闭菜单，后续焦点交由操作打开的对话框管理。 */
-const run = (action: typeof props.actions[number]) => {
+const run = (action: (typeof props.actions)[number]) => {
   if (action.disabled) return
   emit('close')
   trigger?.focus()

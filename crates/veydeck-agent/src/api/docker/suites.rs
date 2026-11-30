@@ -532,7 +532,9 @@ async fn install_suite_inner(
 
     if payload.agent_access.is_some() {
         sqlx::query("INSERT INTO suite_lifecycle (project_name) VALUES (?)")
-            .bind(&payload.compose_project_name).execute(&state.metadata_db).await?;
+            .bind(&payload.compose_project_name)
+            .execute(&state.metadata_db)
+            .await?;
     }
     Ok(())
 }

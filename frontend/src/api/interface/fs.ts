@@ -1,6 +1,10 @@
 export type {
-  FileDocument, FileSaveResult, UpdateFileContentRequest,
-  FileStatistics, FileStatisticsStatus, CreateFileStatisticsRequest,
+  FileDocument,
+  FileSaveResult,
+  UpdateFileContentRequest,
+  FileStatistics,
+  FileStatisticsStatus,
+  CreateFileStatisticsRequest,
 } from '@/api/generated'
 
 /** 文件条目类型。 */

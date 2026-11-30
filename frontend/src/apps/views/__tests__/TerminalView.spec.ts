@@ -224,14 +224,20 @@ describe('TerminalView', () => {
     expect(first.readyState).toBe(FakeWebSocket.CLOSED)
     expect(second.readyState).toBe(FakeWebSocket.CONNECTING)
     expect(wrapper.get('[role="tab"]').attributes('aria-selected')).toBe('true')
-    expect(updateWindowRuntimeState).toHaveBeenLastCalledWith('terminal-tabs', expect.objectContaining({ activeSession: true }))
+    expect(updateWindowRuntimeState).toHaveBeenLastCalledWith(
+      'terminal-tabs',
+      expect.objectContaining({ activeSession: true }),
+    )
     await wrapper.get('[data-ui="terminal-close-tab"]').trigger('click')
     expect(second.readyState).toBe(FakeWebSocket.CLOSED)
     expect(FakeWebSocket.instances).toHaveLength(2)
     expect(wrapper.get('[data-ui="terminal-empty"]').exists()).toBe(true)
     expect(wrapper.find('[data-ui="terminal-tabbar"]').exists()).toBe(false)
     expect(wrapper.find('[data-ui="terminal-add-tab"]').exists()).toBe(false)
-    expect(updateWindowRuntimeState).toHaveBeenLastCalledWith('terminal-tabs', expect.objectContaining({ activeSession: false }))
+    expect(updateWindowRuntimeState).toHaveBeenLastCalledWith(
+      'terminal-tabs',
+      expect.objectContaining({ activeSession: false }),
+    )
     wrapper.unmount()
   })
 
@@ -280,7 +286,12 @@ describe('TerminalView', () => {
   it('访问检查期间关闭窗口，不再创建连接', async () => {
     let resolveAccess!: (value: Awaited<ReturnType<typeof terminalApi.fetchAccess>>) => void
     const response = await api.fetchAccess('local')
-    api.fetchAccess.mockImplementationOnce(() => new Promise((resolve) => { resolveAccess = resolve }))
+    api.fetchAccess.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAccess = resolve
+        }),
+    )
     const wrapper = mount(TerminalView, {
       global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
     })
@@ -289,5 +300,4 @@ describe('TerminalView', () => {
     await flushPromises()
     expect(FakeWebSocket.instances).toHaveLength(0)
   })
-
 })
