@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useWindowManagerStore } from '../stores/window-manager'
 import type { AppId } from '@/apps/registry'
 import ApplicationWindow from '../components/layout/ApplicationWindow.vue'
@@ -36,16 +36,64 @@ const DESKTOP_PADDING = 30
 const DESKTOP_ICON_WIDTH = 90
 const DESKTOP_ICON_HEIGHT = 80
 
+const iconLayer = ref<HTMLElement | null>(null)
+const desktopSize = ref({ width: 0, height: 0 })
+let desktopResizeObserver: ResizeObserver | null = null
+
+/** 按当前桌面尺寸生成越界布局的展示副本，不覆盖已保存的坐标。 */
+const displayedShortcuts = computed(() => {
+  const shortcuts = store.desktopShortcuts
+  const { width, height } = desktopSize.value
+  if (!width || !height || dragState.value.draggingId) return shortcuts
+
+  const overflows = shortcuts.some(
+    ({ x, y }) =>
+      x < 0 || y < 0 || x + DESKTOP_ICON_WIDTH > width || y + DESKTOP_ICON_HEIGHT > height,
+  )
+  if (!overflows) return shortcuts
+
+  const paddingX = Math.min(DESKTOP_PADDING, Math.max(0, (width - DESKTOP_ICON_WIDTH) / 2))
+  const paddingY = Math.min(DESKTOP_PADDING, Math.max(0, (height - DESKTOP_ICON_HEIGHT) / 2))
+  const rows = Math.max(
+    1,
+    Math.floor((height - paddingY * 2 - DESKTOP_ICON_HEIGHT) / GRID_SIZE_Y) + 1,
+  )
+  return shortcuts.map((shortcut, index) => ({
+    ...shortcut,
+    x: paddingX + Math.floor(index / rows) * GRID_SIZE_X,
+    y: paddingY + (index % rows) * GRID_SIZE_Y,
+  }))
+})
+
+onMounted(() => {
+  const layer = iconLayer.value
+  if (!layer) return
+  /** 同步图标容器实际尺寸，兼顾初次加载与容器大小变化。 */
+  const updateDesktopSize = () => {
+    desktopSize.value = { width: layer.clientWidth, height: layer.clientHeight }
+  }
+  updateDesktopSize()
+  desktopResizeObserver = new ResizeObserver(updateDesktopSize)
+  desktopResizeObserver.observe(layer)
+})
+
+onUnmounted(() => desktopResizeObserver?.disconnect())
+
 /**
  * @description 将桌面图标坐标限制在可视桌面区域内。
  * @param x 原始 X 坐标。
  * @param y 原始 Y 坐标。
  */
 function clampDesktopIconPosition(x: number, y: number) {
-  const maxX = Math.max(DESKTOP_PADDING, window.innerWidth - DESKTOP_ICON_WIDTH - DESKTOP_PADDING)
+  const maxX = Math.max(
+    DESKTOP_PADDING,
+    (desktopSize.value.width || window.innerWidth) - DESKTOP_ICON_WIDTH - DESKTOP_PADDING,
+  )
   const maxY = Math.max(
     DESKTOP_PADDING,
-    window.innerHeight - HEADER_HEIGHT - DESKTOP_ICON_HEIGHT - DESKTOP_PADDING,
+    (desktopSize.value.height || window.innerHeight - HEADER_HEIGHT) -
+      DESKTOP_ICON_HEIGHT -
+      DESKTOP_PADDING,
   )
 
   return {
@@ -123,16 +171,18 @@ function handleAutoArrange() {
 }
 
 function handleDragStart(event: DragEvent, id: AppId) {
-  const shortcut = store.desktopShortcuts.find((s) => s.appId === id)
+  const shortcuts = displayedShortcuts.value.map((shortcut) => ({ ...shortcut }))
+  const shortcut = shortcuts.find((s) => s.appId === id)
   if (!shortcut) return
 
+  store.beginDesktopReorder()
+  store.setDesktopShortcuts(shortcuts)
   dragState.value.draggingId = id
   dragState.value.startX = event.clientX
   dragState.value.startY = event.clientY
   dragState.value.initialIconX = shortcut.x
   dragState.value.initialIconY = shortcut.y
 
-  store.beginDesktopReorder()
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', id)
@@ -213,6 +263,7 @@ function isDesktopGlassActive(id: AppId) {
 <template>
   <div class="desktop-container" data-ui="desktop-container" @click="closeBackgroundContextMenu">
     <div
+      ref="iconLayer"
       class="icon-layer"
       data-ui="icon-layer"
       @contextmenu.prevent="handleBackgroundContextMenu"
@@ -220,7 +271,7 @@ function isDesktopGlassActive(id: AppId) {
       @drop="handleLayerDrop"
     >
       <VeyGlassSurface
-        v-for="shortcut in store.desktopShortcuts"
+        v-for="shortcut in displayedShortcuts"
         :key="shortcut.appId"
         class="desktop-icon"
         as="button"
