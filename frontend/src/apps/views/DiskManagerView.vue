@@ -448,9 +448,6 @@ const formSubmitDisabled = computed(() => {
         <VeyButton v-if="manager.operation.value" @click="operationOpen = true">
           {{ t('app.diskManager.actions.operation') }}
         </VeyButton>
-        <VeyButton :loading="manager.inventoryState.value.refreshing" @click="manager.refresh">
-          {{ t('common.refresh') }}
-        </VeyButton>
       </div>
     </div>
 

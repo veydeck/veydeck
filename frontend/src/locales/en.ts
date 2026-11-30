@@ -1675,7 +1675,6 @@ const en = {
       target: 'Target',
       keyword: 'Keyword',
       query: 'Query',
-      refreshFiles: 'Refresh files',
       refreshFailed: 'Refresh failed; current logs were kept',
       filesFailed: 'Unable to read the log file list',
       queryFailed: 'Runtime log query failed',

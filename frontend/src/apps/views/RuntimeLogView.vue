@@ -273,15 +273,8 @@ onBeforeUnmount(() => {
             filtersExpanded ? t('app.runtimeLog.collapseFilters') : t('app.runtimeLog.moreFilters')
           }}</VeyButton
         >
-        <VeyButton
-          type="primary"
-          :disabled="!selectedFile"
-          :loading="queryLoading && !lines.length"
-          @click="queryLogs(false)"
-          >{{ t('app.runtimeLog.query') }}</VeyButton
-        >
-        <VeyButton :loading="filesLoading" @click="loadFiles">{{
-          t('app.runtimeLog.refreshFiles')
+        <VeyButton type="primary" :disabled="!selectedFile" @click="queryLogs(false)">{{
+          t('app.runtimeLog.query')
         }}</VeyButton>
       </div>
     </div>

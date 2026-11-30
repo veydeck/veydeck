@@ -20,7 +20,7 @@ function mountView() {
 }
 
 describe('RuntimeLogView', () => {
-  it('默认折叠低频筛选并将三个功能按钮收敛到独立动作区', async () => {
+  it('默认折叠低频筛选并在独立动作区显示筛选和查询按钮', async () => {
     vi.mocked(nodesApi.list).mockResolvedValue({
       success: true,
       code: 200,
@@ -38,7 +38,7 @@ describe('RuntimeLogView', () => {
     await flushPromises()
 
     const actions = wrapper.find('[data-ui="toolbar-actions"]')
-    expect(actions.findAll('button')).toHaveLength(3)
+    expect(actions.findAll('button')).toHaveLength(2)
     expect(wrapper.find('[data-ui="filters"]').exists()).toBe(false)
     expect(wrapper.find('#runtime-log-level').exists()).toBe(false)
     expect(wrapper.find('#runtime-log-target').exists()).toBe(false)

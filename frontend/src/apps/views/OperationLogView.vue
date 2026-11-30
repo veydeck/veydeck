@@ -441,7 +441,6 @@ onBeforeUnmount(() => {
         <VeyButton type="primary" @click="applyFilters">{{
           t('app.operationLog.query')
         }}</VeyButton>
-        <VeyButton :loading="refreshing" @click="load()">{{ t('common.refresh') }}</VeyButton>
       </div>
     </div>
 

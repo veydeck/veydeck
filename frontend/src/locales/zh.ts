@@ -1647,7 +1647,6 @@ const zh: typeof en = {
       target: '日志源',
       keyword: '关键词',
       query: '查询',
-      refreshFiles: '刷新文件',
       refreshFailed: '刷新失败，已保留当前日志',
       filesFailed: '无法读取日志文件列表',
       queryFailed: '运行日志查询失败',
