@@ -943,6 +943,7 @@ const en = {
           custom: 'User Project',
           suite: 'Suite',
           system: 'System',
+          external: 'External Deployment',
         },
         actions: {
           create: 'Create Project',
@@ -963,6 +964,13 @@ const en = {
           title: 'Create Project',
           name: 'Project Name',
           compose: 'Compose Configuration (YAML)',
+          storageDirectory: 'Storage directory',
+          chooseStorage: 'Choose storage directory',
+          overwriteStorage: 'Creating this project will overwrite {path}',
+          importTitle: 'Import existing Compose configuration',
+          importDescription: 'Choose a configuration file to import into the editor.',
+          importReplace: 'Importing replaces the current editor contents.',
+          skipImport: 'Skip import',
           fillExample: 'Fill Example',
           exampleConfirmTitle: 'Replace Compose Configuration',
           exampleConfirm: 'The editor already contains content. Replace it with the example?',
@@ -975,6 +983,7 @@ const en = {
             applied: 'Applied',
             pending: 'Pending Deployment',
             missing: 'Missing',
+            untracked: 'Untracked',
           },
           invalid: 'The Compose configuration is invalid',
           saveOnlyTitle: 'Saving does not change the running environment',
@@ -990,7 +999,7 @@ const en = {
         remove: {
           title: 'Delete Project',
           confirm:
-            'Delete project “{name}”? Project containers, networks, and managed configuration will be removed. Named volumes, images, and host bind data are retained.',
+            'Delete project “{name}”? This removes its containers and dedicated networks. The project directory and its files (including the Compose configuration), bind mount data, Docker volumes, and images are kept.',
         },
         detail: {
           title: 'Project Details · {name}',
@@ -1008,6 +1017,8 @@ const en = {
             suite_center: 'Use Suite Center for lifecycle operations.',
             system: 'System projects are view-only.',
             projects: '',
+            external:
+              'You can view the status and containers here. Manage the project using its original deployment tool.',
           },
           scale: 'Scale',
           scaleTitle: 'Scale {service}',
@@ -1786,6 +1797,8 @@ const en = {
       },
     },
     fileManager: {
+      selectCurrentDirectory: 'Select current directory',
+      selectSelectedDirectory: 'Select highlighted directory',
       appName: 'File Manager',
       guardBusy: 'File Manager is executing file operations. Please wait.',
       guardOpen: 'File Manager is still open. Please close this window first.',

@@ -40,6 +40,11 @@ const { t } = useI18n(),
 const nodeId = ref(
   typeof props.payload?.nodeId === 'string' ? props.payload.nodeId : nodes.currentNodeId || 'local',
 )
+const directoryPicker = computed(() =>
+  typeof props.payload?.onDirectorySelected === 'function'
+    ? (props.payload.onDirectorySelected as (path: string) => void)
+    : undefined,
+)
 const trafficSuite = ref<{ enabled: boolean; icon: string }>()
 const trafficSending = computed(() =>
   center.tasks.some(
@@ -80,6 +85,16 @@ const operations = useFileOperations(nodeId)
 const { confirmationState, showConfirmation, handleConfirmationResponse } =
   useApplicationConfirmation()
 const chosen = computed(() => entries.value.filter((entry) => selected.value.has(entry.path)))
+const pickerTarget = computed(() => {
+  if (selected.value.size === 0) return path.value
+  const entry = chosen.value[0]
+  if (selected.value.size !== 1 || !entry?.capabilities.canOpen) return undefined
+  if (entry.kind === 'directory' || entry.symlinkTargetKind === 'directory') return entry.path
+  return undefined
+})
+const canConfirmDirectory = computed(
+  () => Boolean(pickerTarget.value) && !loading.value && !error.value && !submitting.value,
+)
 const canCopy = computed(
   () => chosen.value.length > 0 && chosen.value.every((entry) => entry.capabilities.canCopy),
 )
@@ -171,7 +186,14 @@ function newWindow(target = path.value) {
     { instanceId: `file-manager-${crypto.randomUUID()}` },
   )
 }
-/** 按最终目标分流链接，但目录导航和编辑器始终保留用户的逻辑路径。 */
+/** 优先交回单选的目录，无选择时交回当前浏览目录。 */
+function confirmDirectory() {
+  const target = pickerTarget.value
+  if (!directoryPicker.value || !canConfirmDirectory.value || !target) return
+  directoryPicker.value(target)
+  if (props.windowId) windows.closeWindow(props.windowId)
+}
+/** 按最终目标分流链接，目录导航和编辑器保留用户的逻辑路径。 */
 function openEntry(entry: FsEntry) {
   if (!entry.capabilities.canOpen || (entry.kind === 'symlink' && submitting.value)) return
   const generation = ++openSequence,
@@ -182,6 +204,7 @@ function openEntry(entry: FsEntry) {
     return
   }
   if (entry.kind !== 'symlink') {
+    if (directoryPicker.value) return
     windows.openWindowWithPayload('file-editor', { nodeId: requestedNode, path: entry.path })
     return
   }
@@ -206,6 +229,7 @@ function openEntry(entry: FsEntry) {
       navigate(entry.path)
       return
     }
+    if (directoryPicker.value) return
     if (targetKind !== 'file') throw new Error(t('api.errors.FILE_TYPE_UNSUPPORTED'))
     if (!capabilities.canOpen || !capabilities.canRead)
       throw new Error(t('api.errors.FILE_PERMISSION_DENIED'))
@@ -719,6 +743,20 @@ onUnmounted(() => {
       </div>
     </div>
     <div class="toolbar" data-ui="file-manager-toolbar">
+      <VeyButton
+        v-if="directoryPicker"
+        type="primary"
+        :disabled="!canConfirmDirectory"
+        data-ui="file-select-current-directory"
+        @click="confirmDirectory"
+        >{{
+          t(
+            selected.size
+              ? 'app.fileManager.selectSelectedDirectory'
+              : 'app.fileManager.selectCurrentDirectory',
+          )
+        }}</VeyButton
+      >
       <VeyButton
         type="secondary"
         :disabled="!canCreate || submitting"

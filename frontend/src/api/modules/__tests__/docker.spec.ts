@@ -1,12 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const http = vi.hoisted(() => ({
+  get: vi.fn(),
   post: vi.fn(),
 }))
 
 vi.mock('@/api', () => ({ default: http }))
 
 import { dockerApi } from '../docker'
+
+describe('Compose 存储请求', () => {
+  it('将目录和文件名作为顶层 GET 查询参数传给 HTTP 封装', async () => {
+    const composeDir = '/srv/project files'
+    const fileName = 'docker-compose.yaml'
+    const client = dockerApi.forNode('node-1')
+
+    await client.inspectComposeStorage(composeDir)
+    await client.importComposeStorageFile(composeDir, fileName)
+
+    expect(http.get).toHaveBeenCalledWith('/node/node-1/agent/docker/compose/storage/inspect', {
+      composeDir,
+    })
+    expect(http.get).toHaveBeenCalledWith('/node/node-1/agent/docker/compose/storage/import', {
+      composeDir,
+      fileName,
+    })
+  })
+})
 
 describe('Docker 批量容器操作请求', () => {
   beforeEach(() => {

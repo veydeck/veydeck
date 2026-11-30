@@ -189,6 +189,8 @@ pub fn docker_router() -> Router<Arc<AppState>> {
             "/containers/actions",
             post(containers::batch_container_action),
         )
+        .route("/compose/storage/inspect", get(compose::storage::inspect))
+        .route("/compose/storage/import", get(compose::storage::import))
         .route(
             "/compose/projects",
             get(compose::list_projects).post(compose::create_project),

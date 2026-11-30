@@ -1,5 +1,7 @@
 //! Docker Compose 项目查询、详情与配置 API。
 
+pub(super) mod storage;
+
 use crate::api::docker::context::DockerOperationContext;
 use crate::api::docker::images;
 use crate::config;
@@ -50,7 +52,7 @@ pub struct DockerProjectListQuery {
     page_size: Option<usize>,
 }
 
-/// 返回登记项目的分页摘要。
+/// 返回已登记项目与 Docker 发现的外部项目分页摘要。
 pub async fn list_projects(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DockerProjectListQuery>,
@@ -97,9 +99,13 @@ pub async fn project_detail(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let record = load_project_record(&state, &name).await?;
-    let containers = list_project_containers(&state, &record.name).await?;
-    let summary = build_summary(&record, &containers).await;
+    let record = find_project_record(&state, &name).await?;
+    let containers = list_project_containers(&state, &name).await?;
+    let summary = match record {
+        Some(record) => build_summary(&record, &containers).await,
+        None if !containers.is_empty() => build_external_summary(name, &containers),
+        None => return Err(project_not_found(&name, "Docker project not found")),
+    };
     let services = build_services(containers);
     let detail = docker::DockerProjectDetail { summary, services };
     Ok(ApiResponse::success_with_raw("Docker project loaded", Some(detail)).into_response())
@@ -139,9 +145,14 @@ pub async fn update_project_configuration(
     Path(name): Path<String>,
     Json(payload): Json<docker::DockerProjectConfigurationUpdateRequest>,
 ) -> ApiResult<Response> {
-    validate_compose_yaml(&payload.compose_yaml).await?;
     let record = load_project_record(&state, &name).await?;
     docker_projects::ensure_mutable(&record)?;
+    validate_compose_yaml_in(
+        &payload.compose_yaml,
+        Some(FsPath::new(&record.compose_dir)),
+        Some(&record.name),
+    )
+    .await?;
     let expected_revision = payload.expected_revision;
     let next_revision = expected_revision
         .checked_add(1)
@@ -157,9 +168,7 @@ pub async fn update_project_configuration(
 
             let compose_file = PathBuf::from(&record.compose_dir).join(COMPOSE_FILE_NAME);
             let previous = tokio::fs::read(&compose_file).await.ok();
-            let temporary = compose_file.with_extension("yaml.tmp");
-            tokio::fs::write(&temporary, payload.compose_yaml.as_bytes()).await?;
-            tokio::fs::rename(&temporary, &compose_file).await?;
+            storage::write_config(&compose_file, payload.compose_yaml.as_bytes(), None).await?;
 
             let update = sqlx::query(
                 "UPDATE docker_compose_projects SET config_revision = config_revision + 1 \
@@ -214,9 +223,32 @@ pub async fn update_project_configuration(
 
 /// 校验 Compose 配置并返回可直接展示的结果。
 pub async fn validate_configuration(
+    State(state): State<Arc<AppState>>,
     Json(payload): Json<docker::DockerProjectConfigurationValidateRequest>,
 ) -> ApiResult<Response> {
-    let response = match validate_compose_yaml(&payload.compose_yaml).await {
+    let (directory, name) = if let Some(name) = &payload.project_name {
+        let record = load_project_record(&state, name).await?;
+        docker_projects::ensure_mutable(&record)?;
+        (Some(PathBuf::from(record.compose_dir)), Some(record.name))
+    } else {
+        let directory = match &payload.compose_dir {
+            Some(directory) => Some(storage::selected_directory(&state, directory).await?),
+            None => None,
+        };
+        let name = payload
+            .name
+            .as_deref()
+            .map(docker_projects::normalize_project_name)
+            .transpose()?;
+        (directory, name)
+    };
+    let response = match validate_compose_yaml_in(
+        &payload.compose_yaml,
+        directory.as_deref(),
+        name.as_deref(),
+    )
+    .await
+    {
         Ok(()) => docker::DockerProjectConfigurationValidateResponse {
             valid: true,
             error: None,
@@ -242,6 +274,9 @@ pub async fn create_project(
     Json(payload): Json<docker::DockerProjectCreateRequest>,
 ) -> ApiResult<Response> {
     let name = docker_projects::normalize_project_name(&payload.name)?;
+    let directory = storage::selected_directory(&state, &payload.compose_dir).await?;
+    let reservation = storage::Reservation::acquire(&name, &directory)?;
+    storage::check_registered(&state, &directory).await?;
     let exists: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM docker_compose_projects WHERE name = ?1")
             .bind(&name)
@@ -270,7 +305,12 @@ pub async fn create_project(
         Arc::clone(&state),
         task_id,
         name,
-        payload.compose_yaml,
+        CreateProjectStorage {
+            directory,
+            expected_revision: payload.compose_file_revision,
+            yaml: payload.compose_yaml,
+            _reservation: reservation,
+        },
     ));
     Ok(accepted_task(task))
 }
@@ -386,7 +426,7 @@ pub async fn scale_project_service(
     Ok(accepted_task(task))
 }
 
-/// 删除用户项目部署和受管配置，保留卷、镜像与绑定目录。
+/// 删除用户项目部署和平台登记，保留用户配置、目录、卷、镜像与绑定数据。
 pub async fn remove_project(
     State(state): State<Arc<AppState>>,
     context: DockerOperationContext,
@@ -531,12 +571,29 @@ async fn start_lifecycle_task(
     Ok(accepted_task(task))
 }
 
+/// 创建任务的配置及独占目录。
+struct CreateProjectStorage {
+    directory: PathBuf,
+    expected_revision: Option<String>,
+    yaml: String,
+    _reservation: storage::Reservation,
+}
+
+/// 校验并部署项目，失败时回滚本次创建的文件与资源。
 async fn run_create_task(
     state: Arc<AppState>,
     task_id: String,
     name: String,
-    compose_yaml: String,
+    storage: CreateProjectStorage,
 ) {
+    let directory = &storage.directory;
+    let compose_file = directory.join(COMPOSE_FILE_NAME);
+    let applied_file = directory.join(docker_projects::APPLIED_COMPOSE_FILE_NAME);
+    let mut original = None;
+    let mut original_snapshot = None;
+    let mut configuration_written = false;
+    let mut snapshot_written = false;
+    let mut deployment_started = false;
     let result = async {
         docker_project_tasks::update(
             &state.metadata_db,
@@ -545,9 +602,21 @@ async fn run_create_task(
             10,
         )
         .await?;
-        validate_compose_yaml(&compose_yaml).await?;
         let cancellation = require_cancellation(&task_id).await?;
-        let directory = project_directory(&name);
+        if !list_project_containers(&state, &name).await?.is_empty() {
+            return Err(storage::conflict(
+                "Docker already contains containers for this project name",
+            ));
+        }
+        let current = storage::selected_directory(&state, directory.to_str().unwrap()).await?;
+        if &current != directory {
+            return Err(storage::conflict(
+                "Compose storage has changed; select it again",
+            ));
+        }
+        storage::ensure_docker_directory_unused(&state, directory).await?;
+        original_snapshot = storage::read_config(&applied_file).await?;
+        validate_compose_yaml_in(&storage.yaml, Some(directory), Some(&name)).await?;
         docker_project_tasks::update(
             &state.metadata_db,
             &task_id,
@@ -555,15 +624,21 @@ async fn run_create_task(
             25,
         )
         .await?;
-        if tokio::fs::metadata(&directory).await.is_ok() {
-            return Err(ApiError::conflict(
-                ErrorCode::DockerProjectAlreadyExists,
-                "Docker project directory already exists",
+        if cancellation.is_cancelled() {
+            return Err(TaskRunError::Cancelled.into());
+        }
+        original = storage::original_config(directory).await?;
+        if original.as_ref().map(storage::Original::revision) != storage.expected_revision {
+            return Err(storage::conflict(
+                "Compose file has changed; inspect the directory again",
             ));
         }
-        tokio::fs::create_dir_all(&directory).await?;
-        let compose_file = directory.join(COMPOSE_FILE_NAME);
-        tokio::fs::write(&compose_file, compose_yaml.as_bytes()).await?;
+        if original.is_some() {
+            storage::write_config(&compose_file, storage.yaml.as_bytes(), None).await?;
+        } else {
+            storage::create_config(&compose_file, storage.yaml.as_bytes()).await?;
+        }
+        configuration_written = true;
         match crate::services::agent_runtime::load(&state.metadata_db)
             .await
             .map_err(|err| ApiError::Internal(err.to_string()))?
@@ -592,6 +667,7 @@ async fn run_create_task(
         )
         .await?;
         let up_args = compose_up_args(false, true);
+        deployment_started = true;
         match docker_project_tasks::run_tracked_compose_command(
             &state.metadata_db,
             &task_id,
@@ -613,15 +689,24 @@ async fn run_create_task(
             90,
         )
         .await?;
-        tokio::fs::copy(
-            &compose_file,
-            directory.join(docker_projects::APPLIED_COMPOSE_FILE_NAME),
-        )
-        .await?;
+        let current_snapshot = storage::read_config(&applied_file).await?;
+        if current_snapshot.as_ref().map(storage::Original::revision)
+            != original_snapshot.as_ref().map(storage::Original::revision)
+        {
+            return Err(storage::conflict(
+                "The internal Compose snapshot changed during deployment",
+            ));
+        }
+        if original_snapshot.is_some() {
+            storage::write_config(&applied_file, storage.yaml.as_bytes(), None).await?;
+        } else {
+            storage::create_config(&applied_file, storage.yaml.as_bytes()).await?;
+        }
+        snapshot_written = true;
         sqlx::query(
-            "INSERT INTO docker_compose_projects (\
-                name, compose_dir, management_kind, config_revision, applied_revision\
-             ) VALUES (?1, ?2, 'custom', 1, 1)",
+            "INSERT INTO docker_compose_projects
+                (name, compose_dir, management_kind, config_revision, applied_revision)
+             VALUES (?1, ?2, 'custom', 1, 1)",
         )
         .bind(&name)
         .bind(directory.to_string_lossy().as_ref())
@@ -636,7 +721,32 @@ async fn run_create_task(
         }
         Err(error) => {
             let cancelled = error.message.as_ref() == TaskRunError::Cancelled.message();
-            let warning = cleanup_failed_create(&name).await;
+            let mut warnings = Vec::new();
+            if deployment_started {
+                let token = tokio_util::sync::CancellationToken::new();
+                if let Err(error) = docker_project_tasks::run_compose_command(
+                    &name,
+                    &compose_file,
+                    &["down".into(), "--remove-orphans".into()],
+                    &token,
+                )
+                .await
+                {
+                    warnings.push(error.to_string());
+                }
+            }
+            if snapshot_written
+                && let Err(error) =
+                    storage::restore(&applied_file, original_snapshot.as_ref()).await
+            {
+                warnings.push(error.to_string());
+            }
+            if configuration_written
+                && let Err(error) = storage::restore(&compose_file, original.as_ref()).await
+            {
+                warnings.push(error.to_string());
+            }
+            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
             if cancelled {
                 let _ = docker_project_tasks::cancelled(
                     &state.metadata_db,
@@ -806,11 +916,9 @@ async fn run_redeploy_task(
             return Err(TaskRunError::Cancelled.into());
         }
         let compose_file = PathBuf::from(&record.compose_dir).join(COMPOSE_FILE_NAME);
-        tokio::fs::copy(
-            &compose_file,
-            PathBuf::from(&record.compose_dir).join(docker_projects::APPLIED_COMPOSE_FILE_NAME),
-        )
-        .await?;
+        let snapshot =
+            PathBuf::from(&record.compose_dir).join(docker_projects::APPLIED_COMPOSE_FILE_NAME);
+        storage::write_config(&snapshot, &tokio::fs::read(&compose_file).await?, None).await?;
         sqlx::query(
             "UPDATE docker_compose_projects SET applied_revision = config_revision WHERE name = ?1",
         )
@@ -863,6 +971,11 @@ async fn resolve_compose_images(
     command
         .args(["compose", "-f"])
         .arg(compose_file)
+        .current_dir(
+            compose_file
+                .parent()
+                .expect("Compose file has a project directory"),
+        )
         .args(["-p", project, "config", "--format", "json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1456,6 +1569,14 @@ async fn run_remove_task(state: Arc<AppState>, task_id: String, record: DockerPr
         )
         .await?;
         let directory = PathBuf::from(&record.compose_dir);
+        match tokio::fs::canonicalize(&directory).await {
+            Ok(path) if path != directory => {
+                return Err(storage::conflict("Compose storage has moved"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let compose_file = directory.join(COMPOSE_FILE_NAME);
         if tokio::fs::metadata(&compose_file).await.is_ok() {
             run_task_command(
@@ -1467,29 +1588,10 @@ async fn run_remove_task(state: Arc<AppState>, task_id: String, record: DockerPr
         } else {
             remove_stopped_project_containers(&state, &record.name).await?;
         }
-        let trash = directory.with_extension(format!("removing-{}", Uuid::new_v4()));
-        if tokio::fs::metadata(&directory).await.is_ok() {
-            tokio::fs::rename(&directory, &trash).await?;
+        if cancellation.is_cancelled() {
+            return Err(TaskRunError::Cancelled.into());
         }
-        let delete = sqlx::query("DELETE FROM docker_compose_projects WHERE name = ?1")
-            .bind(&record.name)
-            .execute(&state.metadata_db)
-            .await;
-        if let Err(error) = delete {
-            if tokio::fs::metadata(&trash).await.is_ok() {
-                let _ = tokio::fs::rename(&trash, &directory).await;
-            }
-            return Err(error.into());
-        }
-        let cleanup_warning = if tokio::fs::metadata(&trash).await.is_ok() {
-            tokio::fs::remove_dir_all(&trash)
-                .await
-                .err()
-                .map(|error| format!("managed project directory cleanup failed: {error}"))
-        } else {
-            None
-        };
-        Ok::<Option<String>, ApiError>(cleanup_warning)
+        storage::unregister_project(&state.metadata_db, &record.name, &directory).await
     }
     .await;
     match result {
@@ -1599,31 +1701,6 @@ async fn rollback_scale(
     .await
     .err()
     .map(|error| format!("scale rollback failed: {error}"))
-}
-
-async fn cleanup_failed_create(name: &str) -> Option<String> {
-    let directory = project_directory(name);
-    let compose_file = directory.join(COMPOSE_FILE_NAME);
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    let command_warning = if tokio::fs::metadata(&compose_file).await.is_ok() {
-        docker_project_tasks::run_compose_command(
-            name,
-            &compose_file,
-            &["down".into(), "--remove-orphans".into()],
-            &cancellation,
-        )
-        .await
-        .err()
-        .map(|error| error.to_string())
-    } else {
-        None
-    };
-    let directory_warning = tokio::fs::remove_dir_all(&directory)
-        .await
-        .err()
-        .filter(|_| directory.exists())
-        .map(|error| error.to_string());
-    command_warning.or(directory_warning)
 }
 
 async fn preflight_remove(state: &Arc<AppState>, record: &DockerProjectRecord) -> ApiResult<()> {
@@ -1757,7 +1834,7 @@ fn is_cancelled(error: &ApiError) -> bool {
     error.message.as_ref() == TaskRunError::Cancelled.message()
 }
 
-/// 汇总所有登记项目，供项目列表与 Docker 概览共用。
+/// 合并已登记项目及从容器标签发现的项目，供项目列表与 Docker 概览共用。
 pub(crate) async fn load_project_summaries(
     state: &Arc<AppState>,
 ) -> ApiResult<Vec<docker::DockerProjectSummary>> {
@@ -1770,17 +1847,21 @@ pub(crate) async fn load_project_summaries(
                 .build(),
         ))
         .await?;
-    let registered = records
-        .iter()
-        .map(|record| record.name.as_str())
-        .collect::<HashSet<_>>();
+    Ok(summarize_projects(records, containers).await)
+}
+
+/// 优先保留项目登记，再为未登记的 Compose 容器组生成只读摘要。
+async fn summarize_projects(
+    records: Vec<DockerProjectRecord>,
+    containers: Vec<ContainerSummary>,
+) -> Vec<docker::DockerProjectSummary> {
     let mut grouped: HashMap<String, Vec<ContainerSummary>> = HashMap::new();
     for container in containers {
         let project = container
             .labels
             .as_ref()
             .and_then(|labels| labels.get("com.docker.compose.project"));
-        if let Some(project) = project.filter(|project| registered.contains(project.as_str())) {
+        if let Some(project) = project.filter(|project| !project.is_empty()) {
             grouped.entry(project.clone()).or_default().push(container);
         }
     }
@@ -1789,17 +1870,68 @@ pub(crate) async fn load_project_summaries(
         let containers = grouped.remove(&record.name).unwrap_or_default();
         summaries.push(build_summary(&record, &containers).await);
     }
+    summaries.extend(
+        grouped
+            .into_iter()
+            .map(|(name, containers)| build_external_summary(name, &containers)),
+    );
     summaries.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
-    Ok(summaries)
+    summaries
 }
 
+/// 使用登记的配置目录及版本生成项目摘要。
 async fn build_summary(
     record: &DockerProjectRecord,
+    containers: &[ContainerSummary],
+) -> docker::DockerProjectSummary {
+    let file_exists =
+        tokio::fs::metadata(PathBuf::from(&record.compose_dir).join(COMPOSE_FILE_NAME))
+            .await
+            .is_ok();
+    let configuration_state = docker_projects::configuration_state(
+        file_exists,
+        record.config_revision,
+        record.applied_revision,
+    );
+    build_runtime_summary(
+        record.name.clone(),
+        record.created_at,
+        docker_projects::management_for(record.management_kind, record.owner_name.clone()),
+        configuration_state,
+        containers,
+    )
+}
+
+/// 外部项目只展示 Docker 已提供的运行信息，不读取或纳管配置。
+fn build_external_summary(
+    name: String,
+    containers: &[ContainerSummary],
+) -> docker::DockerProjectSummary {
+    let earliest_container = containers
+        .iter()
+        .filter_map(|container| container.created)
+        .min()
+        .unwrap_or_default();
+    build_runtime_summary(
+        name,
+        earliest_container,
+        docker_projects::management_for(docker::DockerProjectManagementKind::External, None),
+        docker::DockerProjectConfigurationState::Untracked,
+        containers,
+    )
+}
+
+/// 从同一批容器统计运行状态与服务数，并按归属生成操作能力。
+fn build_runtime_summary(
+    name: String,
+    created_at: i64,
+    management: docker::DockerProjectManagement,
+    configuration_state: docker::DockerProjectConfigurationState,
     containers: &[ContainerSummary],
 ) -> docker::DockerProjectSummary {
     let mut states = docker::DockerProjectContainerStates::default();
@@ -1814,32 +1946,21 @@ async fn build_summary(
             services.insert(service.clone());
         }
     }
-    let file_exists =
-        tokio::fs::metadata(PathBuf::from(&record.compose_dir).join(COMPOSE_FILE_NAME))
-            .await
-            .is_ok();
-    let configuration_state = docker_projects::configuration_state(
-        file_exists,
-        record.config_revision,
-        record.applied_revision,
-    );
     let runtime_state = docker_projects::runtime_state(&states);
+    let capabilities = docker_projects::capabilities_for(
+        management.kind,
+        runtime_state,
+        configuration_state,
+        states.total > 0,
+    );
     docker::DockerProjectSummary {
-        name: record.name.clone(),
-        created_at: record.created_at,
+        name,
+        created_at,
         runtime_state,
         configuration_state,
         service_count: services.len(),
-        management: docker_projects::management_for(
-            record.management_kind,
-            record.owner_name.clone(),
-        ),
-        capabilities: docker_projects::capabilities_for(
-            record.management_kind,
-            runtime_state,
-            configuration_state,
-            states.total > 0,
-        ),
+        management,
+        capabilities,
         container_states: states,
     }
 }
@@ -1941,21 +2062,31 @@ fn normalize_container(
     })
 }
 
+/// 变更操作必须先加载已登记的项目。
 pub(crate) async fn load_project_record(
     state: &Arc<AppState>,
     name: &str,
 ) -> ApiResult<DockerProjectRecord> {
     let name = docker_projects::normalize_project_name(name)?;
+    find_project_record(state, &name)
+        .await?
+        .ok_or_else(|| project_not_found(&name, "Docker project not found"))
+}
+
+/// 读取项目登记，允许只读详情通过 Docker 查找未登记的项目。
+async fn find_project_record(
+    state: &Arc<AppState>,
+    name: &str,
+) -> ApiResult<Option<DockerProjectRecord>> {
     let row = sqlx::query(
         "SELECT name, compose_dir, management_kind, owner_name, \
          config_revision, applied_revision, created_at \
          FROM docker_compose_projects WHERE name = ?1",
     )
-    .bind(&name)
+    .bind(name)
     .fetch_optional(&state.metadata_db)
-    .await?
-    .ok_or_else(|| project_not_found(&name, "Docker project not found"))?;
-    row_to_record(&row)
+    .await?;
+    row.as_ref().map(row_to_record).transpose()
 }
 
 async fn load_project_records(state: &Arc<AppState>) -> ApiResult<Vec<DockerProjectRecord>> {
@@ -2001,11 +2132,12 @@ async fn list_project_containers(
         .await?)
 }
 
-pub(crate) fn project_directory(name: &str) -> PathBuf {
-    config::compose_root_dir().join("docker").join(name)
-}
-
-pub(crate) async fn validate_compose_yaml(compose_yaml: &str) -> ApiResult<()> {
+/// 在实际项目名和工作目录下校验 Compose 配置。
+async fn validate_compose_yaml_in(
+    compose_yaml: &str,
+    directory: Option<&FsPath>,
+    name: Option<&str>,
+) -> ApiResult<()> {
     let compose_yaml = compose_yaml.trim();
     if compose_yaml.is_empty() {
         return Err(ApiError::validation("Compose configuration is required"));
@@ -2015,8 +2147,19 @@ pub(crate) async fn validate_compose_yaml(compose_yaml: &str) -> ApiResult<()> {
             "Compose configuration must not exceed 1 MiB",
         ));
     }
-    let mut child = Command::new("docker")
-        .args(["compose", "-f", "-", "config", "--format", "json"])
+    let mut command = Command::new("docker");
+    command.arg("compose");
+    if let Some(name) = name {
+        command.args(["-p", name]);
+    }
+    if let Some(directory) = directory {
+        command
+            .arg("--project-directory")
+            .arg(directory)
+            .current_dir(directory);
+    }
+    let mut child = command
+        .args(["-f", "-", "config", "--format", "json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2093,8 +2236,8 @@ fn sanitize_error(value: &str) -> String {
 
 async fn restore_configuration(path: &FsPath, previous: Option<&[u8]>) {
     let result = match previous {
-        Some(contents) => tokio::fs::write(path, contents).await,
-        None => tokio::fs::remove_file(path).await,
+        Some(contents) => storage::write_config(path, contents, None).await,
+        None => storage::remove_file(path).await,
     };
     if let Err(error) = result {
         tracing::error!(path = %path.display(), %error, "failed to restore Compose configuration");
@@ -2109,6 +2252,71 @@ fn project_not_found(name: &str, message: &'static str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 发现外部项目、汇总运行状态，并确保已登记项目不重复显示。
+    #[tokio::test]
+    async fn summarizes_external_projects_without_duplicate_registrations() {
+        use bollard::models::ContainerSummaryStateEnum;
+
+        let registered = DockerProjectRecord {
+            name: "registered".into(),
+            compose_dir: "/nonexistent/veydeck-test-compose".into(),
+            management_kind: docker::DockerProjectManagementKind::Custom,
+            owner_name: None,
+            config_revision: 1,
+            applied_revision: Some(1),
+            created_at: 100,
+        };
+        let compose_container = |project: &str, state, created| ContainerSummary {
+            state: Some(state),
+            created: Some(created),
+            labels: Some(HashMap::from([
+                ("com.docker.compose.project".into(), project.into()),
+                ("com.docker.compose.service".into(), "web".into()),
+            ])),
+            ..Default::default()
+        };
+        let summaries = summarize_projects(
+            vec![registered],
+            vec![
+                compose_container("registered", ContainerSummaryStateEnum::RUNNING, 101),
+                compose_container("homebox-test", ContainerSummaryStateEnum::RUNNING, 103),
+                compose_container("homebox-test", ContainerSummaryStateEnum::EXITED, 102),
+                ContainerSummary::default(),
+            ],
+        )
+        .await;
+        assert_eq!(summaries.len(), 2);
+        let external = &summaries[0];
+        assert_eq!(external.name, "homebox-test");
+        assert_eq!(external.created_at, 102);
+        assert_eq!(
+            external.management.kind,
+            docker::DockerProjectManagementKind::External
+        );
+        assert!(external.management.read_only);
+        assert_eq!(
+            external.runtime_state,
+            docker::DockerProjectRuntimeState::Partial
+        );
+        assert_eq!(
+            external.configuration_state,
+            docker::DockerProjectConfigurationState::Untracked
+        );
+        assert_eq!(external.container_states.total, 2);
+        assert_eq!(external.service_count, 1);
+        assert!(
+            !external.capabilities.can_remove
+                && !external.capabilities.can_stop
+                && !external.capabilities.can_edit_configuration
+                && !external.capabilities.can_redeploy
+        );
+        assert_eq!(
+            summaries[1].management.kind,
+            docker::DockerProjectManagementKind::Custom
+        );
+        assert_eq!(summaries[1].container_states.total, 1);
+    }
 
     #[test]
     fn rejects_reserved_labels_in_map_and_list_forms() {

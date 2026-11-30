@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Docker 普通 Compose 项目创建时可通过文件管理选择存储目录，并导入其中已有的 `compose.yaml` 或 `docker-compose.yaml`。
+- Docker 项目列表自动发现外部部署的 Compose 项目，可只读查看运行状态、服务和容器。
+
+### Changed
+
+- 删除普通 Compose 项目时保留项目目录、配置文件、挂载数据、Docker 卷和镜像。
+
 ### Fixed
 
 - 修复 Docker 应用配置代理后镜像可正常拉取，但搜索镜像、查询标签和解析镜像引用未使用该代理的问题；关闭代理后，这些查询直接连接，不再使用系统环境变量中的代理。

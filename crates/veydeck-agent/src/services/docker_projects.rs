@@ -67,6 +67,7 @@ pub fn management_for(
         DockerProjectManagementKind::Custom => (false, DockerProjectManageVia::Projects),
         DockerProjectManagementKind::Suite => (true, DockerProjectManageVia::SuiteCenter),
         DockerProjectManagementKind::System => (true, DockerProjectManageVia::System),
+        DockerProjectManagementKind::External => (true, DockerProjectManageVia::External),
     };
     DockerProjectManagement {
         kind,

@@ -835,12 +835,28 @@ async fn management_roots(pool: &DbPool) -> Result<Vec<ManagementRoot>, ApiError
             "system" => (FileManagementKind::System, "system"),
             _ => (FileManagementKind::Compose, "dockerProjects"),
         };
-        roots.push(ManagementRoot {
-            path: PathBuf::from(row.try_get::<String, _>("compose_dir").unwrap_or_default()),
-            kind,
-            owner_name: row.try_get("owner_name").ok().flatten(),
-            manage_via,
-        });
+        let directory = PathBuf::from(row.try_get::<String, _>("compose_dir").unwrap_or_default());
+        let owner_name: Option<String> = row.try_get("owner_name").ok().flatten();
+        if kind == FileManagementKind::Compose {
+            for name in [
+                super::docker_projects::COMPOSE_FILE_NAME,
+                super::docker_projects::APPLIED_COMPOSE_FILE_NAME,
+            ] {
+                roots.push(ManagementRoot {
+                    path: directory.join(name),
+                    kind,
+                    owner_name: owner_name.clone(),
+                    manage_via,
+                });
+            }
+        } else {
+            roots.push(ManagementRoot {
+                path: directory,
+                kind,
+                owner_name,
+                manage_via,
+            });
+        }
     }
     roots.push(ManagementRoot {
         path: config::data_dir(),

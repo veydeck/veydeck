@@ -357,6 +357,7 @@ pub enum DockerProjectConfigurationState {
     Applied,
     Pending,
     Missing,
+    Untracked,
 }
 
 /// Compose 项目的管理归属。
@@ -366,15 +367,17 @@ pub enum DockerProjectManagementKind {
     Custom,
     Suite,
     System,
+    External,
 }
 
 impl DockerProjectManagementKind {
-    /// 返回数据库使用的稳定标识。
+    /// 返回项目归属的稳定标识。
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Custom => "custom",
             Self::Suite => "suite",
             Self::System => "system",
+            Self::External => "external",
         }
     }
 }
@@ -386,6 +389,7 @@ pub enum DockerProjectManageVia {
     Projects,
     SuiteCenter,
     System,
+    External,
 }
 
 /// Compose 项目的归属信息。
@@ -482,6 +486,8 @@ pub struct DockerProjectDetail {
 #[serde(rename_all = "camelCase")]
 pub struct DockerProjectCreateRequest {
     pub name: String,
+    pub compose_dir: String,
+    pub compose_file_revision: Option<String>,
     pub compose_yaml: String,
 }
 
@@ -508,6 +514,9 @@ pub struct DockerProjectConfiguration {
 #[serde(rename_all = "camelCase")]
 pub struct DockerProjectConfigurationValidateRequest {
     pub compose_yaml: String,
+    pub compose_dir: Option<String>,
+    pub project_name: Option<String>,
+    pub name: Option<String>,
 }
 
 /// Compose 配置校验响应。

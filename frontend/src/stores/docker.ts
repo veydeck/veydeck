@@ -1581,9 +1581,11 @@ export const useDockerStore = defineStore('docker', () => {
     payload: dockerType.DockerProjectCreateRequest,
   ): Promise<boolean> => {
     if (projectMutationLoading.value) return false
+    const nodeId = nodeStore.currentNodeId || 'local'
     projectMutationLoading.value = true
     try {
       const res = await dockerClient.value.createComposeProject(payload)
+      if (nodeId !== (nodeStore.currentNodeId || 'local')) return false
       if (!res.success || !res.data) {
         toastStore.error(res.message || t('common.unknownError'))
         return false
@@ -1702,9 +1704,10 @@ export const useDockerStore = defineStore('docker', () => {
   /** 仅使用 Agent Compose 语义校验配置，不执行本地降级。 */
   const validateComposeYaml = async (
     composeYaml: string,
+    context?: { composeDir?: string; projectName?: string; name?: string },
   ): Promise<dockerType.DockerProjectConfigurationValidateResponse | null> => {
     projectConfigurationError.value = null
-    const res = await dockerClient.value.validateComposeYaml({ composeYaml })
+    const res = await dockerClient.value.validateComposeYaml({ composeYaml, ...context })
     if (!res.success || !res.data) {
       projectConfigurationError.value = res.message || t('common.unknownError')
       return null

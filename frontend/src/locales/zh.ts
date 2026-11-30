@@ -922,6 +922,7 @@ const zh: typeof en = {
           custom: '用户项目',
           suite: '套件',
           system: '系统',
+          external: '外部部署',
         },
         actions: {
           create: '创建项目',
@@ -942,6 +943,13 @@ const zh: typeof en = {
           title: '创建项目',
           name: '项目名称',
           compose: 'Compose 配置 (YAML)',
+          storageDirectory: '存储目录',
+          chooseStorage: '选择存储目录',
+          overwriteStorage: '创建时将覆盖 {path}',
+          importTitle: '导入已有 Compose 配置',
+          importDescription: '选择要导入到编辑器的配置文件。',
+          importReplace: '导入后将替换编辑器中的现有内容。',
+          skipImport: '不导入',
           fillExample: '填入示例',
           exampleConfirmTitle: '覆盖 Compose 配置',
           exampleConfirm: '当前编辑器已有内容，确认使用示例配置覆盖吗？',
@@ -954,6 +962,7 @@ const zh: typeof en = {
             applied: '已应用',
             pending: '待部署',
             missing: '配置缺失',
+            untracked: '未跟踪',
           },
           invalid: 'Compose 配置无效',
           saveOnlyTitle: '保存不会修改当前运行环境',
@@ -968,7 +977,7 @@ const zh: typeof en = {
         remove: {
           title: '删除项目',
           confirm:
-            '确认删除项目“{name}”？将移除项目容器、项目网络和受管配置；命名卷、镜像和宿主机绑定数据会保留。',
+            '确认删除项目「{name}」？项目容器和专用网络将被移除。项目目录及其中的文件（含 Compose 配置）、挂载数据、Docker 卷和镜像会保留。',
         },
         detail: {
           title: '项目详情 · {name}',
@@ -986,6 +995,7 @@ const zh: typeof en = {
             suite_center: '请前往套件中心执行生命周期操作。',
             system: '系统项目仅允许查看。',
             projects: '',
+            external: '此项目在 Veydeck 之外部署，可查看运行状态和容器。请使用原部署方式管理。',
           },
           scale: '伸缩',
           scaleTitle: '调整 {service} 副本数',
@@ -1759,6 +1769,8 @@ const zh: typeof en = {
       },
     },
     fileManager: {
+      selectCurrentDirectory: '选择当前目录',
+      selectSelectedDirectory: '选择所选目录',
       appName: '文件管理',
       guardBusy: '文件管理器正在执行文件操作，请等待完成。',
       guardOpen: '文件管理器仍在打开，请先关闭该窗口。',

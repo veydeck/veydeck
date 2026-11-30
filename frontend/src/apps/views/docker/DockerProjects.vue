@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /** Docker Compose 项目管理页：查询、配置、部署进度与节点变化均在模块内处理。 */
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { load as parseYaml, YAMLException } from 'js-yaml'
 import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
+import { useWindowManagerStore } from '@/stores/window-manager'
+import { dockerApi } from '@/api/modules/docker'
 import { useConfirmationModalStore } from '@/stores/confirmation-modal'
 import type * as dockerType from '@/api/interface/docker'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
@@ -32,6 +34,14 @@ const { t } = useI18n()
 const store = useDockerStore()
 const nodeStore = useNodeStore()
 const confirmationStore = useConfirmationModalStore()
+const windows = useWindowManagerStore()
+const pickerId = `compose-storage-picker-${useId()}`
+const createNode = ref('')
+const inspection = ref<dockerType.DockerComposeStorageInspection>()
+const storageBusy = ref(false)
+const importVisible = ref(false)
+const importError = ref('')
+let storageRequest = 0
 
 const keyword = ref('')
 const managementKind = ref<dockerType.DockerProjectManagementKind | ''>('')
@@ -53,6 +63,80 @@ const createForm = reactive({
   name: '',
   composeYaml: '',
 })
+
+const composeDir = computed(() => inspection.value?.composeDir ?? '')
+
+/** 将异步检查限定在发起请求的节点和当前创建表单。 */
+function currentStorageRequest(sequence: number) {
+  return (
+    sequence === storageRequest &&
+    viewMode.value === 'create' &&
+    createNode.value === (nodeStore.currentNodeId || 'local')
+  )
+}
+
+/** 清理目录选择及导入请求，避免晚到的响应更改已切换的表单。 */
+function resetCreateStorage() {
+  storageRequest++
+  windows.closeWindow(pickerId)
+  inspection.value = undefined
+  storageBusy.value = false
+  importVisible.value = false
+  importError.value = ''
+}
+
+/** 检查用户选中的目录，有候选文件时打开导入提示。 */
+async function inspectStorage(path: string) {
+  const sequence = ++storageRequest
+  storageBusy.value = true
+  createError.value = ''
+  const result = await dockerApi.forNode(createNode.value).inspectComposeStorage(path)
+  if (!currentStorageRequest(sequence)) return
+  storageBusy.value = false
+  if (!result.success || !result.data) {
+    createError.value = result.message || t('common.unknownError')
+    return
+  }
+  inspection.value = result.data
+  importError.value = ''
+  importVisible.value = result.data.files.length > 0
+}
+
+/** 打开一个独立的文件管理选择窗口，绑定创建表单所属节点。 */
+function openStoragePicker() {
+  const sequence = ++storageRequest
+  windows.openWindowWithPayload(
+    'file-manager',
+    {
+      nodeId: createNode.value,
+      path: inspection.value?.composeDir,
+      onDirectorySelected: (path: string) => {
+        if (currentStorageRequest(sequence)) void inspectStorage(path)
+      },
+    },
+    { instanceId: pickerId, title: t('app.docker.projects.create.chooseStorage') },
+  )
+}
+
+/** 按用户明确选择读取已存在的配置并放入编辑器。 */
+async function importStorageFile(fileName: string) {
+  const directory = inspection.value?.composeDir
+  if (!directory || storageBusy.value) return
+  const sequence = ++storageRequest
+  storageBusy.value = true
+  importError.value = ''
+  const result = await dockerApi
+    .forNode(createNode.value)
+    .importComposeStorageFile(directory, fileName)
+  if (!currentStorageRequest(sequence)) return
+  storageBusy.value = false
+  if (result.success && result.data) {
+    updateCreateYaml(result.data.composeYaml)
+    importVisible.value = false
+  } else {
+    importError.value = result.message || t('common.unknownError')
+  }
+}
 
 const columns = computed<VeyTableColumn[]>(() => [
   { label: t('app.docker.projects.columns.name'), minWidth: 220, slot: 'name' },
@@ -77,6 +161,7 @@ const managementOptions = computed(() => [
   { label: t('app.docker.projects.management.custom'), value: 'custom' },
   { label: t('app.docker.projects.management.suite'), value: 'suite' },
   { label: t('app.docker.projects.management.system'), value: 'system' },
+  { label: t('app.docker.projects.management.external'), value: 'external' },
 ])
 const runtimeOptions = computed(() => [
   { label: t('app.docker.projects.filters.allStatus'), value: '' },
@@ -143,6 +228,8 @@ const closeDetail = () => {
   store.clearComposeProjectDetail()
 }
 const openCreate = () => {
+  resetCreateStorage()
+  createNode.value = nodeStore.currentNodeId || 'local'
   createError.value = ''
   Object.assign(createForm, {
     name: '',
@@ -153,6 +240,7 @@ const openCreate = () => {
 /** 放弃当前创建表单并恢复项目列表。 */
 const closeCreate = () => {
   if (createBusy.value) return
+  resetCreateStorage()
   createError.value = ''
   Object.assign(createForm, {
     name: '',
@@ -173,16 +261,24 @@ const fillComposeExample = async () => {
   createForm.composeYaml = composeExample
 }
 const submitCreate = async () => {
-  if (createSubmitting.value) return
+  if (createSubmitting.value || storageBusy.value || !composeDir.value) return
+  windows.closeWindow(pickerId)
+  const sequence = storageRequest
   createError.value = ''
   if (createYamlError.value) return
   const payload = {
     name: createForm.name.trim(),
+    composeDir: composeDir.value,
+    composeFileRevision: inspection.value?.composeFileRevision ?? undefined,
     composeYaml: createForm.composeYaml,
   }
   createSubmitting.value = true
   try {
-    const validation = await store.validateComposeYaml(payload.composeYaml)
+    const validation = await store.validateComposeYaml(payload.composeYaml, {
+      name: payload.name,
+      composeDir: payload.composeDir,
+    })
+    if (!currentStorageRequest(sequence)) return
     if (!validation) {
       createError.value = store.projectConfigurationError || t('common.unknownError')
       return
@@ -191,7 +287,8 @@ const submitCreate = async () => {
       createError.value = validation.error || t('app.docker.projects.configuration.invalid')
       return
     }
-    if (!(await store.createComposeProject(payload))) return
+    if (!(await store.createComposeProject(payload)) || !currentStorageRequest(sequence)) return
+    resetCreateStorage()
     viewMode.value =
       store.projectDeploymentProgress?.operation === 'create' ? 'create-progress' : 'list'
   } finally {
@@ -235,7 +332,9 @@ const saveConfiguration = async () => {
   if (!store.projectConfiguration) return
   configurationError.value = ''
   if (configurationYamlError.value) return
-  const validation = await store.validateComposeYaml(configurationYaml.value)
+  const validation = await store.validateComposeYaml(configurationYaml.value, {
+    projectName: configurationProjectName.value,
+  })
   if (!validation?.valid) {
     configurationError.value =
       validation?.error ||
@@ -357,6 +456,8 @@ watch(
 watch(
   () => nodeStore.currentNodeId,
   () => {
+    resetCreateStorage()
+    if (viewMode.value === 'create') viewMode.value = 'list'
     closeDetail()
     closeConfiguration()
     void Promise.all([loadProjects(1), store.recoverActiveComposeDeployment()])
@@ -367,6 +468,7 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibility)
 })
 onUnmounted(() => {
+  resetCreateStorage()
   document.removeEventListener('visibilitychange', handleVisibility)
 })
 </script>
@@ -449,7 +551,14 @@ onUnmounted(() => {
             </button>
           </template>
           <template #management="{ row }: { row: dockerType.DockerProjectSummary }">
-            <VeyTag :type="row.management.kind === 'custom' ? 'default' : 'primary'">
+            <VeyTag
+              :type="
+                row.management.kind === 'suite' || row.management.kind === 'system'
+                  ? 'primary'
+                  : 'default'
+              "
+              :data-management-kind="row.management.kind"
+            >
               {{ t(`app.docker.projects.management.${row.management.kind}`) }}
             </VeyTag>
           </template>
@@ -507,6 +616,34 @@ onUnmounted(() => {
         >
           <VeyInput id="docker-project-name" v-model="createForm.name" name="projectName" />
         </VeyFormItem>
+        <VeyFormItem
+          :label="t('app.docker.projects.create.storageDirectory')"
+          for="docker-project-storage"
+          required
+        >
+          <div class="storage-picker" data-ui="compose-storage">
+            <VeyButton
+              id="docker-project-storage"
+              type="secondary"
+              :disabled="createBusy || storageBusy"
+              :aria-label="t('app.docker.projects.create.chooseStorage')"
+              class="storage-picker-button"
+              data-ui="compose-storage-picker"
+              @click="openStoragePicker"
+              ><span class="storage-path">{{
+                composeDir || t('app.docker.projects.create.chooseStorage')
+              }}</span></VeyButton
+            >
+          </div>
+        </VeyFormItem>
+        <VeyAlert
+          v-if="inspection?.composeFileRevision"
+          type="warning"
+          :title="
+            t('app.docker.projects.create.overwriteStorage', { path: `${composeDir}/compose.yaml` })
+          "
+          data-ui="compose-storage-overwrite"
+        />
         <div class="compose-field" data-ui="compose-configuration-field">
           <div class="compose-field-header">
             <div id="docker-project-compose-label" class="compose-field-label">
@@ -547,7 +684,7 @@ onUnmounted(() => {
         <VeyButton
           type="primary"
           :loading="createBusy"
-          :disabled="Boolean(createYamlError) || createBusy"
+          :disabled="Boolean(createYamlError) || createBusy || storageBusy || !composeDir"
           data-ui="project-create-submit"
           @click="submitCreate"
         >
@@ -577,6 +714,38 @@ onUnmounted(() => {
         </VeyButton>
       </template>
     </DockerContentWorkspace>
+
+    <VeyDialog
+      :visible="importVisible"
+      :title="t('app.docker.projects.create.importTitle')"
+      width="520px"
+      data-ui="compose-storage-import"
+      @close="!storageBusy && (importVisible = false)"
+    >
+      <div class="dialog-content" data-slot="body">
+        <p>{{ t('app.docker.projects.create.importDescription') }}</p>
+        <VeyAlert
+          v-if="createForm.composeYaml.trim()"
+          type="warning"
+          :title="t('app.docker.projects.create.importReplace')"
+        />
+        <VeyAlert v-if="importError" type="error" :title="importError" />
+        <VeyButton
+          v-for="file in inspection?.files"
+          :key="file"
+          :disabled="storageBusy"
+          :data-file-name="file"
+          data-ui="compose-storage-import-file"
+          @click="importStorageFile(file)"
+          >{{ file }}</VeyButton
+        >
+      </div>
+      <template #footer>
+        <VeyButton :disabled="storageBusy" @click="importVisible = false">
+          {{ t('app.docker.projects.create.skipImport') }}
+        </VeyButton>
+      </template>
+    </VeyDialog>
 
     <DockerProjectDetailDrawer
       v-model="detailVisible"
@@ -710,6 +879,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.storage-picker,
+.storage-picker-button {
+  width: 100%;
+  min-width: 0;
+}
+.storage-picker-button {
+  justify-content: flex-start;
+  text-align: start;
+}
+.storage-path {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .project-page {
   height: 100%;
   min-height: 0;

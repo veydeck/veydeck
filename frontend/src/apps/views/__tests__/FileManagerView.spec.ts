@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   detail: vi.fn(),
   readFile: vi.fn(),
   open: vi.fn(),
+  close: vi.fn(),
   subscribe: vi.fn(() => vi.fn()),
   upload: vi.fn(),
   tasks: vi.fn(),
@@ -59,6 +60,7 @@ vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ currentNodeId: 'local' 
 vi.mock('@/stores/window-manager', () => ({
   useWindowManagerStore: () => ({
     openWindowWithPayload: api.open,
+    closeWindow: api.close,
     updateWindowRuntimeState: vi.fn(),
     get openWindows() {
       return api.windows.openWindows
@@ -183,6 +185,37 @@ describe('desktop file manager', () => {
       ),
     }
   }
+  it('选择目录时返回当前节点的路径并关闭选择窗口', async () => {
+    const select = vi.fn()
+    const wrapper = render({ nodeId: 'compose-node', onDirectorySelected: select })
+    await flushPromises()
+    const confirm = wrapper.get('[data-ui="file-select-current-directory"]')
+    expect(confirm.text()).toBe('选择当前目录')
+    await confirm.trigger('click')
+    expect(api.scope).toHaveBeenCalledWith('compose-node')
+    expect(select).toHaveBeenCalledWith('/home')
+    expect(api.close).toHaveBeenCalledWith('file-window')
+  })
+
+  it('单击目录图标后提交子目录，文件和多选均不可提交', async () => {
+    api.list.mockResolvedValue(
+      page([{ ...entry(0), name: 'docker', path: '/home/docker', kind: 'directory' }, entry(1)]),
+    )
+    const select = vi.fn()
+    const wrapper = render({ onDirectorySelected: select })
+    await flushPromises()
+    const confirm = wrapper.get<HTMLButtonElement>('[data-ui="file-select-current-directory"]')
+    const [folder, file] = wrapper.findAll('[data-ui="file-entry"]')
+    await file!.trigger('click')
+    expect(confirm.element.disabled).toBe(true)
+    await folder!.trigger('click', { ctrlKey: true })
+    expect(confirm.element.disabled).toBe(true)
+    await folder!.trigger('click')
+    expect(confirm.text()).toBe('选择所选目录')
+    await confirm.trigger('click')
+    expect(select).toHaveBeenCalledExactlyOnceWith('/home/docker')
+  })
+
   it('菜单使用实际套件图标，发送交给任务中心且文件窗口不显示进度', async () => {
     installedCapture()
     const { wrapper, action } = await captureMenu()

@@ -129,7 +129,13 @@ const submitScale = async () => {
       <VeyAlert
         v-if="summary?.management.readOnly"
         type="info"
-        :title="t('app.docker.projects.detail.readOnlyTitle')"
+        :title="
+          t(
+            summary.management.kind === 'external'
+              ? 'app.docker.projects.management.external'
+              : 'app.docker.projects.detail.readOnlyTitle',
+          )
+        "
         :description="t(`app.docker.projects.detail.readOnly.${summary.management.manageVia}`)"
         show-icon
       />

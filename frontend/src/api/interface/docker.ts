@@ -435,9 +435,9 @@ export interface DockerContainerDetail {
 }
 
 export type DockerProjectRuntimeState = 'running' | 'partial' | 'stopped' | 'unknown'
-export type DockerProjectConfigurationState = 'applied' | 'pending' | 'missing'
-export type DockerProjectManagementKind = 'custom' | 'suite' | 'system'
-export type DockerProjectManageVia = 'projects' | 'suite_center' | 'system'
+export type DockerProjectConfigurationState = 'applied' | 'pending' | 'missing' | 'untracked'
+export type DockerProjectManagementKind = 'custom' | 'suite' | 'system' | 'external'
+export type DockerProjectManageVia = 'projects' | 'suite_center' | 'system' | 'external'
 
 /** Compose 项目的容器状态分布。 */
 export interface DockerProjectContainerStates {
@@ -524,7 +524,16 @@ export interface DockerProjectDetail {
 /** Compose 项目创建请求。 */
 export interface DockerProjectCreateRequest {
   name: string
+  composeDir: string
+  composeFileRevision?: string
   composeYaml: string
+}
+
+/** 可导入的 Compose 配置文件及当前覆盖版本。 */
+export interface DockerComposeStorageInspection {
+  composeDir: string
+  files: string[]
+  composeFileRevision: string | null
 }
 
 /** Compose 项目配置。 */

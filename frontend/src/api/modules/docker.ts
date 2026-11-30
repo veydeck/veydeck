@@ -119,6 +119,16 @@ const createScopedDockerApi = (nodeId?: string) => ({
       buildDockerPath(`/agent/docker/compose/projects/${encodeURIComponent(name)}`, nodeId),
     )
   },
+  inspectComposeStorage: (composeDir: string) =>
+    http.get<docker.DockerComposeStorageInspection>(
+      buildDockerPath('/agent/docker/compose/storage/inspect', nodeId),
+      { composeDir },
+    ),
+  importComposeStorageFile: (composeDir: string, fileName: string) =>
+    http.get<{ composeYaml: string }>(
+      buildDockerPath('/agent/docker/compose/storage/import', nodeId),
+      { composeDir, fileName },
+    ),
   createComposeProject: (payload: docker.DockerProjectCreateRequest) => {
     return http.post<docker.DockerProjectTask>(
       buildDockerPath('/agent/docker/compose/projects', nodeId),
@@ -178,7 +188,11 @@ const createScopedDockerApi = (nodeId?: string) => ({
       payload,
     )
   },
-  validateComposeYaml: (payload: { composeYaml: string }) => {
+  validateComposeYaml: (payload: {
+    composeYaml: string
+    composeDir?: string
+    projectName?: string
+  }) => {
     return http.post<docker.DockerProjectConfigurationValidateResponse>(
       buildDockerPath('/agent/docker/compose/configurations/validate', nodeId),
       payload,

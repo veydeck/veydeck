@@ -2,7 +2,8 @@ import { defineComponent, h, nextTick, reactive } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DockerProjectTask } from '@/api/interface/docker'
+import type { DockerProjectSummary, DockerProjectTask } from '@/api/interface/docker'
+import { VeyActionMenu } from '@/components/ui'
 import en from '@/locales/en'
 import zh from '@/locales/zh'
 import DockerProjects from '../DockerProjects.vue'
@@ -10,10 +11,22 @@ import DockerProjects from '../DockerProjects.vue'
 const state = vi.hoisted(() => ({
   docker: {} as Record<string, unknown>,
   node: { currentNodeId: 'local' },
+  windows: { openWindowWithPayload: vi.fn(), closeWindow: vi.fn() },
+  inspect: vi.fn(),
+  importFile: vi.fn(),
 }))
 
 vi.mock('@/stores/docker', () => ({ useDockerStore: () => state.docker }))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => state.node }))
+vi.mock('@/stores/window-manager', () => ({ useWindowManagerStore: () => state.windows }))
+vi.mock('@/api/modules/docker', () => ({
+  dockerApi: {
+    forNode: () => ({
+      inspectComposeStorage: state.inspect,
+      importComposeStorageFile: state.importFile,
+    }),
+  },
+}))
 vi.mock('@/stores/confirmation-modal', () => ({
   useConfirmationModalStore: () => ({ showConfirmation: vi.fn() }),
 }))
@@ -82,6 +95,7 @@ const setupStore = (task: DockerProjectTask | null = null) => {
     closeProjectDeploymentProgress: vi.fn(() => {
       state.docker.projectDeploymentProgressVisible = false
     }),
+    fetchComposeProjectDetail: vi.fn().mockResolvedValue(true),
     clearComposeProjectDetail: vi.fn(),
     clearComposeProjectConfiguration: vi.fn(),
     validateComposeYaml: vi.fn().mockResolvedValue({ valid: true }),
@@ -115,10 +129,50 @@ const mountView = () =>
     },
   })
 
+/** 模拟文件管理返回已经明确选择的空目录。 */
+async function chooseEmptyDirectory(wrapper: ReturnType<typeof mountView>, composeDir: string) {
+  state.inspect.mockResolvedValueOnce({
+    success: true,
+    data: { composeDir, files: [], composeFileRevision: null },
+  })
+  await wrapper.get('[data-ui="compose-storage-picker"]').trigger('click')
+  state.windows.openWindowWithPayload.mock.lastCall?.[1].onDirectorySelected(composeDir)
+  await flushPromises()
+}
+
 describe('DockerProjects deployment dialogs', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
     setupStore()
+  })
+
+  it('在项目列表标明外部部署并只提供详情入口', async () => {
+    const project: DockerProjectSummary = {
+      name: 'homebox-test',
+      createdAt: 100,
+      runtimeState: 'running',
+      configurationState: 'untracked',
+      serviceCount: 1,
+      containerStates: { total: 1, running: 1, paused: 0, restarting: 0, exited: 0, other: 0 },
+      management: { kind: 'external', readOnly: true, manageVia: 'external' },
+      capabilities: {
+        canStart: false,
+        canStop: false,
+        canRestart: false,
+        canRedeploy: false,
+        canEditConfiguration: false,
+        canScale: false,
+        canRemove: false,
+      },
+    }
+    state.docker.composeProjects = [project]
+    state.docker.projectTotal = 1
+    const wrapper = mountView()
+    expect(wrapper.get('[data-management-kind="external"]').text()).toBe('外部部署')
+    expect(wrapper.getComponent(VeyActionMenu).props('actions')).toHaveLength(1)
+    await wrapper.get('button.project-name').trigger('click')
+    expect(state.docker.fetchComposeProjectDetail).toHaveBeenCalledWith('homebox-test')
+    wrapper.unmount()
   })
 
   it('重新部署选项展示可点击的拉取镜像文案', async () => {
@@ -148,6 +202,8 @@ describe('DockerProjects deployment dialogs', () => {
     expect(document.body.querySelector('[data-ui="project-create-dialog"]')).toBeNull()
     expect(wrapper.find('[data-ui="workspace-header-back"]').text()).toBe('返回')
     expect(wrapper.findAll('[data-slot="footer"] button')).toHaveLength(1)
+    await wrapper.find('#docker-project-name').setValue('demo')
+    expect(wrapper.find('[data-ui="compose-storage-picker"]').text()).toBe('选择存储目录')
     const editor = wrapper.find('[data-ui="monaco-editor-stub"]').element as HTMLTextAreaElement
     const invalidYaml =
       'services:\n  app:\n    image: nginx:latest\n    name: test\n    user: admin\n    asdsdas'
@@ -174,9 +230,63 @@ describe('DockerProjects deployment dialogs', () => {
 
     expect(createView.element.querySelector('[data-ui="compose-yaml-error"]')).toBeNull()
     expect(
+      wrapper.get<HTMLButtonElement>('[data-ui="project-create-submit"]').element.disabled,
+    ).toBe(true)
+    await wrapper.get('[data-ui="compose-storage-picker"]').trigger('click')
+    state.windows.closeWindow(state.windows.openWindowWithPayload.mock.lastCall?.[2].instanceId)
+    expect(
+      wrapper.get<HTMLButtonElement>('[data-ui="project-create-submit"]').element.disabled,
+    ).toBe(true)
+    await chooseEmptyDirectory(wrapper, '/srv/demo')
+    expect(
       (createView.element.querySelector('[data-ui="project-create-submit"]') as HTMLButtonElement)
         .disabled,
     ).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('从文件管理选定目录后，导入指定配置并提交覆盖版本', async () => {
+    state.inspect.mockResolvedValueOnce({
+      success: true,
+      data: {
+        composeDir: '/srv/app',
+        files: ['compose.yaml', 'docker-compose.yaml'],
+        composeFileRevision: 'original-revision',
+      },
+    })
+    const yaml = 'services:\n  web:\n    image: nginx:latest\n'
+    state.importFile.mockResolvedValueOnce({ success: true, data: { composeYaml: yaml } })
+    const wrapper = mountView()
+    ;(wrapper.vm as unknown as { openCreate: () => void }).openCreate()
+    await flushPromises()
+    await wrapper.find('#docker-project-name').setValue('example')
+    await wrapper.find('[data-ui="compose-storage-picker"]').trigger('click')
+    const payload = state.windows.openWindowWithPayload.mock.lastCall?.[1]
+    expect(payload.nodeId).toBe('local')
+    payload.onDirectorySelected('/srv/app')
+    await flushPromises()
+
+    expect(wrapper.find('[data-ui="compose-storage-picker"]').text()).toBe('/srv/app')
+    expect(wrapper.find('[data-ui="compose-storage-overwrite"]').text()).toContain(
+      '/srv/app/compose.yaml',
+    )
+    const file = document.body.querySelector<HTMLButtonElement>(
+      '[data-ui="compose-storage-import-file"][data-file-name="docker-compose.yaml"]',
+    )
+    expect(file).not.toBeNull()
+    file?.click()
+    await flushPromises()
+    expect(state.importFile).toHaveBeenCalledWith('/srv/app', 'docker-compose.yaml')
+    await wrapper.find('#docker-project-name').setValue('renamed')
+    expect(wrapper.find('[data-ui="compose-storage-picker"]').text()).toBe('/srv/app')
+    await wrapper.find('[data-ui="project-create-submit"]').trigger('click')
+    await flushPromises()
+    expect(state.docker.createComposeProject).toHaveBeenCalledWith({
+      name: 'renamed',
+      composeDir: '/srv/app',
+      composeFileRevision: 'original-revision',
+      composeYaml: yaml,
+    })
     wrapper.unmount()
   })
 
@@ -208,6 +318,7 @@ describe('DockerProjects deployment dialogs', () => {
     ;(wrapper.vm as unknown as { openCreate: () => void }).openCreate()
     await nextTick()
     await wrapper.find('#docker-project-name').setValue('snapshot-project')
+    await chooseEmptyDirectory(wrapper, '/srv/snapshot-project')
     await wrapper
       .find('[data-ui="monaco-editor-stub"]')
       .setValue('services:\n  app:\n    image: nginx:latest\n')
@@ -222,6 +333,7 @@ describe('DockerProjects deployment dialogs', () => {
     await flushPromises()
     expect(state.docker.createComposeProject).toHaveBeenCalledWith({
       name: 'snapshot-project',
+      composeDir: '/srv/snapshot-project',
       composeYaml: 'services:\n  app:\n    image: nginx:latest\n',
     })
     wrapper.unmount()
@@ -242,6 +354,7 @@ describe('DockerProjects deployment dialogs', () => {
     await nextTick()
 
     await wrapper.find('#docker-project-name').setValue('demo-project')
+    await chooseEmptyDirectory(wrapper, '/srv/demo-project')
     const editor = wrapper.find('[data-ui="monaco-editor-stub"]')
     await editor.setValue('services:\n  app:\n    image: nginx:latest\n')
     await wrapper.find('[data-ui="project-create-submit"]').trigger('click')
