@@ -22,6 +22,7 @@ import {
   VeyActionMenu,
   VeyAlert,
   VeyButton,
+  VeyDateTimeRangePicker,
   VeyDescriptions,
   VeyDrawer,
   VeyEmpty,
@@ -34,6 +35,7 @@ import {
   VeyTable,
   VeyTag,
 } from '@/components/ui'
+import type { DateTimeRangeValue } from '@/components/ui/VeyDateTimeRangePicker.vue'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 
 defineProps<{
@@ -41,7 +43,7 @@ defineProps<{
   payload?: Record<string, unknown>
 }>()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const toastStore = useToastStore()
 const centerStore = useNotificationCenterStore()
 const windowStore = useWindowManagerStore()
@@ -56,8 +58,16 @@ const category = ref<'all' | NotificationCategory>('all')
 const attentionLevel = ref<'all' | NotificationAttentionLevel>('all')
 const module = ref<'all' | OperationModule>('all')
 const keyword = ref('')
-const createdFrom = ref('')
-const createdTo = ref('')
+const createdRange = ref<DateTimeRangeValue>({ startAt: null, endAt: null })
+const weekDays = computed(() =>
+  ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].map((day) => t(`common.weekdays.${day}`)),
+)
+const timeShortcuts = computed(() =>
+  (['15m', '1h', '24h', '7d', 'today'] as const).map((value) => ({
+    value,
+    label: t(`app.notificationCenter.filters.timeShortcuts.${value}`),
+  })),
+)
 const filtersExpanded = ref(false)
 const selectedIds = ref<string[]>([])
 
@@ -163,8 +173,8 @@ const hasQueryFilters = computed(
     attentionLevel.value !== 'all' ||
     module.value !== 'all' ||
     keyword.value.trim() !== '' ||
-    createdFrom.value !== '' ||
-    createdTo.value !== '',
+    createdRange.value.startAt !== null ||
+    createdRange.value.endAt !== null,
 )
 const emptyDescription = computed(() => {
   if (hasQueryFilters.value) return t('app.notificationCenter.emptyFiltered')
@@ -255,8 +265,14 @@ function buildQuery() {
     categories: category.value === 'all' ? undefined : [category.value],
     attentionLevels: attentionLevel.value === 'all' ? undefined : [attentionLevel.value],
     modules: module.value === 'all' ? undefined : [module.value],
-    createdFrom: createdFrom.value ? new Date(createdFrom.value).toISOString() : undefined,
-    createdTo: createdTo.value ? new Date(createdTo.value).toISOString() : undefined,
+    createdFrom:
+      createdRange.value.startAt !== null
+        ? new Date(createdRange.value.startAt).toISOString()
+        : undefined,
+    createdTo:
+      createdRange.value.endAt !== null
+        ? new Date(createdRange.value.endAt).toISOString()
+        : undefined,
     keyword: keyword.value.trim() || undefined,
   }
 }
@@ -545,8 +561,8 @@ onBeforeUnmount(() => {
               : t('app.notificationCenter.moreFilters')
           }}
         </VeyButton>
-        <VeyButton :loading="refreshing" @click="loadNotifications(true)">
-          {{ t('app.notificationCenter.refresh') }}
+        <VeyButton type="primary" data-ui="search-notifications" @click="applyFilters">
+          {{ t('common.search') }}
         </VeyButton>
         <VeyButton
           :disabled="centerStore.unreadCount === 0"
@@ -607,30 +623,24 @@ onBeforeUnmount(() => {
           :options="moduleOptions"
         />
       </VeyFormItem>
-      <VeyFormItem
-        :label="t('app.notificationCenter.filters.from')"
-        for="notification-created-from"
-      >
-        <VeyInput
-          id="notification-created-from"
-          v-model="createdFrom"
-          name="notificationCreatedFrom"
-          type="datetime-local"
-          :aria-label="t('app.notificationCenter.filters.from')"
+      <VeyFormItem class="time-range-filter" :label="t('app.notificationCenter.filters.timeRange')">
+        <VeyDateTimeRangePicker
+          v-model="createdRange"
+          data-slot="created-time-range"
+          :placeholder="t('app.notificationCenter.filters.timeRange')"
+          :start-label="t('app.notificationCenter.filters.from')"
+          :end-label="t('app.notificationCenter.filters.to')"
+          :shortcuts-label="t('app.notificationCenter.filters.shortcuts')"
+          :calendar-label="t('app.notificationCenter.filters.calendar')"
+          :time-label="t('app.notificationCenter.filters.time')"
+          :clear-label="t('common.clear')"
+          :confirm-label="t('common.confirm')"
+          :cancel-label="t('common.cancel')"
+          :locale="locale"
+          :week-days="weekDays"
+          :shortcuts="timeShortcuts"
         />
       </VeyFormItem>
-      <VeyFormItem :label="t('app.notificationCenter.filters.to')" for="notification-created-to">
-        <VeyInput
-          id="notification-created-to"
-          v-model="createdTo"
-          name="notificationCreatedTo"
-          type="datetime-local"
-          :aria-label="t('app.notificationCenter.filters.to')"
-        />
-      </VeyFormItem>
-      <VeyButton class="apply-filter-button" type="primary" @click="applyFilters">
-        {{ t('common.search') }}
-      </VeyButton>
     </div>
 
     <VeyAlert
@@ -848,8 +858,9 @@ onBeforeUnmount(() => {
   margin-bottom: 0;
 }
 
-.apply-filter-button {
-  align-self: flex-end;
+.advanced-filters :deep(.time-range-filter) {
+  flex-basis: 320px;
+  max-width: none;
 }
 
 .table-shell {

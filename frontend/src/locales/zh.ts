@@ -1698,6 +1698,17 @@ const zh: typeof en = {
         row: '选择通知“{name}”',
       },
       filters: {
+        timeShortcuts: {
+          '15m': '最近 15 分钟',
+          '1h': '最近 1 小时',
+          '24h': '最近 24 小时',
+          '7d': '最近 7 天',
+          today: '今天',
+        },
+        timeRange: '时间范围',
+        shortcuts: '快捷范围',
+        calendar: '日期',
+        time: '时间',
         readState: '读取状态',
         archiveScope: '通知范围',
         category: '类别',

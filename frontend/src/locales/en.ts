@@ -1726,6 +1726,17 @@ const en = {
         row: 'Select notification “{name}”',
       },
       filters: {
+        timeShortcuts: {
+          '15m': 'Last 15 minutes',
+          '1h': 'Last hour',
+          '24h': 'Last 24 hours',
+          '7d': 'Last 7 days',
+          today: 'Today',
+        },
+        timeRange: 'Time Range',
+        shortcuts: 'Shortcuts',
+        calendar: 'Date',
+        time: 'Time',
         readState: 'Read State',
         archiveScope: 'Scope',
         category: 'Category',
