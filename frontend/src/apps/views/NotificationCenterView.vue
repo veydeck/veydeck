@@ -62,15 +62,6 @@ const attentionLevel = ref<'all' | NotificationAttentionLevel>('all')
 const module = ref<'all' | OperationModule>('all')
 const keyword = ref('')
 const createdRange = ref<DateTimeRangeValue>({ startAt: null, endAt: null })
-const weekDays = computed(() =>
-  ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'].map((day) => t(`common.weekdays.${day}`)),
-)
-const timeShortcuts = computed(() =>
-  (['15m', '1h', '24h', '7d', 'today'] as const).map((value) => ({
-    value,
-    label: t(`app.notificationCenter.filters.timeShortcuts.${value}`),
-  })),
-)
 const filtersExpanded = ref(false)
 const selectedIds = ref<string[]>([])
 
@@ -704,18 +695,7 @@ onBeforeUnmount(() => {
         <VeyDateTimeRangePicker
           v-model="createdRange"
           data-slot="created-time-range"
-          :placeholder="t('app.notificationCenter.filters.timeRange')"
-          :start-label="t('app.notificationCenter.filters.from')"
-          :end-label="t('app.notificationCenter.filters.to')"
-          :shortcuts-label="t('app.notificationCenter.filters.shortcuts')"
-          :calendar-label="t('app.notificationCenter.filters.calendar')"
-          :time-label="t('app.notificationCenter.filters.time')"
-          :clear-label="t('common.clear')"
-          :confirm-label="t('common.confirm')"
-          :cancel-label="t('common.cancel')"
           :locale="locale"
-          :week-days="weekDays"
-          :shortcuts="timeShortcuts"
         />
       </VeyFormItem>
     </div>

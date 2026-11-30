@@ -79,6 +79,23 @@ function mountView() {
 }
 
 describe('NotificationCenterView', () => {
+  it('时间选择器使用组件库文案并随应用语言切换', async () => {
+    vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(response('localized'))
+    const wrapper = mountView()
+    await flushPromises()
+    const toggle = wrapper.findAll('button').find((button) => button.text() === '更多筛选')!
+    await toggle.trigger('click')
+    expect(wrapper.get('[data-slot="created-time-range"] .range-trigger').text()).toBe(
+      '请选择时间范围',
+    )
+    wrapper.vm.$i18n.locale = 'en'
+    await flushPromises()
+    expect(wrapper.get('[data-slot="created-time-range"] .range-trigger').text()).toBe(
+      'Select a date and time range',
+    )
+    wrapper.unmount()
+  })
+
   it('只允许最新列表请求更新状态并提供稳定控件标识', async () => {
     const first = deferred<ReturnType<typeof response>>()
     const second = deferred<ReturnType<typeof response>>()
