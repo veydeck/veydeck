@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-11-30
+
 ### Added
 
 - Docker 普通 Compose 项目创建时可通过文件管理选择存储目录，并导入其中已有的 `compose.yaml` 或 `docker-compose.yaml`。
