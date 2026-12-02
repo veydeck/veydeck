@@ -52,8 +52,8 @@ impl AppState {
                 },
             );
         }
-        // Bollard 0.21 默认使用 API 1.53。必须先协商版本，否则 Docker 28.x
-        // 和最高仅支持 API 1.52 的 Docker 29.0/29.1 会在初始化阶段被误判为不可用。
+        // Bollard 0.22 默认使用 API 1.57，协商后会在请求路径中携带版本号。
+        // 必须先协商版本，确保 Docker 26、28 及较早的 29.x 使用其支持的 API。
         match Docker::connect_with_socket_defaults() {
             Ok(client) => match client.negotiate_version().await {
                 Ok(client) => match client.info().await {

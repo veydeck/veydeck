@@ -494,7 +494,13 @@ impl ImageAcquisitionService {
 
         let controller = local_docker().await;
         if let Ok(docker) = controller
-            && docker.inspect_image(image_ref).await.is_ok()
+            && docker
+                .inspect_image(
+                    image_ref,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_ok()
         {
             self.set_stage(
                 task_id,
@@ -748,7 +754,10 @@ async fn transfer_controller_image(
     progress: impl Fn(u8) + Send + Sync + 'static,
 ) -> anyhow::Result<()> {
     let stream = docker
-        .export_image(image_ref)
+        .export_image(
+            image_ref,
+            None::<bollard::query_parameters::ExportImageOptions>,
+        )
         .scan(0_u64, move |sent, chunk| {
             let cancel = Arc::clone(&cancel);
             let result = if cancel.load(Ordering::Relaxed) {

@@ -271,7 +271,13 @@ pub async fn image_availability(
             );
         }
         result.push(ImageAvailability {
-            available: docker.inspect_image(&image_ref).await.is_ok(),
+            available: docker
+                .inspect_image(
+                    &image_ref,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_ok(),
             image_ref,
         });
     }
@@ -385,7 +391,9 @@ pub async fn remove_image(
     let mut image_name = id.clone();
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
-        let image = docker.inspect_image(&id).await?;
+        let image = docker
+            .inspect_image(&id, None::<bollard::query_parameters::InspectImageOptions>)
+            .await?;
         image_name = image
             .repo_tags
             .as_ref()
@@ -1192,9 +1200,17 @@ pub async fn export_image(
 
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
-        docker.inspect_image(image_name).await?;
+        docker
+            .inspect_image(
+                image_name,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await?;
         let stream = docker
-            .export_image(image_name)
+            .export_image(
+                image_name,
+                None::<bollard::query_parameters::ExportImageOptions>,
+            )
             .map(|chunk| chunk.map_err(std::io::Error::other));
         let body = Body::from_stream(stream);
 

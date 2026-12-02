@@ -124,6 +124,61 @@ mod tests {
         assert_eq!(images[1].containers, 14);
     }
 
+    /// 模拟 Docker 26 与 29，确保镜像列表和计数查询都使用协商后的 API 路径。
+    #[tokio::test]
+    async fn image_counts_use_negotiated_api_versions() {
+        for version in ["1.45", "1.57"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let docker = Docker::connect_with_http(
+                &format!("http://{}", listener.local_addr().unwrap()),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap();
+            let responses = [
+                serde_json::json!({"ApiVersion": version}).to_string(),
+                serde_json::to_string(&vec![image("sha256:a", -1)]).unwrap(),
+                r#"[{"ImageID":"sha256:a","State":"running"},{"ImageID":"sha256:a","State":"exited"}]"#.to_string(),
+            ];
+            let requests = tokio::spawn(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                    let mut requests = Vec::new();
+                    for body in responses {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            request.push(stream.read_u8().await.unwrap());
+                            assert!(request.len() < 16384);
+                        }
+                        requests.push(String::from_utf8(request).unwrap());
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                    requests
+                })
+                .await
+                .unwrap()
+            });
+            let docker = docker.negotiate_version().await.unwrap();
+            let mut images = docker
+                .list_images(Some(query_parameters::ListImagesOptions::default()))
+                .await
+                .unwrap();
+            fill_missing_image_container_counts(&docker, &mut images)
+                .await
+                .unwrap();
+            assert_eq!(images[0].containers, 2);
+            let requests = requests.await.unwrap();
+            assert!(requests[0].starts_with("GET /version HTTP/1.1"));
+            assert!(requests[1].starts_with(&format!("GET /v{version}/images/json?")));
+            assert!(requests[2].starts_with(&format!("GET /v{version}/containers/json?")));
+            assert!(requests[2].contains("all=true"));
+        }
+    }
+
     /// 容器查询失败时保留未知计数并返回错误，避免伪造零引用。
     #[tokio::test]
     async fn propagates_container_query_failure() {

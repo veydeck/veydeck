@@ -544,9 +544,11 @@ async fn fetch_container_logs(
 /// # 返回
 /// `Option<String>`: 成功格式化则返回 `Some(String)`，如果日志类型不受支持则返回 `None`。
 pub(crate) fn format_log_output(log: LogOutput) -> Option<String> {
+    // Bollard 0.22 按容器的 TTY 配置解析日志，TTY 原始输出使用 Console 类型。
     let message_bytes = match log {
-        LogOutput::StdOut { message } => message,
-        LogOutput::StdErr { message } => message,
+        LogOutput::StdOut { message }
+        | LogOutput::StdErr { message }
+        | LogOutput::Console { message } => message,
         _ => return None,
     };
 
@@ -1311,8 +1313,8 @@ const fn restart_policy_name(
 mod tests {
     use super::{
         capabilities_for, classify_management, detail_from_inspect, ensure_action_allowed,
-        normalize_batch_ids, normalize_top_result, state_from_value, summary_from_container,
-        validate_create_request,
+        format_log_output, normalize_batch_ids, normalize_top_result, state_from_value,
+        summary_from_container, validate_create_request,
     };
     use crate::models::docker::{
         DockerContainerAction as Action, DockerContainerCreateMount,
@@ -1326,6 +1328,32 @@ mod tests {
     };
     use std::collections::HashMap;
     use veydeck_contracts::api::ErrorCode;
+
+    /// 普通容器与 TTY 容器的输出都应展示，输入流不作为日志显示。
+    #[test]
+    fn formats_multiplexed_and_tty_container_logs() {
+        use bollard::container::LogOutput;
+
+        for output in [
+            LogOutput::StdOut {
+                message: "日志内容\n".into(),
+            },
+            LogOutput::StdErr {
+                message: "日志内容\n".into(),
+            },
+            LogOutput::Console {
+                message: "日志内容\n".into(),
+            },
+        ] {
+            assert_eq!(format_log_output(output).as_deref(), Some("日志内容"));
+        }
+        assert!(
+            format_log_output(LogOutput::StdIn {
+                message: "输入".into()
+            })
+            .is_none()
+        );
+    }
 
     fn labels(entries: &[(&str, &str)]) -> HashMap<String, String> {
         entries

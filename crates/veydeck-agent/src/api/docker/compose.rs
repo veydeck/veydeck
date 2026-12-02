@@ -1040,7 +1040,14 @@ async fn prepare_local_compose_images(
     let docker = state.docker_client().await?;
     let mut missing = Vec::new();
     for image_ref in images {
-        if docker.inspect_image(&image_ref).await.is_err() {
+        if docker
+            .inspect_image(
+                &image_ref,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .is_err()
+        {
             missing.push(image_ref);
         }
     }

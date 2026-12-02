@@ -601,7 +601,13 @@ mod tests {
         let dir = Directory::create().await;
         let state = Arc::new(crate::test_support::setup_test_state().await);
         let docker = Arc::new(bollard::Docker::connect_with_local_defaults().unwrap());
-        docker.inspect_image("nginx:latest").await.unwrap();
+        docker
+            .inspect_image(
+                "nginx:latest",
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .unwrap();
         *state.docker.write().await = Some(Arc::clone(&docker));
         let name = format!("vdkstorage-{}", Uuid::new_v4().simple());
         let context = DockerOperationContext::system("test");

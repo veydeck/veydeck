@@ -145,7 +145,10 @@ pub async fn create_image_distribution_task(
     }
     local_docker()
         .await?
-        .inspect_image(&image_ref)
+        .inspect_image(
+            &image_ref,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
         .await
         .map_err(|_| {
             veydeck_api::error::ApiError::not_found(

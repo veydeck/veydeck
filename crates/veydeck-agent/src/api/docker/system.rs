@@ -32,7 +32,7 @@ pub async fn system_df(State(state): State<Arc<AppState>>) -> ApiResult<Response
             .await?;
         summarize_disk_usage(df, collected_at)
     } else {
-        // Bollard 0.21 的公开模型不再包含旧字段，需要直接解析协商版本返回的明细数据。
+        // Bollard 的新版公开模型不再包含旧字段，需要直接解析协商版本返回的明细数据。
         let df = load_legacy_system_df(&docker).await?;
         summarize_legacy_disk_usage(df, collected_at)
     };

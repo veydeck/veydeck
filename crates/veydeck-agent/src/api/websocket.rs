@@ -1,5 +1,6 @@
 //! WebSocket API：与前端建立双向通信入口。
 
+use crate::api::docker::containers::format_log_output;
 use crate::api::docker::context::DockerOperationContext;
 use crate::services::websocket_messages::{
     ClientWsMessage, ContainerTerminalClientMessage, ContainerTerminalClosePayload,
@@ -21,11 +22,9 @@ use axum::{
     routing::get,
 };
 use bollard::{
-    container::LogOutput,
     exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults},
     query_parameters::LogsOptions,
 };
-use chrono::{DateTime, Local};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{self, json};
 use std::collections::HashMap;
@@ -772,29 +771,4 @@ async fn handle_terminal_close(
         ))
         .await;
     Ok(())
-}
-
-/// 格式化 Docker 日志行为可读的字符串
-fn format_log_output(log: LogOutput) -> Option<String> {
-    let message_bytes = match log {
-        LogOutput::StdOut { message } => message,
-        LogOutput::StdErr { message } => message,
-        _ => return None,
-    };
-
-    let line = String::from_utf8_lossy(&message_bytes);
-
-    if let Some(space_index) = line.find(' ') {
-        let timestamp_part = &line[..space_index];
-        if let Ok(datetime_utc) = timestamp_part.parse::<DateTime<chrono::Utc>>() {
-            let local_time: DateTime<Local> = datetime_utc.with_timezone(&Local);
-            let message_part = line[space_index + 1..].trim();
-            return Some(format!(
-                "{} {}",
-                local_time.format("[%Y/%m/%d %H:%M:%S]"),
-                message_part
-            ));
-        }
-    }
-    Some(line.trim().to_string())
 }
