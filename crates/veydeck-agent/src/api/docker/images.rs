@@ -322,9 +322,10 @@ pub struct ExportQuery {
 pub async fn list_images(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
     info!("Requesting docker images");
     let docker = state.docker_client().await?;
-    let images: Vec<ImageSummary> = docker
+    let mut images: Vec<ImageSummary> = docker
         .list_images(Some(query_parameters::ListImagesOptions::default()))
         .await?;
+    veydeck_api::docker_images::fill_missing_image_container_counts(&docker, &mut images).await?;
     let images = normalized_image_list(images);
     Ok(ApiResponse::success_with_raw("Image list loaded", Some(images)).into_response())
 }
@@ -342,7 +343,7 @@ fn normalized_image_list(images: Vec<ImageSummary>) -> Vec<docker::DockerImageSu
                 digests: image.repo_digests,
                 created_at: image.created,
                 size_bytes: image.size,
-                container_count: image.containers.max(0),
+                container_count: image.containers,
                 dangling,
             }
         })
@@ -1730,7 +1731,7 @@ mod tests {
     #[test]
     fn normalizes_and_sorts_image_summaries() {
         let result = normalized_image_list(vec![
-            image("sha256:z", &["zeta:latest"], 20, -1),
+            image("sha256:z", &["zeta:latest"], 20, 0),
             image("sha256:a", &[], 10, 2),
             image("sha256:b", &["Alpha:1"], 30, 1),
         ]);

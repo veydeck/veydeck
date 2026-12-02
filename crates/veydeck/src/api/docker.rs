@@ -86,13 +86,21 @@ async fn local_docker() -> ApiResult<Docker> {
 }
 
 pub async fn list_controller_images() -> ApiResult<Response> {
-    let mut images = local_docker()
-        .await?
+    let docker = local_docker().await?;
+    let mut images = docker
         .list_images(Some(ListImagesOptions::default()))
         .await
         .map_err(|err| {
             veydeck_api::error::ApiError::internal(format!("failed to list local images: {err}"))
-        })?
+        })?;
+    veydeck_api::docker_images::fill_missing_image_container_counts(&docker, &mut images)
+        .await
+        .map_err(|err| {
+            veydeck_api::error::ApiError::internal(format!(
+                "failed to count local image container references: {err}"
+            ))
+        })?;
+    let mut images = images
         .into_iter()
         .map(|image| ControllerImageSummary {
             dangling: image.repo_tags.is_empty()
@@ -102,7 +110,7 @@ pub async fn list_controller_images() -> ApiResult<Response> {
             digests: image.repo_digests,
             created_at: image.created,
             size_bytes: image.size,
-            container_count: image.containers.max(0),
+            container_count: image.containers,
         })
         .collect::<Vec<_>>();
     images.sort_by(|left, right| {
