@@ -754,7 +754,10 @@ async fn reclaim_unused_pages(pool: &DbPool) -> Result<u64, ApiError> {
         .await?;
     let pages_to_reclaim = free_pages.min(INCREMENTAL_VACUUM_MAX_PAGES);
     if pages_to_reclaim > 0 {
-        sqlx::query(&format!("PRAGMA incremental_vacuum({pages_to_reclaim})"))
+        QueryBuilder::<Sqlite>::new("PRAGMA incremental_vacuum(")
+            .push(pages_to_reclaim)
+            .push(")")
+            .build()
             .execute(pool)
             .await?;
     }
@@ -1379,7 +1382,7 @@ fn validate_query(query: &OperationLogQuery) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn push_filters(builder: &mut QueryBuilder<'_, Sqlite>, query: &OperationLogQuery) {
+fn push_filters(builder: &mut QueryBuilder<Sqlite>, query: &OperationLogQuery) {
     builder.push(" WHERE 1 = 1");
     macro_rules! list_filter {
         ($field:literal, $values:expr, $map:expr) => {
@@ -1974,7 +1977,7 @@ async fn enrich_target_display_name(pool: &DbPool, event: &mut StoredOperationEv
     event.target_display_name = resolved.map(|value| truncate(&value, 256));
 }
 
-async fn query_display_name(pool: &DbPool, sql: &str, id: &str) -> Option<String> {
+async fn query_display_name(pool: &DbPool, sql: &'static str, id: &str) -> Option<String> {
     match sqlx::query_scalar::<_, String>(sql)
         .bind(id)
         .fetch_optional(pool)

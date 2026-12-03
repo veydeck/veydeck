@@ -193,7 +193,7 @@ pub async fn list(pool: &DbPool, filter: &ScriptListFilter<'_>) -> ApiResult<Scr
     })
 }
 
-fn push_script_filter<'a>(query: &mut QueryBuilder<'a, Sqlite>, keyword: Option<&'a str>) {
+fn push_script_filter(query: &mut QueryBuilder<Sqlite>, keyword: Option<&str>) {
     if let Some(keyword) = keyword.filter(|v| !v.is_empty()) {
         let pattern = format!("%{}%", keyword.to_lowercase());
         query

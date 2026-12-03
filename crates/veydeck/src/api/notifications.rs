@@ -567,10 +567,10 @@ fn validate_query(query: &NotificationQuery) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn push_query_filters<'a>(
-    builder: &mut QueryBuilder<'a, Sqlite>,
+fn push_query_filters(
+    builder: &mut QueryBuilder<Sqlite>,
     recipient_user_id: i64,
-    query: &'a NotificationQuery,
+    query: &NotificationQuery,
 ) {
     builder
         .push(" WHERE recipient_user_id = ")
@@ -640,7 +640,7 @@ fn push_query_filters<'a>(
 }
 
 fn push_list_filter<T>(
-    builder: &mut QueryBuilder<'_, Sqlite>,
+    builder: &mut QueryBuilder<Sqlite>,
     field: &'static str,
     values: Option<&[T]>,
     value: impl Fn(&T) -> &'static str,

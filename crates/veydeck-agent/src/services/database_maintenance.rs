@@ -240,7 +240,7 @@ async fn run_at(pool: &DbPool, now: DateTime<Utc>) -> Result<MaintenanceReport, 
 /// 对 RFC 3339 时间字段执行有界分批删除。
 async fn delete_text_batches(
     pool: &DbPool,
-    statement: &str,
+    statement: &'static str,
     cutoff: &str,
     batch_size: i64,
 ) -> Result<u64, sqlx::Error> {
@@ -264,7 +264,7 @@ async fn delete_text_batches(
 /// 对 Unix 秒时间字段执行有界分批删除。
 async fn delete_integer_batches(
     pool: &DbPool,
-    statement: &str,
+    statement: &'static str,
     cutoff: i64,
     batch_size: i64,
 ) -> Result<u64, sqlx::Error> {
@@ -336,7 +336,10 @@ async fn reclaim_unused_pages(pool: &DbPool) -> Result<u64, sqlx::Error> {
     if pages_to_reclaim == 0 {
         return Ok(0);
     }
-    sqlx::query(&format!("PRAGMA incremental_vacuum({pages_to_reclaim})"))
+    sqlx::QueryBuilder::<sqlx::Sqlite>::new("PRAGMA incremental_vacuum(")
+        .push(pages_to_reclaim)
+        .push(")")
+        .build()
         .execute(pool)
         .await?;
     let remaining_pages = sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
@@ -732,8 +735,10 @@ mod tests {
     }
 
     /// 返回 SQLite 查询计划的详情列。
-    async fn explain_query_plan(pool: &DbPool, query: &str) -> Vec<String> {
-        sqlx::query(&format!("EXPLAIN QUERY PLAN {query}"))
+    async fn explain_query_plan(pool: &DbPool, query: &'static str) -> Vec<String> {
+        sqlx::QueryBuilder::<sqlx::Sqlite>::new("EXPLAIN QUERY PLAN ")
+            .push(query)
+            .build()
             .fetch_all(pool)
             .await
             .unwrap()

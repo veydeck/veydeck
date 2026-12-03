@@ -204,7 +204,7 @@ pub async fn list_tasks(
     Ok((rows, total.max(0) as u64))
 }
 
-fn push_filters<'a>(builder: &mut QueryBuilder<'a, Sqlite>, filter: &TaskListFilter<'a>) {
+fn push_filters(builder: &mut QueryBuilder<Sqlite>, filter: &TaskListFilter<'_>) {
     if let Some(node_id) = filter.node_id {
         builder.push(" AND t.node_id = ").push_bind(node_id);
     }
@@ -861,12 +861,13 @@ pub async fn snapshot(
     pool: &DbPool,
     node_id: &str,
 ) -> ApiResult<Vec<AgentScheduledTaskDefinition>> {
-    let rows = sqlx::query_as::<_, ScheduledTaskRow>(&format!(
-        "{TASK_SELECT} WHERE t.node_id = ? AND t.deleted_at IS NULL ORDER BY t.task_id"
-    ))
-    .bind(node_id)
-    .fetch_all(pool)
-    .await?;
+    let rows = QueryBuilder::<Sqlite>::new(TASK_SELECT)
+        .push(" WHERE t.node_id = ")
+        .push_bind(node_id)
+        .push(" AND t.deleted_at IS NULL ORDER BY t.task_id")
+        .build_query_as::<ScheduledTaskRow>()
+        .fetch_all(pool)
+        .await?;
     rows.into_iter()
         .map(|row| definition_from_row(&row, format!("snapshot:{}:{}", row.task_id, row.revision)))
         .collect()
