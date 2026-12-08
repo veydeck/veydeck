@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * @file DockerOverview.vue
- * @description Docker 概览、资源趋势、系统信息与磁盘清理视图。
+ * @description Docker 概览与资源趋势视图。
  */
 
 import {
@@ -9,9 +9,7 @@ import {
   VeyButton,
   VeyCard,
   VeyCheckbox,
-  VeyDescriptions,
   VeyEmpty,
-  VeyLoading,
   VeyTabs,
   VeyTag,
 } from '@/components/ui'
@@ -43,7 +41,6 @@ type MetricType = 'cpu' | 'memory' | 'networkRx' | 'networkTx'
 
 const { t, locale } = useI18n()
 const store = useDockerStore()
-const activeTab = ref<'resources' | 'system'>('resources')
 const metricType = ref<MetricType>('cpu')
 const isContainerSelectorOpen = ref(false)
 const cpuChartRef = ref<HTMLDivElement | null>(null)
@@ -54,54 +51,12 @@ let memoryChart: echarts.ECharts | null = null
 let trendChart: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
 
-const overviewTabs = computed(() => [
-  { label: t('app.docker.overview.tabs.resources'), name: 'resources' },
-  { label: t('app.docker.overview.systemInfo.title'), name: 'system' },
-])
-
 const metricTabs = computed<Array<{ type: MetricType; label: string }>>(() => [
   { type: 'cpu', label: t('app.docker.overview.cpuCoreTrend') },
   { type: 'memory', label: t('app.docker.overview.memoryWorkingSet') },
   { type: 'networkRx', label: t('app.docker.overview.download') },
   { type: 'networkTx', label: t('app.docker.overview.upload') },
 ])
-
-const systemInfoItems = computed(() => [
-  {
-    label: t('app.docker.overview.systemInfo.version'),
-    value: store.systemInfo?.ServerVersion || '-',
-  },
-  { label: t('app.docker.overview.systemInfo.driver'), value: store.systemInfo?.Driver || '-' },
-])
-
-const diskCategories = computed(() => {
-  const usage = store.diskUsage
-  if (!usage) return []
-  return [
-    { key: 'images', label: t('app.docker.overview.disk.images'), value: usage.images },
-    { key: 'containers', label: t('app.docker.overview.disk.containers'), value: usage.containers },
-    { key: 'volumes', label: t('app.docker.overview.disk.volumes'), value: usage.volumes },
-    { key: 'buildCache', label: t('app.docker.overview.disk.buildCache'), value: usage.buildCache },
-  ]
-})
-
-const sampleStatusType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
-  switch (store.resourceUsage?.status) {
-    case 'fresh':
-      return 'success'
-    case 'partial':
-    case 'stale':
-      return 'warning'
-    case 'unavailable':
-      return 'danger'
-    default:
-      return 'info'
-  }
-})
-
-const sampleStatusLabel = computed(() =>
-  t(`app.docker.overview.sampleStatus.${store.resourceUsage?.status || 'unavailable'}`),
-)
 
 const sampleAlert = computed(() => {
   if (store.overviewError) return { type: 'error' as const, title: store.overviewError }
@@ -131,15 +86,6 @@ function formatBytes(bytes: number) {
     units.length - 1,
   )
   return `${(bytes / 1024 ** index).toFixed(1)} ${units[index]}`
-}
-
-/** 按 Docker CLI 的十进制单位和四位有效数字格式化磁盘容量。 */
-function formatDockerDiskBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0B'
-  const units = ['B', 'kB', 'MB', 'GB', 'TB', 'PB']
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1000)), units.length - 1)
-  const value = bytes / 1000 ** index
-  return `${Number(value.toPrecision(4))}${units[index]}`
 }
 
 function formatBytesPerSecond(value: number) {
@@ -426,13 +372,6 @@ function toggleContainer(id: string, checked: boolean) {
   store.updateOverviewSelectedContainers(Array.from(current))
 }
 
-watch(activeTab, (tab) => {
-  if (tab === 'system') {
-    void Promise.all([store.fetchDockerInfo(), store.fetchDockerDiskUsage()])
-  } else {
-    void nextTick(initCharts)
-  }
-})
 watch(
   () => [
     store.resourceUsage,
@@ -481,24 +420,8 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <VeyTabs v-model="activeTab" :tabs="overviewTabs" data-ui="overview-tabs" />
-
-    <div v-show="activeTab === 'resources'" class="overview-content" data-slot="resources">
+    <div class="overview-content" data-slot="resources">
       <VeyAlert v-if="sampleAlert" :type="sampleAlert.type" :title="sampleAlert.title" show-icon />
-      <div class="resource-meta" data-ui="sample-status">
-        <VeyTag :type="sampleStatusType" size="small">{{ sampleStatusLabel }}</VeyTag>
-        <span>
-          {{ t('app.docker.overview.sampleCoverage') }}:
-          {{ store.resourceUsage?.sampledContainerCount ?? 0 }}/{{
-            store.resourceUsage?.runningContainerCount ?? 0
-          }}
-        </span>
-        <span
-          >{{ t('app.docker.overview.updatedAt') }}:
-          {{ formatTimestamp(store.resourceUsage?.collectedAt) }}</span
-        >
-      </div>
-
       <div class="resource-grid">
         <VeyCard shadow="never" class="resource-card">
           <div ref="cpuChartRef" class="resource-chart" data-ui="cpu-host-chart"></div>
@@ -572,66 +495,6 @@ onUnmounted(() => {
         </VeyCard>
       </div>
     </div>
-
-    <div v-if="activeTab === 'system'" class="overview-content system-content" data-slot="system">
-      <VeyAlert
-        v-if="store.systemInfoError"
-        type="error"
-        :title="store.systemInfoError"
-        show-icon
-      />
-      <div class="system-panel" data-ui="system-info">
-        <VeyDescriptions :items="systemInfoItems" :column="2" border />
-        <VeyLoading :loading="store.systemInfoLoading" cover />
-      </div>
-
-      <div class="disk-panel" data-ui="disk-usage">
-        <div class="panel-heading">
-          <h3>{{ t('app.docker.overview.disk.title') }}</h3>
-          <span
-            >{{ t('app.docker.overview.updatedAt') }}:
-            {{ formatTimestamp(store.diskUsage?.collectedAt) }}</span
-          >
-        </div>
-        <VeyAlert
-          v-if="store.diskUsageError"
-          type="error"
-          :title="store.diskUsageError"
-          show-icon
-        />
-        <div v-if="diskCategories.length" class="disk-grid">
-          <div v-for="category in diskCategories" :key="category.key" class="disk-item">
-            <span class="disk-label">{{ category.label }}</span>
-            <strong>{{ formatDockerDiskBytes(category.value.sizeBytes) }}</strong>
-            <span>
-              {{ t('app.docker.overview.disk.reclaimable') }}:
-              {{ formatDockerDiskBytes(category.value.reclaimableBytes) }}
-            </span>
-            <span>{{ category.value.activeCount }}/{{ category.value.totalCount }}</span>
-          </div>
-        </div>
-        <VeyEmpty
-          v-else-if="!store.diskUsageLoading"
-          :description="t('app.docker.overview.noData')"
-        />
-        <VeyLoading :loading="store.diskUsageLoading" cover />
-      </div>
-
-      <div class="cleanup-panel" data-ui="system-cleanup">
-        <div>
-          <h3>{{ t('app.docker.overview.cleanup.title') }}</h3>
-          <p>{{ t('app.docker.overview.cleanup.desc') }}</p>
-        </div>
-        <VeyButton
-          type="danger"
-          :loading="store.pruneLoading"
-          :disabled="store.pruneLoading"
-          @click="store.handlePruneSystem"
-        >
-          {{ t('app.docker.overview.cleanup.action') }}
-        </VeyButton>
-      </div>
-    </div>
   </div>
 </template>
 
@@ -669,10 +532,7 @@ onUnmounted(() => {
 .summary-item[data-slot='service-status'] :deep(.vl-tag) {
   align-self: flex-start;
 }
-.summary-label,
-.resource-meta,
-.panel-heading span,
-.disk-item span {
+.summary-label {
   color: var(--vdl-text-muted);
   font-size: var(--vdl-font-body-sm);
 }
@@ -681,7 +541,7 @@ onUnmounted(() => {
   font-weight: 650;
   line-height: 1.1;
 }
-:deep(.vl-tabs-nav) {
+.resource-toolbar :deep(.vl-tabs-nav) {
   padding: 0 var(--vdl-space-4);
 }
 
@@ -692,13 +552,6 @@ onUnmounted(() => {
   padding: var(--vdl-space-3) var(--vdl-space-4) var(--vdl-space-4);
 }
 
-.resource-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--vdl-space-3);
-  margin-bottom: var(--vdl-space-3);
-}
 .resource-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -772,59 +625,6 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.system-content {
-  display: flex;
-  flex-direction: column;
-  gap: var(--vdl-space-4);
-}
-.system-panel,
-.disk-panel {
-  position: relative;
-}
-.panel-heading,
-.cleanup-panel {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vdl-space-4);
-}
-.panel-heading h3,
-.cleanup-panel h3 {
-  margin: 0;
-  font-size: var(--vdl-font-subtitle);
-}
-.disk-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-top: var(--vdl-space-3);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  overflow: hidden;
-}
-.disk-item {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--vdl-space-1);
-  padding: var(--vdl-space-3);
-  border-right: 1px solid var(--vdl-border-subtle);
-}
-.disk-item:last-child {
-  border-right: 0;
-}
-.disk-item strong {
-  font-size: var(--vdl-font-title);
-}
-.cleanup-panel {
-  padding-top: var(--vdl-space-4);
-  border-top: 1px solid var(--vdl-border-subtle);
-}
-.cleanup-panel p {
-  margin: var(--vdl-space-1) 0 0;
-  color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-body-sm);
-}
-
 @media (max-width: 920px) {
   .overview-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -833,15 +633,6 @@ onUnmounted(() => {
     border-right: 0;
   }
   .summary-item:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--vdl-border-subtle);
-  }
-  .disk-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .disk-item:nth-child(2) {
-    border-right: 0;
-  }
-  .disk-item:nth-child(-n + 2) {
     border-bottom: 1px solid var(--vdl-border-subtle);
   }
 }
@@ -865,20 +656,6 @@ onUnmounted(() => {
     right: auto;
     left: 0;
     width: min(300px, 100%);
-  }
-  .disk-grid {
-    grid-template-columns: 1fr;
-  }
-  .disk-item {
-    border-right: 0;
-    border-bottom: 1px solid var(--vdl-border-subtle);
-  }
-  .disk-item:last-child {
-    border-bottom: 0;
-  }
-  .cleanup-panel {
-    align-items: flex-start;
-    flex-direction: column;
   }
 }
 </style>

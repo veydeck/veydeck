@@ -519,6 +519,7 @@ const zh: typeof en = {
         images: '镜像',
         volumes: '卷',
         networks: '网络',
+        about: '关于',
       },
       install: {
         confirmTitle: '确认安装',
@@ -655,18 +656,10 @@ const zh: typeof en = {
         containerSelector: '容器选择',
         maxContainers: '最多 {count} 个',
         noContainers: '暂无可监控容器',
-        updatedAt: '更新时间',
-        sampleCoverage: '采样覆盖',
         samplePartial: '仅成功采样 {sampled}/{running} 个运行容器，汇总值可能偏低。',
         sampleStale: '资源数据已经陈旧，请检查 Agent 采样任务。',
         sampleUnavailable: '资源统计暂不可用，当前零值不代表真实空闲。',
         hours: '{count} 小时',
-        sampleStatus: {
-          fresh: '数据新鲜',
-          partial: '部分采样',
-          stale: '数据陈旧',
-          unavailable: '数据不可用',
-        },
         states: {
           running: '运行中',
           partial: '部分运行',
@@ -678,11 +671,11 @@ const zh: typeof en = {
           other: '其他',
           dangling: '悬空',
         },
-        tabs: {
-          resources: '资源监控',
-        },
+      },
+      about: {
+        updatedAt: '更新时间',
+        noData: '暂无数据',
         systemInfo: {
-          title: '系统信息',
           version: '引擎版本',
           driver: '存储驱动',
         },

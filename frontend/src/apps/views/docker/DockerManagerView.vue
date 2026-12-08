@@ -17,6 +17,7 @@ import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
 
+import DockerAbout from './DockerAbout.vue'
 import DockerOverview from './DockerOverview.vue'
 import DockerProjects from './DockerProjects.vue'
 import DockerAllContainers from './DockerAllContainers.vue'
@@ -78,6 +79,12 @@ const menuItems = computed(() => [
     label: t('app.docker.menu.networks'),
     icon: 'network',
     component: markRaw(DockerNetworks),
+  },
+  {
+    key: 'about',
+    label: t('app.docker.menu.about'),
+    icon: 'info',
+    component: markRaw(DockerAbout),
   },
 ])
 

@@ -531,6 +531,7 @@ const en = {
         containers: 'Containers',
         images: 'Images',
         networks: 'Networks',
+        about: 'About',
         volumes: 'Volumes',
       },
       install: {
@@ -674,19 +675,11 @@ const en = {
         containerSelector: 'Containers',
         maxContainers: 'Up to {count}',
         noContainers: 'No containers available for monitoring',
-        updatedAt: 'Updated',
-        sampleCoverage: 'Sample Coverage',
         samplePartial:
           'Only {sampled}/{running} running containers were sampled; totals may be understated.',
         sampleStale: 'Resource data is stale. Check the Agent sampling task.',
         sampleUnavailable: 'Resource statistics are unavailable; zero does not mean idle.',
         hours: '{count}h',
-        sampleStatus: {
-          fresh: 'Fresh',
-          partial: 'Partial',
-          stale: 'Stale',
-          unavailable: 'Unavailable',
-        },
         states: {
           running: 'Running',
           partial: 'Partial',
@@ -698,11 +691,11 @@ const en = {
           other: 'Other',
           dangling: 'Dangling',
         },
-        tabs: {
-          resources: 'Resource Monitor',
-        },
+      },
+      about: {
+        updatedAt: 'Updated',
+        noData: 'No data',
         systemInfo: {
-          title: 'System Information',
           version: 'Engine Version',
           driver: 'Storage Driver',
         },

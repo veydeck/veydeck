@@ -56,7 +56,7 @@ describe('DockerManagerView', () => {
     state.window.updateWindowRuntimeState.mockReset()
   })
 
-  it('仅保留资源管理入口并继续传播容器实时日志活跃状态', async () => {
+  it('在网络下方展示关于入口并继续传播容器实时日志活跃状态', async () => {
     const wrapper = shallowMount(DockerManagerView, {
       props: { windowId: 'docker-window' },
       global: {
@@ -66,7 +66,7 @@ describe('DockerManagerView', () => {
     await flushPromises()
 
     const menuLabels = wrapper.findAll('.nav-item-label').map((item) => item.text())
-    expect(menuLabels).toEqual(['概览', '项目', '容器', '镜像', '卷', '网络'])
+    expect(menuLabels).toEqual(['概览', '项目', '容器', '镜像', '卷', '网络', '关于'])
 
     await wrapper.findAll('.nav-item')[2]?.trigger('click')
     await nextTick()
