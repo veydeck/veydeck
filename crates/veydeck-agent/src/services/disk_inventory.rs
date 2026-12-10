@@ -228,22 +228,24 @@ fn partition_detail(
     let system = system_disk || tree_system(partition, facts);
     let external_fstab = matches_fstab(partition, facts) && managed_row.is_none();
     let active_holders = !holders(&partition.kname).is_empty();
-    let mut protection_reasons = Vec::new();
-    if system {
-        protection_reasons.push("systemDevice".to_string());
-    }
-    if facts.swaps.contains(&partition.path) {
-        protection_reasons.push("activeSwap".to_string());
-    }
-    if !mounts.is_empty() && managed_row.is_none() {
-        protection_reasons.push("externalMount".to_string());
-    }
-    if external_fstab {
-        protection_reasons.push("externalFstab".to_string());
-    }
-    if active_holders {
-        protection_reasons.push("activeHolders".to_string());
-    }
+    let protection_reasons = if system {
+        vec!["systemDevice".to_string()]
+    } else {
+        let mut reasons = Vec::new();
+        if facts.swaps.contains(&partition.path) {
+            reasons.push("activeSwap".to_string());
+        }
+        if !mounts.is_empty() && managed_row.is_none() {
+            reasons.push("externalMount".to_string());
+        }
+        if external_fstab {
+            reasons.push("externalFstab".to_string());
+        }
+        if active_holders {
+            reasons.push("activeHolders".to_string());
+        }
+        reasons
+    };
     let filesystem_type = normalized(&partition.fstype);
     let uuid = normalized(&partition.uuid);
     let facts_ready = inventory_status(facts) == DiskInventoryStatus::Ready;
@@ -342,37 +344,39 @@ fn summary(
     let active_holders = tree_holders(disk);
     let external_fstab = tree_fstab(disk, facts) && !managed;
     let topology_status = topology(disk, has_signature);
-    let mut protection_reasons = Vec::new();
-    if system {
-        protection_reasons.push("systemDevice".to_string());
-    }
-    if swap {
-        protection_reasons.push("activeSwap".to_string());
-    }
-    if disk.ro.unwrap_or(false) {
-        protection_reasons.push("readOnlyDevice".to_string());
-    }
-    if mounted && !managed {
-        protection_reasons.push("externalMount".to_string());
-    }
-    if external_fstab {
-        protection_reasons.push("externalFstab".to_string());
-    }
-    if active_holders {
-        protection_reasons.push("activeHolders".to_string());
-    }
-    if confidence == DiskIdentityConfidence::Insufficient {
-        protection_reasons.push("identityInsufficient".to_string());
-    }
-    if matches!(
-        topology_status,
-        DiskTopologyStatus::Complex | DiskTopologyStatus::Unknown
-    ) {
-        protection_reasons.push("unsupportedTopology".to_string());
-    }
-    if status != DiskInventoryStatus::Ready {
-        protection_reasons.push("inventoryNotReady".to_string());
-    }
+    let protection_reasons = if system {
+        vec!["systemDevice".to_string()]
+    } else {
+        let mut reasons = Vec::new();
+        if swap {
+            reasons.push("activeSwap".to_string());
+        }
+        if disk.ro.unwrap_or(false) {
+            reasons.push("readOnlyDevice".to_string());
+        }
+        if mounted && !managed {
+            reasons.push("externalMount".to_string());
+        }
+        if external_fstab {
+            reasons.push("externalFstab".to_string());
+        }
+        if active_holders {
+            reasons.push("activeHolders".to_string());
+        }
+        if confidence == DiskIdentityConfidence::Insufficient {
+            reasons.push("identityInsufficient".to_string());
+        }
+        if matches!(
+            topology_status,
+            DiskTopologyStatus::Complex | DiskTopologyStatus::Unknown
+        ) {
+            reasons.push("unsupportedTopology".to_string());
+        }
+        if status != DiskInventoryStatus::Ready {
+            reasons.push("inventoryNotReady".to_string());
+        }
+        reasons
+    };
     let safe = status == DiskInventoryStatus::Ready
         && confidence == DiskIdentityConfidence::Durable
         && !system
@@ -394,14 +398,9 @@ fn summary(
         model: normalized(&disk.model),
         serial: normalized(&disk.serial),
         transport: normalized(&disk.tran),
-        media_type: Some(
-            if disk.rota.unwrap_or(false) {
-                "hdd"
-            } else {
-                "ssd"
-            }
-            .to_string(),
-        ),
+        media_type: disk
+            .rota
+            .map(|rotational| if rotational { "hdd" } else { "ssd" }.to_string()),
         identity_confidence: confidence,
         topology_status,
         ownership: if system {
@@ -898,7 +897,10 @@ fn source_result(source: &str, ready: bool) -> DiskSourceStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockDevice, Facts, NumberOrText, partition_detail, summary, topology};
+    use super::{
+        BlockDevice, Facts, NumberOrText, partition_detail, references, summary, topology,
+        tree_system,
+    };
     use std::collections::{HashMap, HashSet};
     use veydeck_contracts::disks::{DiskInventoryStatus, DiskTopologyStatus};
 
@@ -964,6 +966,29 @@ mod tests {
     }
 
     #[test]
+    fn disk_media_type_preserves_unknown_rotation() {
+        let facts = facts();
+        for (rota, expected) in [
+            (Some(true), Some("hdd")),
+            (Some(false), Some("ssd")),
+            (None, None),
+        ] {
+            let disk = BlockDevice {
+                rota,
+                ..test_disk()
+            };
+            let disk = summary(
+                &disk,
+                &facts,
+                Some(false),
+                false,
+                DiskInventoryStatus::Ready,
+            );
+            assert_eq!(disk.media_type.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn blank_disk_can_initialize_only_with_complete_inventory() {
         let disk = test_disk();
         assert_eq!(topology(&disk, Some(false)), DiskTopologyStatus::Blank);
@@ -1015,12 +1040,25 @@ mod tests {
     }
 
     #[test]
-    fn system_mount_still_closes_all_destructive_capabilities() {
-        let disk = test_disk();
+    fn system_disk_reports_only_system_protection_and_keeps_mount_details() {
+        let root_partition = test_partition();
+        let data_partition = BlockDevice {
+            path: "/dev/vdb2".into(),
+            kname: "vdb2".into(),
+            major_minor: Some("252:18".into()),
+            partuuid: Some("partition-2".into()),
+            ..test_partition()
+        };
+        let disk = BlockDevice {
+            children: vec![root_partition, data_partition],
+            ..test_disk()
+        };
         let mut facts = facts();
+        facts.mountinfo.insert("252:17".into(), vec!["/".into()]);
         facts
             .mountinfo
-            .insert("252:16".to_string(), vec!["/".to_string()]);
+            .insert("252:18".into(), vec!["/srv/data".into()]);
+        facts.fstab_specs.insert("/dev/vdb2".into());
         let summary = summary(
             &disk,
             &facts,
@@ -1028,12 +1066,35 @@ mod tests {
             false,
             DiskInventoryStatus::Ready,
         );
+        assert_eq!(summary.topology_status, DiskTopologyStatus::Complex);
+        assert_eq!(summary.protection_reasons, ["systemDevice"]);
         assert!(!summary.capabilities.can_create_partition);
         assert!(!summary.capabilities.can_erase_and_create_partition);
+        assert!(summary.capabilities.can_view_detail);
+        let system = tree_system(&disk, &facts);
+        for partition in &disk.children {
+            let detail = partition_detail(partition, &summary, &facts, system, &HashMap::new());
+            assert_eq!(detail.protection_reasons, ["systemDevice"]);
+            assert!(!detail.capabilities.can_format);
+            assert!(!detail.capabilities.can_adopt_filesystem);
+            assert!(!detail.capabilities.can_adopt_mounted);
+        }
+
+        let references = references(&disk, &facts);
         assert!(
-            summary
-                .protection_reasons
-                .contains(&"systemDevice".to_string())
+            references
+                .iter()
+                .any(|item| item.kind == "systemMount" && item.summary == "/")
+        );
+        assert!(
+            references
+                .iter()
+                .any(|item| item.kind == "mount" && item.summary == "/srv/data")
+        );
+        assert!(
+            references
+                .iter()
+                .any(|item| item.kind == "fstab" && item.summary == "/dev/vdb2")
         );
     }
 

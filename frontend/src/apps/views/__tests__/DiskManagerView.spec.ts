@@ -170,6 +170,8 @@ describe('DiskManagerView', () => {
     expect(wrapper.find('[data-ui="table"]').exists()).toBe(true)
     expect(wrapper.find('[data-ui="toolbar"]').text()).not.toContain('Local')
     expect(wrapper.text()).toContain('/dev/sda')
+    expect(wrapper.text()).toContain('磁盘类型')
+    expect(wrapper.text()).toContain('未知')
     const menu = wrapper.findComponent(VeyActionMenu)
     expect(menu.props('actions').map((action: { label: string }) => action.label)).toEqual([
       '查看详情',
@@ -224,14 +226,14 @@ describe('DiskManagerView', () => {
     const partitionMenu = wrapper.find('[data-ui="volume-actions"]').findComponent(VeyActionMenu)
     const adoptAction = partitionMenu
       .props('actions')
-      .find((action: { label: string }) => action.label === '接管文件系统')
+      .find((action: { label: string }) => action.label === '登记现有文件系统')
     expect(adoptAction).toBeDefined()
     await adoptAction?.handler()
     await flushPromises()
 
     const dialog = wrapper.find('[data-test="dialog"]')
     expect(dialog.exists()).toBe(true)
-    expect(dialog.text()).toContain('接管文件系统')
+    expect(dialog.text()).toContain('登记现有文件系统')
     expect(dialog.text()).toContain('不格式化、不挂载')
     wrapper.unmount()
   })
@@ -273,7 +275,7 @@ describe('DiskManagerView', () => {
     const actionTexts = partitionMenu
       .props('actions')
       .map((action: { label: string }) => action.label)
-    expect(actionTexts).toEqual(['格式化分区', '挂载数据卷', '移除数据卷管理'])
+    expect(actionTexts).toEqual(['格式化分区', '挂载数据卷', '解除 Veydeck 管理'])
 
     await partitionMenu.get('button').trigger('click')
     await flushPromises()
@@ -322,10 +324,14 @@ describe('DiskManagerView', () => {
     await wrapper.findComponent(VeyActionMenu).props('actions')[0].handler()
     await flushPromises()
 
+    const detail = wrapper.find('[data-test="drawer"]').text()
+    expect(detail).toContain('挂载路径：/mnt/ggggg')
+    expect(detail).toContain('自动挂载配置：/dev/sdb1')
+    expect(wrapper.text()).toContain('HDD')
     const partitionMenu = wrapper.find('[data-ui="volume-actions"]').findComponent(VeyActionMenu)
     const adoptAction = partitionMenu
       .props('actions')
-      .find((action: { label: string }) => action.label === '接管当前挂载')
+      .find((action: { label: string }) => action.label === '纳入自动挂载管理')
     expect(adoptAction).toBeDefined()
     await adoptAction?.handler()
     await flushPromises()

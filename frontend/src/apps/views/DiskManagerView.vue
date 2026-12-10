@@ -6,6 +6,7 @@
 
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { localizeErrorSummary } from '@/api/error'
 import type { CreateDiskOperationRequest, DiskPartition, DiskSummary } from '@/api/modules/disks'
 import { useDiskManager } from '@/composables/useDiskManager'
 import { useNodeStore } from '@/stores/node'
@@ -34,7 +35,7 @@ const props = defineProps<{
   payload?: Record<string, unknown>
 }>()
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const nodeStore = useNodeStore()
 const notifications = useToastStore()
 const windowStore = useWindowManagerStore()
@@ -420,6 +421,17 @@ const detailItems = computed(() => {
     { label: t('app.diskManager.detail.fingerprint'), value: disk.fingerprint },
   ]
 })
+
+/** 按使用方式标注挂载路径和依赖设备。 */
+const detailReferences = computed(() =>
+  (manager.detail.value?.references ?? [])
+    .map(({ kind, summary }) => {
+      const key = `app.diskManager.detail.referenceKind.${kind}`
+      return te(key) ? t(key, { target: summary }) : summary
+    })
+    .join(' · '),
+)
+
 const operationProgress = computed(() => {
   const value = manager.operation.value
   if (!value?.totalSteps) return 0
@@ -483,7 +495,7 @@ const formSubmitDisabled = computed(() => {
         </template>
         <template #size="{ row }: { row: DiskSummary }">{{ formatBytes(row.sizeBytes) }}</template>
         <template #media="{ row }: { row: DiskSummary }">{{
-          row.mediaType ? label('media', row.mediaType) : ''
+          label('media', row.mediaType ?? 'unknown')
         }}</template>
         <template #topology="{ row }: { row: DiskSummary }">
           <VeyTag :type="tagType(row.topologyStatus)">{{
@@ -531,7 +543,7 @@ const formSubmitDisabled = computed(() => {
             v-if="manager.detail.value.references.length"
             type="warning"
             :title="t('app.diskManager.detail.references')"
-            :description="manager.detail.value.references.map((item) => item.summary).join('、')"
+            :description="detailReferences"
             show-icon
           />
           <div class="partition-table-shell" data-ui="table" data-slot="content">
@@ -761,12 +773,15 @@ const formSubmitDisabled = computed(() => {
           border
         />
         <VeyAlert
-          v-if="manager.operation.value.errorSummary"
+          v-if="manager.operation.value.errorCode || manager.operation.value.errorSummary"
           type="error"
-          :title="
-            manager.operation.value.errorCode || t('app.diskManager.messages.operationFailed')
+          :title="t('app.diskManager.messages.operationFailed')"
+          :description="
+            localizeErrorSummary(
+              manager.operation.value.errorCode,
+              manager.operation.value.errorSummary,
+            )
           "
-          :description="manager.operation.value.errorSummary"
           show-icon
         />
         <VeyAlert
