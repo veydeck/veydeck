@@ -333,7 +333,12 @@ function isLibraryGlassActive(id: AppId) {
           :aria-label="t('taskCenter.title')"
           @click="taskCenter.open()"
         >
-          <VeyIcon name="log" :size="18" />
+          <AppIcon
+            :name="store.availableApps['task-center']?.icon || 'task-center'"
+            :size="18"
+            :label="t('taskCenter.title')"
+            :decorative="false"
+          />
           <span v-if="taskCenter.activeCount" class="notification-badge" data-slot="task-count">{{
             taskCenter.activeCount > 99 ? '99+' : taskCenter.activeCount
           }}</span>
