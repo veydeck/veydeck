@@ -1,7 +1,7 @@
 import { fileURLToPath, URL } from 'node:url'
 import { execSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { DEFAULT_CONTROLLER_PORT } from './src/utils/constants'
+import { DEFAULT_CONTROLLER_PORT } from './src/utils/constants.ts'
 
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
