@@ -34,7 +34,7 @@ describe('system monitoring chart options', () => {
     expect(tooltip.valueFormatter(1.23456)).toBe('1.23')
     expect(tooltip.valueFormatter(1.2)).toBe('1.2')
     expect(yAxis.axisLabel.formatter(1.236)).toBe('1.24')
-    expect(series[0]?.data).toEqual([1.23456])
+    expect(series[0]?.data).toEqual([['a', 1.23456]])
   })
 
   it('时间轴滑块与 X 轴滚轮缩放联动，缩放不删除缺失点', () => {
@@ -57,7 +57,11 @@ describe('system monitoring chart options', () => {
     const options = buildCpuChartOptions(['a', 'b', 'c'], [12, null, 18], theme, 'CPU')
     const series = (options.series as Array<Record<string, unknown>>)[0]
 
-    expect(series?.data).toEqual([12, null, 18])
+    expect(series?.data).toEqual([
+      ['a', 12],
+      ['b', null],
+      ['c', 18],
+    ])
     expect(series?.connectNulls).toBe(false)
   })
   it('所有分组保留 null 断点，提示缺失值时不转换为零', () => {
@@ -77,7 +81,7 @@ describe('system monitoring chart options', () => {
     ]
     for (const option of options) {
       for (const series of option.series as Array<Record<string, unknown>>) {
-        expect(series.data).toEqual(values)
+        expect(series.data).toEqual(labels.map((label, index) => [label, values[index]]))
         expect(series.connectNulls).toBe(false)
       }
       const tooltip = option.tooltip as { valueFormatter: (value: unknown) => string }

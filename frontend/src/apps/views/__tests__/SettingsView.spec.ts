@@ -141,7 +141,6 @@ const mountSettings = async (sectionStubs: Record<string, unknown> = {}) => {
         VeyButton: ButtonStub,
         VeyTag: { template: '<span><slot /></span>' },
         VeyAlert: { props: ['title'], template: '<div>{{ title }}</div>' },
-        SystemMonitoringSettings: true,
         ...sectionStubs,
       },
     },

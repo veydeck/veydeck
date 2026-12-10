@@ -15,6 +15,16 @@ export type SystemMonitoringRange = '1h' | '6h' | '24h' | '3d' | '7d'
 export interface SystemMonitoringSettingsUpdate {
   historyCollectionEnabled: boolean
   retentionDays: 1 | 3 | 7
+  sampleIntervalMinutes: number
+}
+
+/** 节点侧后台清理任务摘要。 */
+export interface MonitoringCleanupTask {
+  id: string
+  createdAt: string
+  finishedAt: string | null
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  error: string | null
 }
 
 export interface ClearSystemMonitoringHistoryResult {
@@ -38,7 +48,7 @@ export const systemMonitoringApi = {
       range,
       group,
       sort: 'asc',
-      limit: 500,
+      limit: 20200,
     })
   },
   fetchSettings(nodeId: string) {
@@ -46,6 +56,9 @@ export const systemMonitoringApi = {
   },
   updateSettings(nodeId: string, payload: SystemMonitoringSettingsUpdate) {
     return http.put<SystemMonitoringSettings>(nodePath(nodeId, '/settings'), payload)
+  },
+  fetchCleanupTasks(nodeId: string) {
+    return http.get<MonitoringCleanupTask[]>(nodePath(nodeId, '/cleanup-tasks'))
   },
   clearHistory(nodeId: string) {
     return http.delete<ClearSystemMonitoringHistoryResult>(nodePath(nodeId, '/history'))

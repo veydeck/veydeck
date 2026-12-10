@@ -25,10 +25,6 @@ interface CacheEntry {
   loadedAt: number | null
 }
 
-/** 将服务端 UTC 时间按当前 locale 展示。 */
-export const formatMonitoringTime = (value: string | null) =>
-  value ? new Date(value).toLocaleString() : ''
-
 /** 管理当前窗口的分组趋势；仅轮询当前选择，同键请求共享 Promise。 */
 export function useSystemMonitor() {
   const { t } = useI18n()
@@ -134,6 +130,15 @@ export function useSystemMonitor() {
     else void refreshSeries()
   }
 
+  /** 清空后作废各范围和分组的缓存以及清空前发出的请求。 */
+  const resetHistory = (nodeId: string) => {
+    if (nodeId !== currentNodeId.value) return
+    generation += 1
+    requests.clear()
+    cache.clear()
+    activate()
+  }
+
   watch(
     [currentNodeId, timeRange, activeGroup],
     ([nodeId], [previousNodeId]) => {
@@ -171,7 +176,7 @@ export function useSystemMonitor() {
       Object.values(point.metrics).some((value) => value !== null),
     )
   })
-  const labels = computed(() => points.value.map((point) => formatMonitoringTime(point.sampledAt)))
+  const labels = computed(() => points.value.map((point) => point.sampledAt))
   /** 将严格分组响应适配为现有图表数组，未选分组不生成伪造数值。 */
   const metric = (key: MetricKey) =>
     computed(() =>
@@ -225,5 +230,6 @@ export function useSystemMonitor() {
     netScale,
     busy,
     refreshSeries,
+    resetHistory,
   }
 }

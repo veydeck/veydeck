@@ -29,7 +29,6 @@ import {
 import AboutSettings from './settings/AboutSettings.vue'
 import NetworkSettings from './settings/NetworkSettings.vue'
 import PersonalizationSettings from './settings/PersonalizationSettings.vue'
-import SystemMonitoringSettings from './settings/SystemMonitoringSettings.vue'
 
 const props = defineProps<{
   isMaximized?: boolean
@@ -44,7 +43,6 @@ const windowStore = useWindowManagerStore()
 const confirmationStore = useConfirmationModalStore()
 
 const networkBusy = ref(false)
-const monitoringBusy = ref(false)
 const securityLoading = ref(false)
 const securitySaving = ref(false)
 const credentialSaving = ref(false)
@@ -95,7 +93,6 @@ const upgradeProgressPercent = computed(() => {
 const settingsBusy = computed(
   () =>
     networkBusy.value ||
-    monitoringBusy.value ||
     securityLoading.value ||
     securitySaving.value ||
     credentialSaving.value ||
@@ -128,7 +125,6 @@ const menuItems = computed(() => [
     label: t('app.settings.menu.system'),
     children: [
       { key: 'about', label: t('app.settings.menu.about') },
-      { key: 'monitoring', label: t('app.settings.menu.monitoring') },
       { key: 'network', label: t('app.settings.menu.network') },
       { key: 'security', label: t('app.settings.menu.security') },
       { key: 'upgrade', label: t('app.settings.menu.upgrade') },
@@ -147,7 +143,6 @@ const menuItems = computed(() => [
 const activeMenu = ref('about')
 const implementedMenuKeys = new Set([
   'about',
-  'monitoring',
   'network',
   'security',
   'upgrade',
@@ -624,14 +619,6 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
     </div>
 
     <div class="content" data-slot="content">
-      <KeepAlive>
-        <SystemMonitoringSettings
-          v-if="activeMenu === 'monitoring'"
-          class="section"
-          @busy-change="monitoringBusy = $event"
-        />
-      </KeepAlive>
-
       <KeepAlive>
         <NetworkSettings
           v-if="activeMenu === 'network'"

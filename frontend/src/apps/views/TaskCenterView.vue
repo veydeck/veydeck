@@ -56,7 +56,7 @@ function statusText(task: CenterTask) {
 function canCancel(task: CenterTask) {
   return (
     isTaskActive(task) &&
-    !['download', 'trafficAnalysis'].includes(task.kind) &&
+    !['download', 'trafficAnalysis', 'monitoringCleanup'].includes(task.kind) &&
     !['cleaningUp', 'completed'].includes(task.stage || '')
   )
 }
@@ -185,9 +185,12 @@ function speedText(task: CenterTask) {
             />
             <div class="task-name-content">
               <div class="task-title" :title="row.name">{{ row.name }}</div>
-              <div class="task-secondary" :title="`${nodeLabel(row.nodeId)} · ${row.path}`">
-                {{ t(`taskCenter.kind.${row.kind}`) }} · {{ nodeLabel(row.nodeId) }} ·
-                {{ row.path }}
+              <div class="task-secondary">
+                {{
+                  row.kind === 'monitoringCleanup'
+                    ? nodeLabel(row.nodeId)
+                    : `${t('taskCenter.kind.' + row.kind)} · ${nodeLabel(row.nodeId)} · ${row.path}`
+                }}
               </div>
             </div>
           </div>

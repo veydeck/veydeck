@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, mpsc, oneshot};
 use tracing::{debug, warn};
 use veydeck_contracts::monitoring::{
     CurrentCpuMetrics, CurrentMemoryMetrics, SystemMonitoringCollectionState,
@@ -18,8 +18,6 @@ use crate::state::DbPool;
 
 /// 实时采样间隔。
 pub const LIVE_SAMPLE_INTERVAL_SECONDS: u64 = 5;
-/// 历史持久化间隔。
-pub const HISTORY_SAMPLE_INTERVAL_SECONDS: u32 = 60;
 /// 两次累计计数采样间隔超过该时间时不计算速率。
 pub const MAX_RATE_INTERVAL_SECONDS: i64 = 150;
 const SOURCE_COUNT: u8 = 5;
@@ -29,6 +27,7 @@ const SOURCE_COUNT: u8 = 5;
 pub struct SystemMonitoringStorageSettings {
     pub history_collection_enabled: bool,
     pub retention_days: u8,
+    pub sample_interval_minutes: u16,
 }
 
 /// 单次宿主机原始采样；累计计数仅在 Agent 内部保存。
@@ -48,6 +47,13 @@ pub struct RawHostMetricSample {
     pub network_receive_bytes: Option<u64>,
     pub network_transmit_bytes: Option<u64>,
     pub source_statuses: Vec<SystemMonitoringSourceStatus>,
+}
+
+impl SystemMonitoringStorageSettings {
+    /// 返回配置的历史采样秒数。
+    pub fn interval_seconds(self) -> u32 {
+        u32::from(self.sample_interval_minutes) * 60
+    }
 }
 
 impl RawHostMetricSample {
@@ -111,12 +117,21 @@ pub struct CurrentHostSnapshot {
     pub memory: CurrentMemoryMetrics,
 }
 
+/// 由采样器执行的清空请求，持有维护锁直至清空完成。
+pub struct ClearHistoryRequest {
+    _maintenance: OwnedMutexGuard<()>,
+    response: oneshot::Sender<anyhow::Result<u64>>,
+}
+
 /// 系统监控采集设置、生命周期与维护互斥状态。
 pub struct SystemMonitoringRuntime {
     pub current: RwLock<Option<CurrentHostSnapshot>>,
     pub settings: RwLock<SystemMonitoringStorageSettings>,
     pub collection_state: RwLock<SystemMonitoringCollectionState>,
-    pub maintenance: Mutex<()>,
+    pub maintenance: Arc<Mutex<()>>,
+    clear_sender: mpsc::Sender<ClearHistoryRequest>,
+    clear_receiver: Mutex<Option<mpsc::Receiver<ClearHistoryRequest>>>,
+    pub cleanup_requested: tokio::sync::Notify,
 }
 
 impl SystemMonitoringRuntime {
@@ -128,48 +143,121 @@ impl SystemMonitoringRuntime {
         } else {
             SystemMonitoringCollectionState::Stopped
         };
+        let (clear_sender, clear_receiver) = mpsc::channel(1);
         Ok(Self {
             current: RwLock::new(None),
             settings: RwLock::new(settings),
             collection_state: RwLock::new(collection_state),
-            maintenance: Mutex::new(()),
+            maintenance: Arc::new(Mutex::new(())),
+            clear_sender,
+            clear_receiver: Mutex::new(Some(clear_receiver)),
+            cleanup_requested: tokio::sync::Notify::new(),
         })
+    }
+
+    /// 等待采样器完成清空和可选的即时历史写入。
+    pub async fn clear_history(&self, maintenance: OwnedMutexGuard<()>) -> anyhow::Result<u64> {
+        let (response, result) = oneshot::channel();
+        self.clear_sender
+            .send(ClearHistoryRequest {
+                _maintenance: maintenance,
+                response,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("system monitoring sampler is unavailable"))?;
+        result.await?
     }
 }
 
 /// 启动唯一的后台宿主机采样器。
 pub fn spawn_sampler(pool: DbPool, runtime: Arc<SystemMonitoringRuntime>) {
+    {
+        let pool = pool.clone();
+        let runtime = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            loop {
+                // 启动时处理未完成任务，之后等待配置保存或数据库重试。
+                if let Err(error) = run_cleanup_tasks(&pool, &runtime).await {
+                    warn!(%error, "System monitoring cleanup worker failed");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                } else {
+                    runtime.cleanup_requested.notified().await;
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
+        let Some(mut clear_requests) = runtime.clear_receiver.lock().await.take() else {
+            return;
+        };
         let mut sampler = HostSampler::new();
         let mut ticker = tokio::time::interval(Duration::from_secs(LIVE_SAMPLE_INTERVAL_SECONDS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_persisted_at = 0_i64;
+        let mut last_persisted_at = match sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT last_sampled_at FROM system_monitoring_collector_state WHERE singleton_id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        {
+            Ok(value) => value.unwrap_or_default(),
+            Err(error) => {
+                warn!(%error, "System monitoring last sample time could not be read");
+                0
+            }
+        };
         let mut previous = None;
 
         loop {
-            ticker.tick().await;
+            let clear = tokio::select! {
+                _ = ticker.tick() => None,
+                clear = clear_requests.recv() => clear,
+            };
+            let settings = runtime.settings.read().await;
+            if !settings.history_collection_enabled
+                && let Some(clear) = clear
+            {
+                let result = clear_disabled_history(&pool).await;
+                if result.is_ok() {
+                    last_persisted_at = 0;
+                }
+                let _ = clear.response.send(result);
+                continue;
+            }
+            if clear.is_some() {
+                ticker.reset();
+            }
             let sampled_since = Instant::now();
             let (sample, cpu, memory) = sampler.sample();
+            let metrics = sample.metrics(previous.as_ref());
             *runtime.current.write().await = Some(CurrentHostSnapshot {
                 sampled_at: sample.sampled_at,
                 sampled_since,
-                metrics: sample.metrics(previous.as_ref()),
+                metrics: metrics.clone(),
                 cpu,
                 memory,
             });
             previous = Some(sample.clone());
 
-            let settings = *runtime.settings.read().await;
             if !settings.history_collection_enabled {
                 *runtime.collection_state.write().await = SystemMonitoringCollectionState::Stopped;
                 continue;
             }
-            if sample.sampled_at - last_persisted_at < i64::from(HISTORY_SAMPLE_INTERVAL_SECONDS) {
+            if clear.is_none()
+                && sample.sampled_at - last_persisted_at < i64::from(settings.interval_seconds())
+            {
                 continue;
             }
 
-            match persist_sample(&pool, &sample, settings.retention_days).await {
-                Ok(()) => {
+            let result = persist_sample(
+                &pool,
+                &sample,
+                &metrics,
+                settings.retention_days,
+                clear.is_some(),
+            )
+            .await;
+            match &result {
+                Ok(_) => {
                     last_persisted_at = sample.sampled_at;
                     *runtime.collection_state.write().await =
                         SystemMonitoringCollectionState::Running;
@@ -179,6 +267,9 @@ pub fn spawn_sampler(pool: DbPool, runtime: Arc<SystemMonitoringRuntime>) {
                         SystemMonitoringCollectionState::Degraded;
                     warn!(%error, "System monitoring history persistence failed");
                 }
+            }
+            if let Some(clear) = clear {
+                let _ = clear.response.send(result);
             }
         }
     });
@@ -191,7 +282,7 @@ pub async fn load_storage_settings(
 ) -> anyhow::Result<SystemMonitoringStorageSettings> {
     sqlx::query_as::<_, SystemMonitoringStorageSettings>(
         r#"
-        SELECT history_collection_enabled, retention_days
+        SELECT history_collection_enabled, retention_days, sample_interval_minutes
         FROM system_monitoring_settings
         WHERE singleton_id = 1
         "#,
@@ -204,16 +295,23 @@ pub async fn load_storage_settings(
 async fn persist_sample(
     pool: &DbPool,
     sample: &RawHostMetricSample,
+    metrics: &SystemMonitoringMetrics,
     retention_days: u8,
-) -> anyhow::Result<()> {
+    clear_first: bool,
+) -> anyhow::Result<u64> {
     let mut transaction = pool.begin().await?;
+    let cleared_count = if clear_first {
+        delete_samples(&mut transaction).await?
+    } else {
+        0
+    };
     sqlx::query(
         r#"
         INSERT OR REPLACE INTO system_monitoring_samples (
             sampled_at, cpu_percent, memory_used_bytes, memory_total_bytes, memory_percent, swap_percent,
             load_average_1m, load_average_5m, load_average_15m,
-            disk_read_bytes, disk_write_bytes,
-            network_receive_bytes, network_transmit_bytes,
+            disk_read_bytes_per_second, disk_write_bytes_per_second,
+            network_receive_bytes_per_second, network_transmit_bytes_per_second,
             available_source_count, source_count
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
@@ -227,10 +325,10 @@ async fn persist_sample(
     .bind(sample.load_average_1m)
     .bind(sample.load_average_5m)
     .bind(sample.load_average_15m)
-    .bind(as_i64(sample.disk_read_bytes))
-    .bind(as_i64(sample.disk_write_bytes))
-    .bind(as_i64(sample.network_receive_bytes))
-    .bind(as_i64(sample.network_transmit_bytes))
+    .bind(metrics.disk_read_bytes_per_second)
+    .bind(metrics.disk_write_bytes_per_second)
+    .bind(metrics.network_receive_bytes_per_second)
+    .bind(metrics.network_transmit_bytes_per_second)
     .bind(i64::from(sample.available_source_count()))
     .bind(i64::from(SOURCE_COUNT))
     .execute(&mut *transaction)
@@ -249,10 +347,91 @@ async fn persist_sample(
     .await?;
 
     let cutoff = sample.sampled_at - i64::from(retention_days) * 86_400;
-    sqlx::query("DELETE FROM system_monitoring_samples WHERE sampled_at < ?")
-        .bind(cutoff)
-        .execute(&mut *transaction)
+    sqlx::query(
+        "DELETE FROM system_monitoring_samples WHERE sampled_at < ?
+         AND NOT EXISTS (SELECT 1 FROM system_monitoring_cleanup_tasks WHERE finished_at IS NULL)",
+    )
+    .bind(cutoff)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(cleared_count)
+}
+
+/// 清空历史的同时清除采样时钟，保留关闭状态。
+async fn clear_disabled_history(pool: &DbPool) -> anyhow::Result<u64> {
+    let mut transaction = pool.begin().await?;
+    let count = delete_samples(&mut transaction).await?;
+    sqlx::query(
+        "UPDATE system_monitoring_collector_state SET last_sampled_at = NULL WHERE singleton_id = 1",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(count)
+}
+
+/// 在当前事务中删除历史样本并返回删除数量。
+async fn delete_samples(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> anyhow::Result<u64> {
+    let result = sqlx::query("DELETE FROM system_monitoring_samples")
+        .execute(&mut **transaction)
         .await?;
+    Ok(result.rows_affected())
+}
+
+/// 串行处理清理任务，重启后可继续未完成的任务。
+async fn run_cleanup_tasks(pool: &DbPool, runtime: &SystemMonitoringRuntime) -> anyhow::Result<()> {
+    while let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM system_monitoring_cleanup_tasks WHERE finished_at IS NULL ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        let _guard = runtime.maintenance.lock().await;
+        sqlx::query("UPDATE system_monitoring_cleanup_tasks SET status = 'running' WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        if let Err(error) = complete_cleanup(pool, id).await {
+            warn!(%error, id, "System monitoring retention cleanup failed");
+            sqlx::query(
+                "UPDATE system_monitoring_cleanup_tasks
+                 SET status = 'failed', finished_at = unixepoch(), error = ? WHERE id = ?",
+            )
+            .bind(error.to_string())
+            .bind(id)
+            .execute(pool)
+            .await?;
+        }
+        sqlx::query(
+            "DELETE FROM system_monitoring_cleanup_tasks WHERE finished_at IS NOT NULL AND id NOT IN
+             (SELECT id FROM system_monitoring_cleanup_tasks ORDER BY id DESC LIMIT 100)",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// 以执行时已生效的保留期清理，避免执行已经撤销的缩短设置。
+async fn complete_cleanup(pool: &DbPool, id: i64) -> anyhow::Result<()> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM system_monitoring_samples
+         WHERE sampled_at < unixepoch() - 86400 *
+             (SELECT retention_days FROM system_monitoring_settings WHERE singleton_id = 1)",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
+        "UPDATE system_monitoring_cleanup_tasks SET status = 'succeeded', finished_at = unixepoch()
+         WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -466,7 +645,9 @@ mod tests {
     async fn swap_history_is_persisted_without_filling_unknown_samples() {
         let pool = crate::test_support::setup_test_db().await;
         let mut current = sample(Utc::now().timestamp(), Some(100), Some(100));
-        persist_sample(&pool, &current, 7).await.unwrap();
+        persist_sample(&pool, &current, &current.metrics(None), 7, false)
+            .await
+            .unwrap();
         let stored: Option<f64> = sqlx::query_scalar(
             "SELECT swap_percent FROM system_monitoring_samples WHERE sampled_at = ?",
         )
@@ -477,7 +658,9 @@ mod tests {
         assert_eq!(stored, Some(25.0));
         current.sampled_at += 60;
         current.swap_percent = None;
-        persist_sample(&pool, &current, 7).await.unwrap();
+        persist_sample(&pool, &current, &current.metrics(None), 7, false)
+            .await
+            .unwrap();
         let stored: Option<f64> = sqlx::query_scalar(
             "SELECT swap_percent FROM system_monitoring_samples WHERE sampled_at = ?",
         )
@@ -486,6 +669,39 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored, None);
+    }
+
+    #[tokio::test]
+    async fn cleanup_worker_removes_only_expired_samples_and_records_success() {
+        let pool = crate::test_support::setup_test_db().await;
+        let runtime = SystemMonitoringRuntime::load(&pool).await.unwrap();
+        let now = Utc::now().timestamp();
+        sqlx::query("UPDATE system_monitoring_settings SET retention_days = 3")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for at in [now - 4 * 86_400, now - 2 * 86_400] {
+            sqlx::query("INSERT INTO system_monitoring_samples (sampled_at, available_source_count) VALUES (?, 0)")
+                .bind(at).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO system_monitoring_cleanup_tasks (created_at) VALUES (?)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        run_cleanup_tasks(&pool, &runtime).await.unwrap();
+        let samples: Vec<i64> =
+            sqlx::query_scalar("SELECT sampled_at FROM system_monitoring_samples")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(samples, [now - 2 * 86_400]);
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM system_monitoring_cleanup_tasks")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "succeeded");
     }
 
     #[tokio::test]
@@ -513,6 +729,34 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         assert!(runtime.current.read().await.as_ref().unwrap().sampled_at > 0);
+    }
+
+    #[tokio::test]
+    async fn sampler_restart_respects_the_persisted_interval() {
+        let pool = crate::test_support::setup_test_db().await;
+        let sample = sample(Utc::now().timestamp() - 60, None, None);
+        persist_sample(&pool, &sample, &sample.metrics(None), 7, false)
+            .await
+            .unwrap();
+        let runtime = Arc::new(SystemMonitoringRuntime::load(&pool).await.unwrap());
+        spawn_sampler(pool.clone(), Arc::clone(&runtime));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if runtime.current.read().await.is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let samples: Vec<i64> =
+            sqlx::query_scalar("SELECT sampled_at FROM system_monitoring_samples")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(samples, [sample.sampled_at]);
     }
 
     #[test]

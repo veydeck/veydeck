@@ -28,7 +28,12 @@ import {
 import MonitorChartPanel from './MonitorChartPanel.vue'
 import MonitorCurrentValues from './MonitorCurrentValues.vue'
 import { useSystemMonitorCurrent } from '@/composables/useSystemMonitorCurrent'
-import { VeyAlert, VeyEmpty, VeyLoading, VeySelect, VeyTabs } from '@/components/ui'
+import { VeyAlert, VeyButton, VeyEmpty, VeyLoading, VeySelect, VeyTabs } from '@/components/ui'
+
+import type { SystemMonitoringSettings as MonitoringSettings } from '@/api/generated'
+import { systemMonitoringApi, type SystemMonitoringRange } from '@/api/modules/systemMonitoring'
+import { useNodeStore } from '@/stores/node'
+import SystemMonitoringSettings from './SystemMonitoringSettings.vue'
 
 use([
   LineChart,
@@ -70,6 +75,8 @@ const {
   diskScale,
   netScale,
   busy,
+  refreshSeries,
+  resetHistory,
 } = useSystemMonitor()
 const {
   current,
@@ -90,13 +97,75 @@ watch(current, (snapshot) => {
   if (snapshot?.group === 'memory' && snapshot.metrics.swapTotalBytes === 0)
     memoryType.value = 'physical'
 })
-const rangeOptions = computed(() => [
-  { value: '1h', label: t('app.systemMonitor.ranges.1h') },
-  { value: '6h', label: t('app.systemMonitor.ranges.6h') },
-  { value: '24h', label: t('app.systemMonitor.ranges.24h') },
-  { value: '3d', label: t('app.systemMonitor.ranges.3d') },
-  { value: '7d', label: t('app.systemMonitor.ranges.7d') },
-])
+const nodeStore = useNodeStore()
+const nodeId = computed(() => nodeStore.currentNodeId || 'local')
+const settings = ref<MonitoringSettings>()
+const settingsOpen = ref(false)
+const rangeDays: Record<SystemMonitoringRange, number> = {
+  '1h': 1,
+  '6h': 1,
+  '24h': 1,
+  '3d': 3,
+  '7d': 7,
+}
+const ranges = Object.keys(rangeDays) as SystemMonitoringRange[]
+const rangeOptions = computed(() =>
+  ranges.map((value) => ({
+    value,
+    label: t('app.systemMonitor.ranges.' + value),
+    disabled: settings.value
+      ? rangeDays[value] > settings.value.retentionDays
+      : rangeDays[value] > 1,
+  })),
+)
+
+/** 将后端保留期应用于当前节点，并收敛已选范围。 */
+function applySettings(node: string, value: MonitoringSettings) {
+  if (node !== nodeId.value) return
+  settings.value = value
+  if (rangeDays[timeRange.value] > value.retentionDays)
+    timeRange.value = value.retentionDays === 3 ? '3d' : '24h'
+}
+
+/** 读取当前节点配置；忽略切换节点前发出的请求。 */
+let settingsRequest = 0
+async function loadSettings() {
+  const request = ++settingsRequest
+  const node = nodeId.value
+  try {
+    const response = await systemMonitoringApi.fetchSettings(node)
+    if (request === settingsRequest && response.success && response.data)
+      applySettings(node, response.data)
+  } catch {
+    // 历史图表和实时值沿用各自的请求状态。
+  }
+}
+watch(
+  nodeId,
+  () => {
+    settings.value = undefined
+    settingsOpen.value = false
+    timeRange.value = '24h'
+    void loadSettings()
+  },
+  { immediate: true, flush: 'sync' },
+)
+watch(timeRange, () => void loadSettings(), { flush: 'post' })
+watch(
+  () => seriesState.value.error || seriesState.value.warning,
+  (error) => {
+    if (error && rangeDays[timeRange.value] > 1) void loadSettings()
+  },
+)
+
+/** 保存后同步使用该次响应中的保留期。 */
+function settingsSaved(node: string, value: MonitoringSettings) {
+  if (node !== nodeId.value) return
+  settingsRequest++
+  applySettings(node, value)
+  settingsOpen.value = false
+  void refreshSeries()
+}
 const chartTheme = computed(() => buildChartTheme(themeStore.currentTheme))
 const awaitingSeriesWithoutChart = computed(() => seriesState.value.loading)
 const tabs = computed(() =>
@@ -232,7 +301,23 @@ watch(
         :aria-label="t('app.systemMonitor.timeRange')"
         :options="rangeOptions"
       />
+      <VeyButton
+        type="secondary"
+        :disabled="!settings"
+        data-ui="monitoring-settings-button"
+        @click="settingsOpen = true"
+        >{{ t('app.systemMonitor.settings.title') }}</VeyButton
+      >
     </div>
+
+    <SystemMonitoringSettings
+      v-if="settingsOpen && settings"
+      :node-id="nodeId"
+      :settings="settings"
+      @close="settingsOpen = false"
+      @saved="settingsSaved"
+      @cleared="resetHistory"
+    />
 
     <VeyAlert
       v-if="seriesState.warning"

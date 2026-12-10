@@ -305,3 +305,14 @@ pub struct SystemMonitoringSettings {
     #[ts(inline)]
     pub capabilities: SystemMonitoringCapabilities,
 }
+
+/// 节点后台监控清理任务状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMonitoringCleanupTask {
+    pub id: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub error: Option<String>,
+}

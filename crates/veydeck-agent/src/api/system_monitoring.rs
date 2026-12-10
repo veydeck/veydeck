@@ -10,32 +10,29 @@ use axum::{
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use veydeck_contracts::{
     api::ErrorCode,
     monitoring::{
         CpuMonitoringMetrics, DiskIoMonitoringMetrics, LoadMonitoringMetrics,
         MemoryMonitoringMetrics, NetworkMonitoringMetrics, SystemMonitoringCapabilities,
-        SystemMonitoringCollectionState, SystemMonitoringCurrent, SystemMonitoringCurrentData,
-        SystemMonitoringCurrentQuery, SystemMonitoringCurrentStatus, SystemMonitoringGroup,
-        SystemMonitoringMetrics, SystemMonitoringOwnership, SystemMonitoringPageInfo,
-        SystemMonitoringSeriesData, SystemMonitoringSeriesPage, SystemMonitoringSeriesPoint,
-        SystemMonitoringSeriesStatus, SystemMonitoringSettings,
+        SystemMonitoringCleanupTask, SystemMonitoringCollectionState, SystemMonitoringCurrent,
+        SystemMonitoringCurrentData, SystemMonitoringCurrentQuery, SystemMonitoringCurrentStatus,
+        SystemMonitoringGroup, SystemMonitoringMetrics, SystemMonitoringOwnership,
+        SystemMonitoringPageInfo, SystemMonitoringSeriesData, SystemMonitoringSeriesPage,
+        SystemMonitoringSeriesPoint, SystemMonitoringSeriesStatus, SystemMonitoringSettings,
     },
 };
 
 use crate::{
-    services::system_monitoring::{
-        CurrentHostSnapshot, HISTORY_SAMPLE_INTERVAL_SECONDS, RawHostMetricSample,
-        SystemMonitoringStorageSettings,
-    },
+    services::system_monitoring::{CurrentHostSnapshot, SystemMonitoringStorageSettings},
     state::AppState,
     types::{ApiError, ApiResponse, ApiResult},
 };
 
 const ACTOR_KIND_HEADER: HeaderName = HeaderName::from_static("x-veydeck-actor-kind");
 const ACTOR_NAME_HEADER: HeaderName = HeaderName::from_static("x-veydeck-actor-name");
-const MAX_SERIES_LIMIT: u16 = 500;
+const MAX_SERIES_LIMIT: u16 = 20_200;
 
 /// 由 Master 注入且通过内部链路传递的变更操作上下文。
 struct TrustedOperationContext;
@@ -75,6 +72,7 @@ where
 pub struct SystemMonitoringSettingsUpdate {
     pub history_collection_enabled: bool,
     pub retention_days: u8,
+    pub sample_interval_minutes: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,16 +105,15 @@ struct StoredSample {
     load_average_1m: Option<f64>,
     load_average_5m: Option<f64>,
     load_average_15m: Option<f64>,
-    disk_read_bytes: Option<i64>,
-    disk_write_bytes: Option<i64>,
-    network_receive_bytes: Option<i64>,
-    network_transmit_bytes: Option<i64>,
+    disk_read_bytes_per_second: Option<f64>,
+    disk_write_bytes_per_second: Option<f64>,
+    network_receive_bytes_per_second: Option<f64>,
+    network_transmit_bytes_per_second: Option<f64>,
 }
 
 impl StoredSample {
-    fn to_raw(&self) -> RawHostMetricSample {
-        RawHostMetricSample {
-            sampled_at: self.sampled_at,
+    fn metrics(&self) -> SystemMonitoringMetrics {
+        SystemMonitoringMetrics {
             cpu_percent: self.cpu_percent,
             memory_used_bytes: as_u64(self.memory_used_bytes),
             memory_total_bytes: as_u64(self.memory_total_bytes),
@@ -125,11 +122,10 @@ impl StoredSample {
             load_average_1m: self.load_average_1m,
             load_average_5m: self.load_average_5m,
             load_average_15m: self.load_average_15m,
-            disk_read_bytes: as_u64(self.disk_read_bytes),
-            disk_write_bytes: as_u64(self.disk_write_bytes),
-            network_receive_bytes: as_u64(self.network_receive_bytes),
-            network_transmit_bytes: as_u64(self.network_transmit_bytes),
-            source_statuses: Vec::new(),
+            disk_read_bytes_per_second: self.disk_read_bytes_per_second,
+            disk_write_bytes_per_second: self.disk_write_bytes_per_second,
+            network_receive_bytes_per_second: self.network_receive_bytes_per_second,
+            network_transmit_bytes_per_second: self.network_transmit_bytes_per_second,
         }
     }
 }
@@ -141,6 +137,7 @@ pub fn system_monitoring_router() -> Router<Arc<AppState>> {
         .route("/series", get(series))
         .route("/settings", get(settings).put(update_settings))
         .route("/history", delete(clear_history))
+        .route("/cleanup-tasks", get(cleanup_tasks))
 }
 
 /// 读取唯一后台采样器的缓存，不触发新采样或历史查询。
@@ -234,14 +231,14 @@ fn build_current(
     })
 }
 
-/// 返回固定分辨率并显式包含缺失桶的历史趋势。
+/// 返回原始历史趋势，缺采时断开折线。
 async fn series(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SystemMonitoringSeriesQuery>,
 ) -> ApiResult<Response> {
     let range = parse_range(&query.range)?;
     if query.limit == 0 || query.limit > MAX_SERIES_LIMIT {
-        return Err(invalid_range("limit must be between 1 and 500"));
+        return Err(invalid_range("limit must be between 1 and 20200"));
     }
     if query.sort != "asc" && query.sort != "desc" {
         return Err(invalid_range("sort must be asc or desc"));
@@ -260,22 +257,20 @@ async fn series(
 
     let to = Utc::now().timestamp();
     let from = to - range.duration_seconds;
+    let interval = i64::from(settings.interval_seconds());
     let rows = load_series_rows(&state, from, to).await?;
-    let mut points = build_series_points(&rows, from, to, range.resolution_seconds, query.group)?;
-    let expected_point_count = points.len() as u32;
+    let mut points = build_series_points(&rows, from, interval, query.group)?;
+    let expected_point_count = (range.duration_seconds / interval).max(1) as u32;
     let actual_point_count = points
         .iter()
         .filter(|point| point.coverage_percent > 0.0)
         .count() as u32;
-    let coverage_percent = if expected_point_count == 0 {
-        0.0
-    } else {
-        points
-            .iter()
-            .map(|point| point.coverage_percent)
-            .sum::<f64>()
-            / f64::from(expected_point_count)
-    };
+    let coverage_percent = (points
+        .iter()
+        .map(|point| point.coverage_percent)
+        .sum::<f64>()
+        / f64::from(expected_point_count))
+    .min(100.0);
     if query.sort == "desc" {
         points.reverse();
     }
@@ -286,16 +281,11 @@ async fn series(
     let has_more = end < points.len();
     let page_points = points[offset..end].to_vec();
     let collection_state = *state.system_monitoring.collection_state.read().await;
-    let newest_sampled_at = rows.iter().enumerate().rev().find_map(|(index, row)| {
-        let previous = index.checked_sub(1).map(|index| rows[index].to_raw());
-        let metrics = row.to_raw().metrics(previous.as_ref());
-        (row.sampled_at >= from && group_coverage(query.group, &metrics) > 0.0)
-            .then_some(row.sampled_at)
-    });
+    let newest_sampled_at = rows.last().map(|row| row.sampled_at);
     let series_status = if actual_point_count == 0 {
         SystemMonitoringSeriesStatus::Empty
     } else if collection_state == SystemMonitoringCollectionState::Stopped
-        || newest_sampled_at.is_none_or(|sampled_at| to - sampled_at > 120)
+        || newest_sampled_at.is_none_or(|sampled_at| to - sampled_at > interval * 2)
     {
         SystemMonitoringSeriesStatus::Stale
     } else if coverage_percent < 100.0 {
@@ -308,7 +298,7 @@ async fn series(
         range: query.range,
         from: format_epoch(from)?,
         to: format_epoch(to)?,
-        resolution_seconds: range.resolution_seconds as u32,
+        resolution_seconds: settings.interval_seconds(),
         series_status,
         expected_point_count,
         actual_point_count,
@@ -336,7 +326,7 @@ async fn settings(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
     )
 }
 
-/// 原子更新采集设置，并在缩短保留期时同步清理过期样本。
+/// 保存采集设置，并在缩短保留期时安排后台清理。
 async fn update_settings(
     State(state): State<Arc<AppState>>,
     _context: TrustedOperationContext,
@@ -349,37 +339,43 @@ async fn update_settings(
         )
     })?;
     validate_retention(payload.retention_days)?;
-    let _maintenance = state
-        .system_monitoring
-        .maintenance
-        .try_lock()
-        .map_err(|_| history_busy())?;
+    if !(1..=1440).contains(&payload.sample_interval_minutes) {
+        return Err(ApiError::bad_request(
+            ErrorCode::SystemMonitoringInvalidSettings,
+            "sampleIntervalMinutes must be between 1 and 1440",
+        ));
+    }
+    let mut runtime_settings = state.system_monitoring.settings.write().await;
+    let shortening = payload.retention_days < runtime_settings.retention_days;
     let now = Utc::now().timestamp();
-    let cutoff = now - i64::from(payload.retention_days) * 86_400;
     let mut transaction = state.metadata_db.begin().await.map_err(database_error)?;
     sqlx::query(
         r#"
         UPDATE system_monitoring_settings
-        SET history_collection_enabled = ?, retention_days = ?, updated_at = ?
+        SET history_collection_enabled = ?, retention_days = ?, sample_interval_minutes = ?, updated_at = ?
         WHERE singleton_id = 1
         "#,
     )
     .bind(payload.history_collection_enabled)
     .bind(payload.retention_days)
+    .bind(payload.sample_interval_minutes)
     .bind(now)
     .execute(&mut *transaction)
     .await
     .map_err(database_error)?;
-    sqlx::query("DELETE FROM system_monitoring_samples WHERE sampled_at < ?")
-        .bind(cutoff)
-        .execute(&mut *transaction)
-        .await
-        .map_err(database_error)?;
+    if shortening {
+        sqlx::query("INSERT INTO system_monitoring_cleanup_tasks (created_at) VALUES (?)")
+            .bind(now)
+            .execute(&mut *transaction)
+            .await
+            .map_err(database_error)?;
+    }
     transaction.commit().await.map_err(database_error)?;
 
-    *state.system_monitoring.settings.write().await = SystemMonitoringStorageSettings {
+    *runtime_settings = SystemMonitoringStorageSettings {
         history_collection_enabled: payload.history_collection_enabled,
         retention_days: payload.retention_days,
+        sample_interval_minutes: payload.sample_interval_minutes,
     };
     *state.system_monitoring.collection_state.write().await = if payload.history_collection_enabled
     {
@@ -387,9 +383,41 @@ async fn update_settings(
     } else {
         SystemMonitoringCollectionState::Stopped
     };
-    let response = load_settings_response(&state).await?;
+    drop(runtime_settings);
+    let response = load_settings_response(&state).await;
+    if shortening {
+        state.system_monitoring.cleanup_requested.notify_one();
+    }
+    let response = response?;
     Ok(
         ApiResponse::success_with_raw("System monitoring settings updated", Some(response))
+            .into_response(),
+    )
+}
+
+/// 返回节点最近的后台监控清理任务。
+async fn cleanup_tasks(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
+    let rows = sqlx::query_as::<_, (i64, i64, Option<i64>, String, Option<String>)>(
+        "SELECT id, created_at, finished_at, status, error
+         FROM system_monitoring_cleanup_tasks ORDER BY id DESC LIMIT 100",
+    )
+    .fetch_all(&state.metadata_db)
+    .await
+    .map_err(database_error)?;
+    let tasks = rows
+        .into_iter()
+        .map(|(id, created_at, finished_at, status, error)| {
+            Ok(SystemMonitoringCleanupTask {
+                id: id.to_string(),
+                created_at: format_epoch(created_at)?,
+                finished_at: finished_at.map(format_epoch).transpose()?,
+                status,
+                error,
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(
+        ApiResponse::success_with_raw("Monitoring cleanup tasks loaded", Some(tasks))
             .into_response(),
     )
 }
@@ -399,19 +427,18 @@ async fn clear_history(
     State(state): State<Arc<AppState>>,
     _context: TrustedOperationContext,
 ) -> ApiResult<Response> {
-    let _maintenance = state
-        .system_monitoring
-        .maintenance
-        .try_lock()
+    let maintenance = Arc::clone(&state.system_monitoring.maintenance)
+        .try_lock_owned()
         .map_err(|_| history_busy())?;
-    let result = sqlx::query("DELETE FROM system_monitoring_samples")
-        .execute(&state.metadata_db)
+    let cleared_sample_count = state
+        .system_monitoring
+        .clear_history(maintenance)
         .await
         .map_err(database_error)?;
     Ok(ApiResponse::success_with_raw(
         "System monitoring history cleared",
         Some(ClearHistoryResult {
-            cleared_sample_count: result.rows_affected(),
+            cleared_sample_count,
         }),
     )
     .into_response())
@@ -422,59 +449,51 @@ async fn load_series_rows(state: &AppState, from: i64, to: i64) -> ApiResult<Vec
         r#"
         SELECT sampled_at, cpu_percent, memory_used_bytes, memory_total_bytes, memory_percent, swap_percent,
                load_average_1m, load_average_5m, load_average_15m,
-               disk_read_bytes, disk_write_bytes,
-               network_receive_bytes, network_transmit_bytes
+               disk_read_bytes_per_second, disk_write_bytes_per_second,
+               network_receive_bytes_per_second, network_transmit_bytes_per_second
         FROM system_monitoring_samples
         WHERE sampled_at >= ? AND sampled_at <= ?
         ORDER BY sampled_at ASC
         "#,
     )
-    .bind(from - 150)
+    .bind(from)
     .bind(to)
     .fetch_all(&state.metadata_db)
     .await
     .map_err(database_error)
 }
 
+/// 按原始时间和指标生成观测点，缺采时插入一个空点以断开折线。
 fn build_series_points(
     rows: &[StoredSample],
     from: i64,
-    to: i64,
-    resolution_seconds: i64,
+    interval: i64,
     group: SystemMonitoringGroup,
 ) -> ApiResult<Vec<SystemMonitoringSeriesPoint<SystemMonitoringMetrics>>> {
-    let expected = ((to - from) / resolution_seconds).max(1) as usize;
-    let mut buckets: BTreeMap<usize, Vec<(SystemMonitoringMetrics, f64)>> = BTreeMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        if row.sampled_at < from {
-            continue;
+    let mut points = Vec::new();
+    for (index, row) in rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.sampled_at >= from)
+    {
+        let previous = index.checked_sub(1).map(|index| &rows[index]);
+        if let Some(previous) = previous.filter(|previous| {
+            previous.sampled_at >= from && row.sampled_at - previous.sampled_at > interval + 15
+        }) {
+            points.push(SystemMonitoringSeriesPoint {
+                sampled_at: format_epoch(previous.sampled_at + interval)?,
+                coverage_percent: 0.0,
+                metrics: SystemMonitoringMetrics::default(),
+            });
         }
-        let bucket = ((row.sampled_at - from) / resolution_seconds) as usize;
-        if bucket >= expected {
-            continue;
-        }
-        let previous = index
-            .checked_sub(1)
-            .and_then(|previous_index| rows.get(previous_index))
-            .map(StoredSample::to_raw);
-        let raw = row.to_raw();
-        let metrics = raw.metrics(previous.as_ref());
-        let coverage = group_coverage(group, &metrics);
-        buckets.entry(bucket).or_default().push((metrics, coverage));
+        let metrics = row.metrics();
+        points.push(SystemMonitoringSeriesPoint {
+            sampled_at: format_epoch(row.sampled_at)?,
+            coverage_percent: group_coverage(group, &metrics),
+            metrics,
+        });
     }
-
-    (0..expected)
-        .map(|index| {
-            let sampled_at = from + index as i64 * resolution_seconds;
-            let values = buckets.get(&index).map(Vec::as_slice).unwrap_or_default();
-            Ok(SystemMonitoringSeriesPoint {
-                sampled_at: format_epoch(sampled_at)?,
-                coverage_percent: average(values.iter().map(|(_, coverage)| Some(*coverage)))
-                    .unwrap_or(0.0),
-                metrics: aggregate_metrics(values),
-            })
-        })
-        .collect()
+    Ok(points)
 }
 
 /// 仅以当前分组有效指标计算覆盖率。
@@ -577,41 +596,6 @@ fn project_series(
     }
 }
 
-fn aggregate_metrics(values: &[(SystemMonitoringMetrics, f64)]) -> SystemMonitoringMetrics {
-    let metric = |read: fn(&SystemMonitoringMetrics) -> Option<f64>| {
-        average(values.iter().map(|(metrics, _)| read(metrics)))
-    };
-    let integer_metric = |read: fn(&SystemMonitoringMetrics) -> Option<u64>| {
-        average(
-            values
-                .iter()
-                .map(|(metrics, _)| read(metrics).map(|value| value as f64)),
-        )
-        .map(|value| value.round() as u64)
-    };
-    SystemMonitoringMetrics {
-        cpu_percent: metric(|value| value.cpu_percent),
-        memory_used_bytes: integer_metric(|value| value.memory_used_bytes),
-        memory_total_bytes: integer_metric(|value| value.memory_total_bytes),
-        memory_percent: metric(|value| value.memory_percent),
-        swap_percent: metric(|value| value.swap_percent),
-        load_average_1m: metric(|value| value.load_average_1m),
-        load_average_5m: metric(|value| value.load_average_5m),
-        load_average_15m: metric(|value| value.load_average_15m),
-        disk_read_bytes_per_second: metric(|value| value.disk_read_bytes_per_second),
-        disk_write_bytes_per_second: metric(|value| value.disk_write_bytes_per_second),
-        network_receive_bytes_per_second: metric(|value| value.network_receive_bytes_per_second),
-        network_transmit_bytes_per_second: metric(|value| value.network_transmit_bytes_per_second),
-    }
-}
-
-fn average(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
-    let (sum, count) = values
-        .flatten()
-        .fold((0.0, 0_u32), |(sum, count), value| (sum + value, count + 1));
-    (count > 0).then(|| sum / f64::from(count))
-}
-
 async fn load_settings_response(state: &AppState) -> ApiResult<SystemMonitoringSettings> {
     let settings = *state.system_monitoring.settings.read().await;
     let summary = sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>(
@@ -623,7 +607,7 @@ async fn load_settings_response(state: &AppState) -> ApiResult<SystemMonitoringS
     Ok(SystemMonitoringSettings {
         ownership: SystemMonitoringOwnership::System,
         history_collection_enabled: settings.history_collection_enabled,
-        history_sample_interval_seconds: HISTORY_SAMPLE_INTERVAL_SECONDS,
+        history_sample_interval_seconds: settings.interval_seconds(),
         retention_days: settings.retention_days,
         stored_sample_count: summary.0.max(0) as u64,
         oldest_sampled_at: summary.1.map(format_epoch).transpose()?,
@@ -635,30 +619,24 @@ async fn load_settings_response(state: &AppState) -> ApiResult<SystemMonitoringS
 #[derive(Clone, Copy)]
 struct RangeDefinition {
     duration_seconds: i64,
-    resolution_seconds: i64,
 }
 
 fn parse_range(value: &str) -> ApiResult<RangeDefinition> {
     let definition = match value {
         "1h" => RangeDefinition {
             duration_seconds: 3_600,
-            resolution_seconds: 60,
         },
         "6h" => RangeDefinition {
             duration_seconds: 21_600,
-            resolution_seconds: 60,
         },
         "24h" => RangeDefinition {
             duration_seconds: 86_400,
-            resolution_seconds: 300,
         },
         "3d" => RangeDefinition {
             duration_seconds: 259_200,
-            resolution_seconds: 900,
         },
         "7d" => RangeDefinition {
             duration_seconds: 604_800,
-            resolution_seconds: 1_800,
         },
         _ => return Err(invalid_range("range must be one of 1h, 6h, 24h, 3d or 7d")),
     };
@@ -704,7 +682,7 @@ fn history_busy() -> ApiError {
     )
 }
 
-fn database_error(error: sqlx::Error) -> ApiError {
+fn database_error(error: impl std::fmt::Display) -> ApiError {
     ApiError::database(error.to_string())
 }
 
@@ -733,7 +711,11 @@ mod tests {
         let snapshot = CurrentHostSnapshot {
             sampled_at: 1000,
             sampled_since,
-            metrics: sample(1000).to_raw().metrics(Some(&sample(940).to_raw())),
+            metrics: SystemMonitoringMetrics {
+                network_receive_bytes_per_second: Some(10.0),
+                network_transmit_bytes_per_second: Some(20.0),
+                ..sample(1000).metrics()
+            },
             cpu: CurrentCpuMetrics {
                 cpu_percent: Some(50.0),
                 user_percent: Some(30.0),
@@ -913,54 +895,48 @@ mod tests {
             load_average_1m: Some(1.0),
             load_average_5m: None,
             load_average_15m: Some(3.0),
-            disk_read_bytes: Some(100),
-            disk_write_bytes: Some(200),
-            network_receive_bytes: Some(300),
-            network_transmit_bytes: Some(400),
+            disk_read_bytes_per_second: Some(0.0),
+            disk_write_bytes_per_second: Some(200.0),
+            network_receive_bytes_per_second: None,
+            network_transmit_bytes_per_second: None,
         }
     }
 
     #[test]
     fn grouped_history_preserves_gaps_nulls_and_zero_rates() {
-        let rows = vec![sample(940), sample(1000), sample(1060)];
-        let cpu = build_series_points(&rows, 1000, 1180, 60, SystemMonitoringGroup::Cpu).unwrap();
+        let rows = vec![sample(940), sample(1000), sample(1120)];
+        let cpu = build_series_points(&rows, 1000, 60, SystemMonitoringGroup::Cpu).unwrap();
         assert_eq!(cpu.len(), 3);
         assert_eq!(cpu[0].coverage_percent, 100.0);
         assert_eq!(cpu[0].metrics.cpu_percent, Some(0.0));
-        assert_eq!(cpu[2].coverage_percent, 0.0);
-        assert_eq!(cpu[2].metrics.cpu_percent, None);
-        let load = build_series_points(&rows, 1000, 1180, 60, SystemMonitoringGroup::Load).unwrap();
+        assert_eq!(cpu[1].coverage_percent, 0.0);
+        assert_eq!(cpu[1].metrics.cpu_percent, None);
+        let load = build_series_points(&rows, 1000, 60, SystemMonitoringGroup::Load).unwrap();
         assert!((load[0].coverage_percent - 200.0 / 3.0).abs() < 0.001);
-        let disk =
-            build_series_points(&rows, 1000, 1180, 60, SystemMonitoringGroup::DiskIo).unwrap();
+        let disk = build_series_points(&rows, 1000, 60, SystemMonitoringGroup::DiskIo).unwrap();
         assert_eq!(disk[0].metrics.disk_read_bytes_per_second, Some(0.0));
         assert_eq!(disk[0].coverage_percent, 100.0);
-        let first = build_series_points(&rows[1..], 1000, 1180, 60, SystemMonitoringGroup::Network)
-            .unwrap();
+        let first =
+            build_series_points(&rows[1..], 1000, 60, SystemMonitoringGroup::Network).unwrap();
         assert_eq!(first[0].metrics.network_receive_bytes_per_second, None);
         assert_eq!(first[0].coverage_percent, 0.0);
     }
 
     #[test]
-    fn swap_history_aggregates_zero_values_and_preserves_missing_buckets() {
+    fn swap_history_preserves_individual_values() {
         let mut first = sample(1000);
         first.swap_percent = Some(0.0);
         let mut second = sample(1060);
         second.swap_percent = Some(50.0);
-        let points = build_series_points(
-            &[first, second],
-            1000,
-            1360,
-            120,
-            SystemMonitoringGroup::Memory,
-        )
-        .unwrap();
-        assert_eq!(points[0].metrics.swap_percent, Some(25.0));
-        assert_eq!(points[1].metrics.swap_percent, None);
+        let points =
+            build_series_points(&[first, second], 1000, 120, SystemMonitoringGroup::Memory)
+                .unwrap();
+        assert_eq!(points[0].metrics.swap_percent, Some(0.0));
+        assert_eq!(points[1].metrics.swap_percent, Some(50.0));
         let projected =
             serde_json::to_value(project_series(SystemMonitoringGroup::Memory, points)).unwrap();
-        assert_eq!(projected["points"][0]["metrics"]["swapPercent"], 25.0);
-        assert!(projected["points"][1]["metrics"]["swapPercent"].is_null());
+        assert_eq!(projected["points"][0]["metrics"]["swapPercent"], 0.0);
+        assert_eq!(projected["points"][1]["metrics"]["swapPercent"], 50.0);
     }
 
     #[tokio::test]
@@ -968,8 +944,17 @@ mod tests {
         use axum::body::to_bytes;
         let state = Arc::new(crate::test_support::setup_test_state().await);
         let now = Utc::now().timestamp();
-        sqlx::query("INSERT INTO system_monitoring_samples (sampled_at, cpu_percent, memory_percent, load_average_1m, load_average_5m, load_average_15m, disk_read_bytes, disk_write_bytes, network_receive_bytes, network_transmit_bytes, available_source_count) VALUES (?, 0, 50, 1, NULL, 3, 100, 200, 300, 400, 1)")
+        sqlx::query("INSERT INTO system_monitoring_samples (sampled_at, cpu_percent, memory_percent, load_average_1m, load_average_5m, load_average_15m, disk_read_bytes_per_second, disk_write_bytes_per_second, network_receive_bytes_per_second, network_transmit_bytes_per_second, available_source_count) VALUES (?, 0, 50, 1, NULL, 3, 100, 200, 300, 400, 1)")
             .bind(now - 60).execute(&state.metadata_db).await.unwrap();
+        for at in [now - 360, now - 660] {
+            sqlx::query(
+                "INSERT INTO system_monitoring_samples (sampled_at, cpu_percent, available_source_count) VALUES (?, 10, 1)",
+            )
+            .bind(at)
+            .execute(&state.metadata_db)
+            .await
+            .unwrap();
+        }
         *state.system_monitoring.collection_state.write().await =
             SystemMonitoringCollectionState::Stopped;
         for (group, fields) in [
@@ -1011,8 +996,8 @@ mod tests {
             let data = &body["data"];
             assert_eq!(data["group"], group.as_str());
             assert_eq!(data["collectionState"], "stopped");
-            assert_eq!(data["expectedPointCount"], 60);
-            assert_eq!(data["points"].as_array().unwrap().len(), 60);
+            assert_eq!(data["expectedPointCount"], 12);
+            assert_eq!(data["points"].as_array().unwrap().len(), 3);
             for point in data["points"].as_array().unwrap() {
                 let metrics = point["metrics"].as_object().unwrap();
                 assert_eq!(metrics.len(), fields.len());
@@ -1070,7 +1055,7 @@ mod tests {
 
     #[test]
     fn grouped_payload_is_smaller_than_full_metrics() {
-        let metrics = sample(1000).to_raw().metrics(Some(&sample(940).to_raw()));
+        let metrics = sample(1000).metrics();
         let point = SystemMonitoringSeriesPoint {
             sampled_at: "2026-11-06T00:00:00Z".into(),
             coverage_percent: 100.0,
@@ -1090,10 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn range_uses_stable_resolution() {
-        assert_eq!(parse_range("1h").unwrap().resolution_seconds, 60);
-        assert_eq!(parse_range("24h").unwrap().resolution_seconds, 300);
-        assert_eq!(parse_range("7d").unwrap().resolution_seconds, 1_800);
+    fn rejects_unknown_range() {
         assert!(parse_range("30d").is_err());
     }
 
@@ -1110,6 +1092,7 @@ mod tests {
         let payload = serde_json::json!({
             "historyCollectionEnabled": true,
             "retentionDays": 7,
+            "sampleIntervalMinutes": 5,
             "force": true,
         });
         assert!(serde_json::from_value::<SystemMonitoringSettingsUpdate>(payload).is_err());
@@ -1139,14 +1122,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_update_is_transactional_and_updates_runtime() {
+    async fn settings_update_enqueues_cleanup_without_waiting_for_maintenance() {
         let state = Arc::new(crate::test_support::setup_test_state().await);
+        let pending = state.system_monitoring.maintenance.lock().await;
+        let expired = Utc::now().timestamp() - 4 * 86_400;
+        sqlx::query("INSERT INTO system_monitoring_samples (sampled_at, available_source_count) VALUES (?, 0)")
+            .bind(expired)
+            .execute(&state.metadata_db)
+            .await
+            .unwrap();
         update_settings(
             State(Arc::clone(&state)),
             TrustedOperationContext,
             Ok(Json(SystemMonitoringSettingsUpdate {
                 history_collection_enabled: false,
                 retention_days: 3,
+                sample_interval_minutes: 5,
             })),
         )
         .await
@@ -1155,12 +1146,66 @@ mod tests {
         let stored = crate::services::system_monitoring::load_storage_settings(&state.metadata_db)
             .await
             .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM system_monitoring_cleanup_tasks")
+                .fetch_one(&state.metadata_db)
+                .await
+                .unwrap();
+        assert_eq!(status, "queued");
+        let sample_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM system_monitoring_samples")
+                .fetch_one(&state.metadata_db)
+                .await
+                .unwrap();
+        assert_eq!(sample_count, 1);
+        drop(pending);
         assert!(!stored.history_collection_enabled);
         assert_eq!(stored.retention_days, 3);
         assert_eq!(
             *state.system_monitoring.collection_state.read().await,
             SystemMonitoringCollectionState::Stopped
         );
+    }
+
+    #[tokio::test]
+    async fn clear_history_replaces_samples_only_when_collection_is_enabled() {
+        for enabled in [true, false] {
+            let state = Arc::new(crate::test_support::setup_test_state().await);
+            state
+                .system_monitoring
+                .settings
+                .write()
+                .await
+                .history_collection_enabled = enabled;
+            let previous = Utc::now().timestamp() - 60;
+            sqlx::query("INSERT INTO system_monitoring_samples (sampled_at, available_source_count) VALUES (?, 0)")
+                .bind(previous).execute(&state.metadata_db).await.unwrap();
+            sqlx::query("UPDATE system_monitoring_collector_state SET last_sampled_at = ?")
+                .bind(previous)
+                .execute(&state.metadata_db)
+                .await
+                .unwrap();
+            crate::services::system_monitoring::spawn_sampler(
+                state.metadata_db.clone(),
+                Arc::clone(&state.system_monitoring),
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                clear_history(State(Arc::clone(&state)), TrustedOperationContext),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let samples: Vec<i64> =
+                sqlx::query_scalar("SELECT sampled_at FROM system_monitoring_samples")
+                    .fetch_all(&state.metadata_db)
+                    .await
+                    .unwrap();
+            assert_eq!(samples.len(), usize::from(enabled));
+            if enabled {
+                assert!(samples[0] > previous);
+            }
+        }
     }
 
     #[tokio::test]

@@ -47,6 +47,7 @@ pub struct SeriesQuery {
 pub struct SettingsUpdate {
     history_collection_enabled: bool,
     retention_days: u8,
+    sample_interval_minutes: u16,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,6 +59,10 @@ struct ClearHistoryResult {
 /// 构建单节点系统监控路由。
 pub fn system_monitoring_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route(
+            "/{node_id}/system-monitoring/cleanup-tasks",
+            get(cleanup_tasks),
+        )
         .route("/{node_id}/system-monitoring/current", get(current))
         .route("/{node_id}/system-monitoring/series", get(series))
         .route(
@@ -163,6 +168,7 @@ async fn update_settings(
         json!({
             "historyCollectionEnabled": payload.history_collection_enabled,
             "retentionDays": payload.retention_days,
+            "sampleIntervalMinutes": payload.sample_interval_minutes,
         }),
     );
     let mut data = result?;
@@ -172,6 +178,21 @@ async fn update_settings(
     );
     Ok(
         ApiResponse::success_with_raw("System monitoring settings updated", Some(data))
+            .into_response(),
+    )
+}
+
+/// 返回节点端后台清理任务的状态。
+async fn cleanup_tasks(
+    State(state): State<Arc<AppState>>,
+    Path(node_id): Path<String>,
+) -> ApiResult<Response> {
+    let client = node_client(&state, &node_id).await?;
+    let tasks: Vec<veydeck_contracts::monitoring::SystemMonitoringCleanupTask> = client
+        .get_domain(&format!("{AGENT_BASE_PATH}/cleanup-tasks"))
+        .await?;
+    Ok(
+        ApiResponse::success_with_raw("Monitoring cleanup tasks loaded", Some(tasks))
             .into_response(),
     )
 }
@@ -332,7 +353,7 @@ fn validate_series_query(query: &SeriesQuery) -> ApiResult<()> {
     if !["1h", "6h", "24h", "3d", "7d"].contains(&query.range.as_str())
         || !["asc", "desc"].contains(&query.sort.as_str())
         || query.limit == 0
-        || query.limit > 500
+        || query.limit > 20_200
         || query
             .cursor
             .as_ref()

@@ -9,7 +9,7 @@ import zh from '@/locales/zh'
 import { VeySelect, VeyTabs } from '@/components/ui'
 
 vi.mock('@/api/modules/systemMonitoring', () => ({
-  systemMonitoringApi: { fetchSeries: vi.fn(), fetchCurrent: vi.fn() },
+  systemMonitoringApi: { fetchSeries: vi.fn(), fetchCurrent: vi.fn(), fetchSettings: vi.fn() },
 }))
 vi.mock('@/stores/window-manager', () => ({
   useWindowManagerStore: () => ({ updateWindowRuntimeState: vi.fn() }),
@@ -92,6 +92,48 @@ describe('SystemMonitorView', () => {
     expect(toolbar.find('[name="systemMonitoringRange"]').exists()).toBe(true)
     expect(wrapper.find('[data-ui="collection-notice"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-ui="chart-panel"]')).toHaveLength(1)
+  })
+
+  it('默认查询 24 小时，保留期变化后置灰并自动切换', async () => {
+    const settings = {
+      ownership: 'system' as const,
+      historyCollectionEnabled: true,
+      historySampleIntervalSeconds: 300,
+      storedSampleCount: 0,
+      oldestSampledAt: null,
+      newestSampledAt: null,
+      capabilities: { canManageCollection: true, canClearHistory: true },
+    }
+    api.fetchSettings
+      .mockResolvedValueOnce({
+        success: true,
+        code: 200,
+        message: '',
+        data: { ...settings, retentionDays: 7 },
+      })
+      .mockResolvedValue({
+        success: true,
+        code: 200,
+        message: '',
+        data: { ...settings, retentionDays: 3 },
+      })
+    api.fetchSeries.mockImplementation(async (_node, range) => ({
+      success: true,
+      code: 200,
+      message: '',
+      data: data({ range }),
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const range = wrapper.findComponent(VeySelect)
+    expect(range.props('modelValue')).toBe('24h')
+    range.vm.$emit('update:modelValue', '7d')
+    await flushPromises()
+    expect(range.props('modelValue')).toBe('3d')
+    expect(range.props('options')).toContainEqual(
+      expect.objectContaining({ value: '7d', disabled: true }),
+    )
+    expect(api.fetchSeries).toHaveBeenLastCalledWith('local', '3d', 'load')
   })
 
   it('切换历史范围不刷新实时值，历史失败也不影响资源区', async () => {

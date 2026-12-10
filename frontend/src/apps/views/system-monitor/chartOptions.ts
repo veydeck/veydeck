@@ -81,13 +81,16 @@ const buildLegend = (theme: ChartTheme) => ({
 })
 
 /** 通用 X 轴配置。 */
-const buildXAxis = (theme: ChartTheme, data: string[]) => ({
-  type: 'category' as const,
-  data,
+const buildXAxis = (theme: ChartTheme) => ({
+  type: 'time' as const,
   axisLabel: { color: theme.textColor, fontSize: 11 },
   axisLine: { lineStyle: { color: theme.gridLineColor } },
   axisTick: { lineStyle: { color: theme.gridLineColor } },
 })
+
+/** 将每个样本放在其实际采样时刻。 */
+const timeSeries = (timestamps: string[], values: Array<number | null>) =>
+  timestamps.map((timestamp, index) => [timestamp, values[index] ?? null])
 
 /** 通用 Y 轴配置。 */
 const buildYAxis = (theme: ChartTheme) => ({
@@ -122,7 +125,7 @@ export function buildLoadChartOptions(
     tooltip: buildTooltip(theme, formatLoadValue),
     legend: buildLegend(theme),
     grid: { left: 44, right: 18, top: 36, bottom: 36 },
-    xAxis: buildXAxis(theme, labels),
+    xAxis: buildXAxis(theme),
     yAxis: {
       ...buildYAxis(theme),
       axisLabel: {
@@ -136,27 +139,27 @@ export function buildLoadChartOptions(
       {
         name: seriesNames.load1,
         type: 'line',
-        smooth: true,
-        data: load1,
+        data: timeSeries(labels, load1),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
       {
         name: seriesNames.load5,
         type: 'line',
-        smooth: true,
-        data: load5,
+        data: timeSeries(labels, load5),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
       {
         name: seriesNames.load15,
         type: 'line',
-        smooth: true,
-        data: load15,
+        data: timeSeries(labels, load15),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
@@ -179,7 +182,7 @@ export function buildCpuChartOptions(
       value === null || value === undefined ? '—' : `${Number(value).toFixed(1)}%`,
     ),
     grid: { left: 44, right: 18, top: 16, bottom: 36 },
-    xAxis: buildXAxis(theme, labels),
+    xAxis: buildXAxis(theme),
     yAxis: {
       ...buildYAxis(theme),
       min: 0,
@@ -195,9 +198,9 @@ export function buildCpuChartOptions(
       {
         name: seriesName,
         type: 'line',
-        smooth: true,
-        data: cpu,
+        data: timeSeries(labels, cpu),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         areaStyle: { opacity: 0.08 },
         connectNulls: false,
@@ -221,7 +224,7 @@ export function buildMemoryChartOptions(
       value === null || value === undefined ? '—' : `${Number(value).toFixed(1)}%`,
     ),
     grid: { left: 44, right: 18, top: 16, bottom: 36 },
-    xAxis: buildXAxis(theme, labels),
+    xAxis: buildXAxis(theme),
     yAxis: {
       ...buildYAxis(theme),
       min: 0,
@@ -237,9 +240,9 @@ export function buildMemoryChartOptions(
       {
         name: seriesName,
         type: 'line',
-        smooth: true,
-        data: memory,
+        data: timeSeries(labels, memory),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         areaStyle: { opacity: 0.08 },
         connectNulls: false,
@@ -268,7 +271,7 @@ export function buildDiskIoChartOptions(
     tooltip: buildTooltip(theme, formatter),
     legend: buildLegend(theme),
     grid: { left: 54, right: 18, top: 36, bottom: 36 },
-    xAxis: buildXAxis(theme, labels),
+    xAxis: buildXAxis(theme),
     yAxis: {
       ...buildYAxis(theme),
       axisLabel: {
@@ -282,18 +285,18 @@ export function buildDiskIoChartOptions(
       {
         name: seriesNames.read,
         type: 'line',
-        smooth: true,
-        data: diskRead,
+        data: timeSeries(labels, diskRead),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
       {
         name: seriesNames.write,
         type: 'line',
-        smooth: true,
-        data: diskWrite,
+        data: timeSeries(labels, diskWrite),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
@@ -321,7 +324,7 @@ export function buildNetworkChartOptions(
     tooltip: buildTooltip(theme, formatter),
     legend: buildLegend(theme),
     grid: { left: 54, right: 18, top: 36, bottom: 36 },
-    xAxis: buildXAxis(theme, labels),
+    xAxis: buildXAxis(theme),
     yAxis: {
       ...buildYAxis(theme),
       axisLabel: {
@@ -335,18 +338,18 @@ export function buildNetworkChartOptions(
       {
         name: seriesNames.rx,
         type: 'line',
-        smooth: true,
-        data: netRx,
+        data: timeSeries(labels, netRx),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
       {
         name: seriesNames.tx,
         type: 'line',
-        smooth: true,
-        data: netTx,
+        data: timeSeries(labels, netTx),
         symbol: 'none',
+        symbolSize: 3,
         lineStyle: { width: 1.5 },
         connectNulls: false,
       },
