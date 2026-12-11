@@ -41,7 +41,6 @@ ring = { workspace = true }
 hex = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
-prost = { version = "0.13", features = ["derive"] }
 base64 = { workspace = true }
 png = { workspace = true }
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }

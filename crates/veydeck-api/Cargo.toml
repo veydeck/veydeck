@@ -6,7 +6,6 @@ authors.workspace = true
 
 [dependencies]
 veydeck-contracts = { workspace = true }
-veydeck-security = { workspace = true }
 
 axum = { workspace = true, features = ["multipart"] }
 bcrypt = { workspace = true }

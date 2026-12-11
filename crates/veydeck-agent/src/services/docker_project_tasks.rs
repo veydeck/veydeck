@@ -638,13 +638,8 @@ pub async fn run_tracked_compose_command(
             }
         }
         let changed_item = if structured {
-            parse_progress_event(&line, phase).and_then(|item| {
-                if upsert_progress_item(&mut items, item.clone()) {
-                    Some(item)
-                } else {
-                    None
-                }
-            })
+            parse_progress_event(&line, phase)
+                .filter(|item| upsert_progress_item(&mut items, item.clone()))
         } else {
             text_sequence += 1;
             if upsert_text_progress_item(&mut items, phase, text_sequence, &line) {

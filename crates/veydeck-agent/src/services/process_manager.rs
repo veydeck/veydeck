@@ -1442,10 +1442,10 @@ fn parse_endpoint(value: &str, ipv6: bool) -> Option<NetworkEndpoint> {
             return None;
         }
         let mut bytes = [0_u8; 16];
-        for (index, chunk) in address.as_bytes().chunks_exact(2).enumerate() {
+        for (index, chunk) in address.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             bytes[index] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
         }
-        for chunk in bytes.chunks_exact_mut(4) {
+        for chunk in bytes.as_chunks_mut::<4>().0 {
             chunk.reverse();
         }
         Ipv6Addr::from(bytes).to_string()

@@ -47,6 +47,19 @@ enum CommandMessage {
     Resize { cols: u16, rows: u16 },
     Close,
 }
+/// 向脚本终端会话提交命令时发生的错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ScriptTerminalError {
+    /// 输入字节数超出上限。
+    #[error("script terminal input exceeds the size limit")]
+    InputTooLarge,
+    /// 终端行数或列数超出允许范围。
+    #[error("invalid script terminal size")]
+    InvalidSize,
+    /// 会话已关闭，无法接收命令。
+    #[error("script terminal session is closed")]
+    SessionClosed,
+}
 
 /// 单次脚本终端会话句柄。
 pub struct ScriptTerminalSession {
@@ -54,23 +67,26 @@ pub struct ScriptTerminalSession {
 }
 
 impl ScriptTerminalSession {
-    pub async fn input(&self, data: Vec<u8>) -> Result<(), ()> {
+    /// 将输入字节提交给会话。
+    pub async fn input(&self, data: Vec<u8>) -> Result<(), ScriptTerminalError> {
         if data.len() > MAX_INPUT_BYTES {
-            return Err(());
+            return Err(ScriptTerminalError::InputTooLarge);
         }
         self.commands
             .send(CommandMessage::Input(data))
             .await
-            .map_err(|_| ())
+            .map_err(|_| ScriptTerminalError::SessionClosed)
     }
-    pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), ()> {
+
+    /// 向会话提交调整终端尺寸的命令。
+    pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), ScriptTerminalError> {
         if !validate_size(cols, rows) {
-            return Err(());
+            return Err(ScriptTerminalError::InvalidSize);
         }
         self.commands
             .send(CommandMessage::Resize { cols, rows })
             .await
-            .map_err(|_| ())
+            .map_err(|_| ScriptTerminalError::SessionClosed)
     }
     pub async fn close(&self) {
         let _ = self.commands.send(CommandMessage::Close).await;
