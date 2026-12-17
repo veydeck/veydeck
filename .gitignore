@@ -16,3 +16,6 @@ target
 
 .veydeck
 .vscode
+
+# KnowTrace project binding
+/.knowtrace.toml
