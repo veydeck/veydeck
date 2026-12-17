@@ -21,10 +21,10 @@
     "sync:contracts": "pnpm run generate:contracts"
   },
   "dependencies": {
-    "@veydeck/icons": "0.1.0-alpha.1",
-    "@veydeck/suite-sdk": "0.1.0-alpha.1",
-    "@veydeck/tokens": "0.1.0-alpha.1",
-    "@veydeck/vue": "0.1.0-alpha.2",
+    "@veydeck/icons": "0.1.0",
+    "@veydeck/suite-sdk": "0.1.0",
+    "@veydeck/tokens": "0.1.0",
+    "@veydeck/vue": "0.1.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "axios": "^1.20.0",
