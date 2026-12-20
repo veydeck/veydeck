@@ -12,8 +12,6 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use base64::Engine;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -105,26 +103,8 @@ pub(crate) async fn prepare_resources(
         ),
     )
     .await?;
-    let mut random = [0; 32];
-    SystemRandom::new()
-        .fill(&mut random)
-        .map_err(|_| ApiError::Internal("cannot generate entry credential".into()))?;
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
-    tokio::fs::write(dir.join("entry-token"), &token).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(
-            dir.join("entry-token"),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .await?;
-    }
-    let mount = format!(
-        "{}:/run/veydeck-entry-token:ro",
-        dir.join("entry-token").display()
-    );
-    let overlay = json!({"services": {&resources.manager_service: {"volumes": [mount], "environment": {"VEYDECK_ENTRY_TOKEN_FILE":"/run/veydeck-entry-token", "VEYDECK_SUITE_INSTANCE_ID":payload.instance_id, "VEYDECK_HOST_DATA_DIR":root.to_string_lossy()}}}});
+    // 入口凭据和证书由 Web 入口统一挂载，资源层只提供业务路径。
+    let overlay = json!({"services": {&resources.manager_service: {"environment": {"VEYDECK_SUITE_INSTANCE_ID":payload.instance_id, "VEYDECK_HOST_DATA_DIR":root.to_string_lossy()}}}});
     tokio::fs::write(
         dir.join("compose.resources.yaml"),
         serde_json::to_vec(&overlay).map_err(|e| ApiError::BadRequest(e.to_string()))?,

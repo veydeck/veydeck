@@ -15,7 +15,7 @@ use std::error::Error;
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use veydeck_contracts::api::{ApiResponse as ContractApiResponse, ErrorCode};
-use veydeck_security::client::build_mtls_client;
+use veydeck_security::client::mtls_client_builder;
 
 const PROXY_CONNECT_TIMEOUT_SECS: u64 = 3;
 const PROXY_REQUEST_TIMEOUT_SECS: u64 = 20;
@@ -108,6 +108,7 @@ impl NodeRuntimeClient {
         }
         let client = Client::builder()
             .unix_socket(socket_path)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(PROXY_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(PROXY_REQUEST_TIMEOUT_SECS))
             .no_proxy()
@@ -121,7 +122,11 @@ impl NodeRuntimeClient {
     }
 
     fn from_tls(base_url: String, command_credential: Option<String>) -> anyhow::Result<Self> {
-        let client = build_mtls_client("veydeck")?;
+        let client = mtls_client_builder("veydeck")?
+            .connect_timeout(Duration::from_secs(PROXY_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(PROXY_REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
 
         let base_url = base_url.trim_end_matches('/').to_string();
         let ws_base_url = base_url.replace("https://", "wss://");
@@ -424,6 +429,14 @@ impl NodeRuntimeClient {
         let resp = match result {
             Ok(resp) => resp,
             Err(err) => {
+                if uri_path.contains("/https/proxy/") {
+                    tracing::warn!(
+                        timeout = err.is_timeout(),
+                        connect = err.is_connect(),
+                        "节点套件代理连接失败"
+                    );
+                    return Err(AgentClientError::Other("节点套件 HTTPS 代理不可用".into()).into());
+                }
                 let source = err.source().map(|value| value.to_string());
                 tracing::error!(
                     "Request node runtime error: status: {:?} >>> {:?} source={:?}",
@@ -524,6 +537,7 @@ fn long_running_request_timeout(path: &str) -> Duration {
 fn is_long_running_request(path: &str) -> bool {
     path.contains("/agent/docker/install")
         || path.contains("/agent/docker/suites/install")
+        || (path.contains("/agent/docker/suite/") && path.ends_with("/enable-https"))
         || path.contains("/agent/docker/daemon/settings")
         || path.contains("/agent/docker/system/prune")
         || path
@@ -844,13 +858,13 @@ mod tests {
     #[test]
     fn suite_progress_stream_uses_long_timeout() {
         assert!(is_long_running_request(
-            "/api/v1/agent/docker/suite/veydeck-host-scanner/proxy/main/api/tasks/task_1/progress"
+            "/api/v1/agent/docker/suite/veydeck-host-scanner/https/proxy/main/api/tasks/task_1/progress"
         ));
         assert!(is_long_running_request(
-            "/api/v1/agent/docker/suite/veydeck-host-scanner/proxy/main/api/tasks/task_1/progress?lastEventId=1"
+            "/api/v1/agent/docker/suite/veydeck-host-scanner/https/proxy/main/api/tasks/task_1/progress?lastEventId=1"
         ));
         assert!(!is_long_running_request(
-            "/api/v1/agent/docker/suite/veydeck-host-scanner/proxy/main/api/tasks/task_1"
+            "/api/v1/agent/docker/suite/veydeck-host-scanner/https/proxy/main/api/tasks/task_1"
         ));
     }
 
@@ -912,10 +926,10 @@ mod tests {
     #[test]
     fn capture_import_uses_streaming_timeout() {
         assert!(is_file_content_stream(
-            "/api/v1/agent/docker/suite/veydeck-packet/proxy/main/api/pcaps"
+            "/api/v1/agent/docker/suite/veydeck-packet/https/proxy/main/api/pcaps"
         ));
         assert!(!is_file_content_stream(
-            "/api/v1/agent/docker/suite/veydeck-packet/proxy/main/api/pcaps/capture-1"
+            "/api/v1/agent/docker/suite/veydeck-packet/https/proxy/main/api/pcaps/capture-1"
         ));
     }
 

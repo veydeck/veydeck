@@ -33,6 +33,7 @@ pub struct UpgradeReleaseRecord {
     pub checksum_status: String,
     pub signature_status: String,
     pub supported_suite_contract_versions: String,
+    pub suite_entry_https: bool,
     pub synced_at: String,
     pub published_at: Option<String>,
     pub created_at: String,
@@ -124,9 +125,10 @@ pub async fn upsert_release(pool: &DbPool, record: &UpgradeReleaseRecord) -> sql
             checksum_status,
             signature_status,
             supported_suite_contract_versions,
+            suite_entry_https,
             synced_at,
             published_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(version) DO UPDATE SET
             tag_name = excluded.tag_name,
             channel = excluded.channel,
@@ -135,6 +137,7 @@ pub async fn upsert_release(pool: &DbPool, record: &UpgradeReleaseRecord) -> sql
             assets = excluded.assets,
             checksum_status = excluded.checksum_status,
             signature_status = excluded.signature_status,
+            suite_entry_https = excluded.suite_entry_https,
             supported_suite_contract_versions = excluded.supported_suite_contract_versions,
             synced_at = excluded.synced_at,
             published_at = excluded.published_at
@@ -150,6 +153,7 @@ pub async fn upsert_release(pool: &DbPool, record: &UpgradeReleaseRecord) -> sql
     .bind(&record.checksum_status)
     .bind(&record.signature_status)
     .bind(&record.supported_suite_contract_versions)
+    .bind(record.suite_entry_https)
     .bind(&record.synced_at)
     .bind(&record.published_at)
     .execute(pool)
@@ -173,6 +177,7 @@ pub async fn list_releases(pool: &DbPool) -> sqlx::Result<Vec<UpgradeReleaseReco
             checksum_status,
             signature_status,
             supported_suite_contract_versions,
+            suite_entry_https,
             synced_at,
             published_at,
             created_at,
@@ -203,6 +208,7 @@ pub async fn get_release_by_version(
             checksum_status,
             signature_status,
             supported_suite_contract_versions,
+            suite_entry_https,
             synced_at,
             published_at,
             created_at,
@@ -221,11 +227,13 @@ pub async fn update_release_suite_contract_versions(
     pool: &DbPool,
     version: &str,
     supported_versions: &str,
+    suite_entry_https: bool,
 ) -> sqlx::Result<()> {
     sqlx::query(
-        "UPDATE upgrade_releases SET supported_suite_contract_versions = ? WHERE version = ?",
+        "UPDATE upgrade_releases SET supported_suite_contract_versions = ?, suite_entry_https = ? WHERE version = ?",
     )
     .bind(supported_versions)
+    .bind(suite_entry_https)
     .bind(version)
     .execute(pool)
     .await?;

@@ -560,6 +560,8 @@ CREATE TABLE IF NOT EXISTS upgrade_releases (
         signature_status IN ('unknown', 'missing', 'verified', 'failed')
     ) DEFAULT 'unknown',
     supported_suite_contract_versions TEXT NOT NULL,
+    -- 契约版本 1 的旧版本可能只支持 HTTP，独立记录已验证制品的入口能力。
+    suite_entry_https INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL,
     published_at TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

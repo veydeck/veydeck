@@ -469,6 +469,7 @@ pub async fn install_suite(
             return Err(err);
         }
     };
+    validate_manifest(&manifest, &package.files)?;
     if manifest.metadata.suite_id != suite_id {
         return Err(ApiError::validation("package does not belong to suite"));
     }
@@ -935,7 +936,7 @@ async fn run_suite_install_task(
 
     let agent_response = match client
         .post_json_with_operation_context::<serde_json::Value, _>(
-            "/api/v1/agent/docker/suites/install",
+            "/api/v1/agent/docker/suites/install-https",
             &request,
             &audit_ctx.agent_operation_context(),
         )
@@ -1509,10 +1510,11 @@ pub async fn enable_instance(
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("suite instance not found: {instance_id}")))?;
     validate_instance_transition(&instance, "enable")?;
-    update_instance_status(&state.metadata_db, &instance_id, "enabling", None).await?;
-
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
+    require_entry_https(&client).await?;
+    update_instance_status(&state.metadata_db, &instance_id, "enabling", None).await?;
+
     let request = AgentSuiteActionRequest {
         suite_id: instance.suite_id.clone(),
         suite_instance_id: instance.instance_id.clone(),
@@ -1523,7 +1525,7 @@ pub async fn enable_instance(
         let agent_response = match client
             .post_json_with_operation_context::<serde_json::Value, _>(
                 &format!(
-                    "/api/v1/agent/docker/suite/{}/enable",
+                    "/api/v1/agent/docker/suite/{}/enable-https",
                     instance.compose_project_name
                 ),
                 &request,
@@ -1874,7 +1876,9 @@ pub async fn proxy_suite_entry(
 ) -> ApiResult<Response> {
     let (request_parts, body) = request.into_parts();
     let method = request_parts.method;
-    let headers = request_parts.headers;
+    let mut headers = request_parts.headers;
+    headers.remove(header::COOKIE);
+    headers.remove(header::AUTHORIZATION);
     let audit_context = SuiteAuditContext::from_request(&admin, &headers, conn);
     let instance = fetch_instance(&state.metadata_db, &path.instance_id)
         .await?
@@ -1899,7 +1903,7 @@ pub async fn proxy_suite_entry(
         .unwrap_or(uri.path());
     let public_prefix = format!("/api/v1/suite-instances/{}", path.instance_id);
     let agent_prefix = format!(
-        "/api/v1/agent/docker/suite/{}",
+        "/api/v1/agent/docker/suite/{}/https",
         instance.compose_project_name
     );
     let agent_path = raw_path.replacen(&public_prefix, &agent_prefix, 1);
@@ -2043,6 +2047,91 @@ fn strip_common_package_root(files: &mut [SuitePackageFile]) {
     }
 }
 
+/// 契约号保持 1，额外核对服务、端口与健康检查，拒绝旧 HTTP 包。
+fn validate_web_entries(manifest: &SuiteManifest, files: &[SuitePackageFile]) -> ApiResult<()> {
+    if !manifest
+        .app_entries
+        .iter()
+        .any(|entry| entry.entry_type == "proxied_web")
+    {
+        return Ok(());
+    }
+    let compose = files
+        .iter()
+        .find(|file| file.path == manifest.runtime.compose_file)
+        .ok_or_else(|| ApiError::validation("缺少 compose.yaml"))?;
+    let config: serde_yaml::Value = serde_yaml::from_str(&decode_package_text(compose)?)
+        .map_err(|_| ApiError::validation("Compose 配置无效"))?;
+    let mut ids = BTreeSet::new();
+    for entry in &manifest.app_entries {
+        if !ids.insert(&entry.id) {
+            return Err(ApiError::validation("套件入口 ID 重复"));
+        }
+        if entry.entry_type != "proxied_web" {
+            continue;
+        }
+        let service = entry
+            .service
+            .as_deref()
+            .ok_or_else(|| ApiError::validation("Web 入口缺少服务名"))?;
+        validate_id("service", service)?;
+        let port = entry
+            .port
+            .filter(|p| *p != 0)
+            .ok_or_else(|| ApiError::validation("Web 入口端口无效"))?;
+        if matches!(service, "." | "..")
+            || service.starts_with('-')
+            || entry.protocol.as_deref().is_some_and(|v| v != "https")
+            || entry
+                .path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("//") || p.contains("://") || p.contains('\\'))
+        {
+            return Err(ApiError::validation("套件入口仅支持 HTTPS 和站内路径"));
+        }
+        let mut declared = manifest
+            .services
+            .iter()
+            .filter(|item| item["name"] == service);
+        let health = declared.next().map(|item| &item["health"]);
+        if declared.next().is_some()
+            || !health.is_some_and(|h| {
+                h["type"] == "https" && h["path"] == "/health" && h["port"] == port
+            })
+        {
+            return Err(ApiError::validation(
+                "套件需要在 Web 入口同一端口声明 HTTPS /health 检查，请迁移套件",
+            ));
+        }
+        let web = &config["services"][service];
+        let test = &web["healthcheck"]["test"];
+        let command = match test {
+            serde_yaml::Value::String(text) => text.to_owned(),
+            serde_yaml::Value::Sequence(parts) => parts
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        };
+        if !web.is_mapping()
+            || command.trim().is_empty()
+            || command == "NONE"
+            || web["healthcheck"]["disable"].as_bool() == Some(true)
+            || command.to_ascii_lowercase().contains("http://")
+            || command.split_whitespace().any(|arg| {
+                arg == "--insecure"
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('k'))
+            })
+        {
+            return Err(ApiError::validation(
+                "套件 Web 服务必须配置安全的容器健康检查",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_manifest(manifest: &SuiteManifest, files: &[SuitePackageFile]) -> ApiResult<()> {
     if manifest.kind != "ComposeSuite" {
         return Err(ApiError::BadRequest(
@@ -2129,6 +2218,7 @@ fn validate_manifest(manifest: &SuiteManifest, files: &[SuitePackageFile]) -> Ap
             validate_suite_icon(&entry.icon, files, true)?;
         }
     }
+    validate_web_entries(manifest, files)?;
     validate_i18n(manifest)?;
     Ok(())
 }
@@ -2543,8 +2633,22 @@ fn validate_instance_transition(instance: &SuiteInstanceSummary, action: &str) -
 }
 
 /// 安装前确认目标节点和 Docker 运行时可用。
+/// 在拉取镜像或改变实例状态之前阻止旧 Agent，实际请求也使用独立的 HTTPS 路由。
+async fn require_entry_https(client: &NodeRuntimeClient) -> ApiResult<()> {
+    let supported = client
+        .get_json::<ApiResponse<bool>>("/api/v1/agent/docker/suites/entry-https")
+        .await;
+    if !supported.is_ok_and(|response| response.success && response.data == Some(true)) {
+        return Err(ApiError::BadRequest(
+            "无法确认节点的套件 HTTPS 能力，请检查连接并升级 Agent".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn ensure_suite_node_ready(state: &Arc<AppState>, node_id: &str) -> ApiResult<()> {
     let client = NodeRuntimeClient::from_node_route(&state.metadata_db, Some(node_id)).await?;
+    require_entry_https(&client).await?;
     let response: ApiResponse<DockerStatusSummary> = client
         .get_json("/api/v1/agent/docker/status")
         .await
@@ -2697,6 +2801,7 @@ mod suite_asset_tests {
             title: "Example".to_string(),
             icon: String::new(),
             entry_type: "proxied_web".to_string(),
+            protocol: None,
             service: Some("web".to_string()),
             port: Some(8080),
             path: Some("/".to_string()),
@@ -2737,6 +2842,30 @@ mod suite_asset_tests {
         assert!(validate_min_veydeck_version(env!("CARGO_PKG_VERSION")).is_ok());
         assert!(validate_min_veydeck_version("not-semver").is_err());
         assert!(validate_min_veydeck_version("999.0.0").is_err());
+    }
+
+    /// 版本一的入口必须同时满足清单声明、服务端口与容器健康检查约束。
+    #[test]
+    fn entry_https_is_mandatory_without_contract_bump() {
+        let mut manifest:SuiteManifest=serde_json::from_value(serde_json::json!({
+            "kind":"ComposeSuite","metadata":{"suiteId":"example.test","slug":"test","version":"1.0.0","minVeydeckVersion":"0.1.0-alpha.1","name":"Test","icon":"assets/icon.png"},
+            "runtime":{"type":"compose","composeFile":"compose.yaml"},
+            "compatibility":{"platformContractVersion":1},
+            "services":[{"name":"web","health":{"type":"https","port":8080,"path":"/health"}}],
+            "appEntries":[{"id":"main","title":"Test","type":"proxied_web","service":"web","port":8080}]
+        })).unwrap();
+        let files = |protocol: &str| {
+            [SuitePackageFile{path:"compose.yaml".into(),content_base64:STANDARD.encode(format!("services:\n  web:\n    healthcheck:\n      test: [CMD, curl, '{protocol}://test:8080/health']\n"))}]
+        };
+        assert!(validate_web_entries(&manifest, &files("https")).is_ok());
+        assert!(validate_web_entries(&manifest, &files("http")).is_err());
+        manifest.app_entries[0].protocol = Some("http".into());
+        assert!(validate_web_entries(&manifest, &files("https")).is_err());
+        manifest.app_entries[0].protocol = None;
+        manifest.services[0]["health"]["port"] = serde_json::json!(443);
+        assert!(validate_web_entries(&manifest, &files("https")).is_err());
+        manifest.services.clear();
+        assert!(validate_web_entries(&manifest, &files("https")).is_err());
     }
 
     #[test]

@@ -140,7 +140,8 @@ cat <<EOF > "$STAGING_DIR/$BUNDLE_DIR_NAME/release.json"
   "targetTriple": "${TARGET_TRIPLE}",
   "publishedAt": "${PUBLISHED_AT}",
   "compatibility": {
-    "supportedSuiteContractVersions": ${SUPPORTED_SUITE_CONTRACT_VERSIONS}
+    "supportedSuiteContractVersions": ${SUPPORTED_SUITE_CONTRACT_VERSIONS},
+    "suiteEntryHttps": true
   }
 }
 EOF

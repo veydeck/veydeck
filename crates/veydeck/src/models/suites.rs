@@ -17,6 +17,9 @@ pub struct SuiteManifest {
     pub runtime: SuiteRuntime,
     #[serde(default)]
     pub app_entries: Vec<SuiteAppEntryManifest>,
+    /// 保留服务声明，用于在导入和重新安装时核对 HTTPS 探测目标。
+    #[serde(default)]
+    pub services: Vec<serde_json::Value>,
     /// 仅覆盖套件中心、应用库和桌面入口的展示文案，不参与运行时配置。
     #[serde(default)]
     pub i18n: Option<SuiteManifestI18n>,
@@ -119,6 +122,8 @@ pub struct SuiteAppEntryManifest {
     pub icon: String,
     #[serde(rename = "type")]
     pub entry_type: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
     #[serde(default)]
     pub service: Option<String>,
     #[serde(default)]

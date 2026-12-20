@@ -294,7 +294,7 @@ async fn send_capture(
         .forward_streaming_with_operation_context(
             Method::POST,
             &format!(
-                "/api/v1/agent/docker/suite/{}/proxy/main/api/pcaps",
+                "/api/v1/agent/docker/suite/{}/https/proxy/main/api/pcaps",
                 instance.compose_project_name
             ),
             upload_headers,

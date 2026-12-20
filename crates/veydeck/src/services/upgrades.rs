@@ -109,6 +109,8 @@ struct SuiteCompatibilityInstanceRow {
     suite_name: String,
     node_id: String,
     platform_contract_version: i64,
+    web_entry: bool,
+    migrated: bool,
 }
 
 /// 升级操作的可信审计上下文。
@@ -234,8 +236,9 @@ pub async fn check_suite_compatibility(
         &release.supported_suite_contract_versions,
     )
     .map_err(|err| ApiError::Internal(format!("failed to parse release compatibility: {err}")))?;
+    let mut https = release.suite_entry_https;
     if supported.is_empty() && release.source == "github" {
-        supported = resolve_github_release_compatibility(pool, &release).await?;
+        (supported, https) = resolve_github_release_compatibility(pool, &release).await?;
     }
     validate_supported_suite_contract_versions(&supported)?;
 
@@ -254,7 +257,17 @@ pub async fn check_suite_compatibility(
             instance.suite_id,
             catalog.name AS suite_name,
             instance.node_id,
-            instance.platform_contract_version
+            instance.platform_contract_version,
+            EXISTS(SELECT 1 FROM json_each(catalog.manifest_json, '$.appEntries') e
+                   WHERE json_extract(e.value,'$.type')='proxied_web') AS web_entry,
+            NOT EXISTS(SELECT 1 FROM json_each(catalog.manifest_json, '$.appEntries') e
+                WHERE json_extract(e.value,'$.type')='proxied_web' AND NOT EXISTS(
+                    SELECT 1 FROM json_each(catalog.manifest_json, '$.services') s
+                    WHERE json_extract(s.value,'$.name')=json_extract(e.value,'$.service')
+                      AND json_extract(s.value,'$.health.type')='https'
+                      AND json_extract(s.value,'$.health.path')='/health'
+                      AND json_extract(s.value,'$.health.port')=json_extract(e.value,'$.port')
+                )) AS migrated
         FROM suite_instances AS instance
         INNER JOIN suite_packages AS catalog ON catalog.package_id = instance.package_id
         WHERE instance.uninstalled_at IS NULL
@@ -273,7 +286,16 @@ pub async fn check_suite_compatibility(
         })
         .map(|row| {
             let contract_version = u32::try_from(row.platform_contract_version).unwrap_or(0);
-            let compatible = supported.contains(&contract_version);
+            let reason = if !supported.contains(&contract_version) {
+                "contractVersionNotSupported"
+            } else if row.web_entry && !https {
+                "suiteEntryHttpsNotSupported"
+            } else if row.web_entry && !row.migrated {
+                "suiteEntryMigrationRequired"
+            } else {
+                "supported"
+            };
+            let compatible = reason == "supported";
             SuiteCompatibilityInstance {
                 instance_id: row.instance_id,
                 suite_id: row.suite_id,
@@ -290,11 +312,7 @@ pub async fn check_suite_compatibility(
                     "incompatible"
                 }
                 .to_string(),
-                reason: if compatible {
-                    "supported".to_string()
-                } else {
-                    "contractVersionNotSupported".to_string()
-                },
+                reason: reason.into(),
             }
         })
         .collect::<Vec<_>>();
@@ -321,7 +339,7 @@ pub async fn check_suite_compatibility(
 async fn resolve_github_release_compatibility(
     pool: &DbPool,
     release: &UpgradeReleaseRecord,
-) -> ApiResult<Vec<u32>> {
+) -> ApiResult<(Vec<u32>, bool)> {
     let assets = serde_json::from_str::<Vec<UpgradeAsset>>(&release.assets)
         .map_err(|err| ApiError::Internal(format!("failed to parse release assets: {err}")))?;
     let target_triple = current_target_triple();
@@ -361,8 +379,14 @@ async fn resolve_github_release_compatibility(
     let serialized = serde_json::to_string(&supported).map_err(|err| {
         ApiError::Internal(format!("failed to serialize release compatibility: {err}"))
     })?;
-    update_release_suite_contract_versions(pool, &release.version, &serialized).await?;
-    Ok(supported)
+    update_release_suite_contract_versions(
+        pool,
+        &release.version,
+        &serialized,
+        metadata.compatibility.suite_entry_https,
+    )
+    .await?;
+    Ok((supported, metadata.compatibility.suite_entry_https))
 }
 
 /// 从 GitHub 同步发布版本元数据。
@@ -425,9 +449,15 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeRelease
                 .iter()
                 .all(|asset| asset.signature_status.as_deref() == Some("verified")),
         );
-        let supported_suite_contract_versions = get_release_by_version(pool, &version)
+        let cached = get_release_by_version(pool, &version)
             .await?
-            .filter(|existing| existing.source == "github")
+            .filter(|existing| {
+                existing.source == "github"
+                    && serde_json::from_str::<serde_json::Value>(&existing.assets).ok()
+                        == serde_json::to_value(&assets).ok()
+            });
+        let suite_entry_https = cached.as_ref().is_some_and(|r| r.suite_entry_https);
+        let supported_suite_contract_versions = cached
             .map(|existing| existing.supported_suite_contract_versions)
             .unwrap_or_else(|| "[]".to_string());
 
@@ -444,6 +474,7 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeRelease
                 checksum_status: checksum_status.to_string(),
                 signature_status: signature_status.to_string(),
                 supported_suite_contract_versions,
+                suite_entry_https,
                 synced_at: synced_at.clone(),
                 published_at: release.published_at,
                 created_at: synced_at.clone(),
@@ -516,6 +547,7 @@ pub async fn create_plan(
     }
 
     validate_release_for_plan(pool, &target_version, payload.node_ids.as_deref()).await?;
+    enforce_suite_compatibility(pool, &target_version, payload.node_ids.as_deref()).await?;
 
     let plan_id = new_uuid_v7();
     let include_offline = payload.include_offline.unwrap_or(true);
@@ -673,6 +705,29 @@ async fn create_agent_targets(
     Ok(())
 }
 
+/// 创建与启动之间可能安装新套件，两个阶段都以当前实例和目标制品重新核对。
+async fn enforce_suite_compatibility(
+    pool: &DbPool,
+    version: &str,
+    nodes: Option<&[String]>,
+) -> ApiResult<()> {
+    let report = check_suite_compatibility(
+        pool,
+        version,
+        SuiteCompatibilityCheckPayload {
+            node_ids: nodes.filter(|ids| !ids.is_empty()).map(|ids| ids.to_vec()),
+        },
+    )
+    .await?;
+    if let Some(item) = report.instances.iter().find(|i| i.status == "incompatible") {
+        return Err(ApiError::BadRequest(format!(
+            "套件 {} 与目标版本不兼容：{}",
+            item.suite_name, item.reason
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_release_for_plan(
     pool: &DbPool,
     target_version: &str,
@@ -788,6 +843,7 @@ pub async fn start_plan(
         &target_version,
         &current_version,
     )?;
+    enforce_suite_compatibility(pool, &plan.target_version, Some(&node_ids)).await?;
     let now = Utc::now().to_rfc3339();
     update_plan_audit_context(pool, plan_id, audit).await?;
     let started = sqlx::query("UPDATE upgrade_plans SET status='running',started_at=?,finished_at=NULL WHERE plan_id=? AND status IN ('draft','paused') AND NOT EXISTS (SELECT 1 FROM upgrade_plans WHERE status='running') AND NOT EXISTS (SELECT 1 FROM upgrade_targets WHERE status='running' AND plan_id != ?)")
@@ -2211,6 +2267,8 @@ struct ReleaseMetadata {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReleaseCompatibilityMetadata {
+    #[serde(default)]
+    suite_entry_https: bool,
     supported_suite_contract_versions: Vec<u32>,
 }
 
@@ -2442,7 +2500,9 @@ pub async fn upload_release_package(
                 "failed to parse existing release compatibility: {err}"
             ))
         })?;
-        if existing_supported != metadata.compatibility.supported_suite_contract_versions {
+        if existing_supported != metadata.compatibility.supported_suite_contract_versions
+            || existing.suite_entry_https != metadata.compatibility.suite_entry_https
+        {
             return Err(ApiError::BadRequest(
                 "packages for the same release must declare identical suite contract versions"
                     .to_string(),
@@ -2479,6 +2539,7 @@ pub async fn upload_release_package(
         assets: serde_json::to_string(&assets).unwrap_or_else(|_| "[]".to_string()),
         checksum_status: "verified".to_string(),
         signature_status: "verified".to_string(),
+        suite_entry_https: metadata.compatibility.suite_entry_https,
         supported_suite_contract_versions: serde_json::to_string(
             &metadata.compatibility.supported_suite_contract_versions,
         )
@@ -2942,6 +3003,7 @@ mod tests {
                 checksum_status: "verified".to_string(),
                 signature_status: "verified".to_string(),
                 supported_suite_contract_versions: "[1]".to_string(),
+                suite_entry_https: true,
                 synced_at: now.clone(),
                 published_at: Some(now.clone()),
                 created_at: now.clone(),
@@ -3744,6 +3806,7 @@ mod tests {
                 checksum_status: "verified".to_string(),
                 signature_status: "verified".to_string(),
                 supported_suite_contract_versions: "[1]".to_string(),
+                suite_entry_https: true,
                 synced_at: now.clone(),
                 published_at: Some(now.clone()),
                 created_at: now.clone(),
@@ -3807,6 +3870,40 @@ mod tests {
         .unwrap();
         assert!(local_report.compatible);
         assert_eq!(local_report.summary.total, 1);
+
+        // 同为契约 1 时，旧套件和不具备入口能力的目标制品也必须各自阻断。
+        let nodes = vec!["local".to_string()];
+        for (version, migrated) in [("1.1.0", false), ("1.2.0", true)] {
+            let mut manifest =
+                json!({"appEntries":[{"type":"proxied_web","service":"web","port":8080}]});
+            if migrated {
+                manifest["services"] =
+                    json!([{"name":"web","health":{"type":"https","path":"/health","port":8080}}]);
+            }
+            sqlx::query("INSERT INTO suite_packages (package_id,suite_id,version,name,manifest_json,package_json,checksum) VALUES (?, 'suite-contract-test', ?, '入口测试', ?, '{}', 'checksum')")
+                .bind(version).bind(version).bind(manifest.to_string()).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE suite_instances SET package_id=?, version=? WHERE node_id='local'")
+                .bind(version)
+                .bind(version)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                enforce_suite_compatibility(&pool, "9.0.0", Some(&nodes))
+                    .await
+                    .is_ok(),
+                migrated
+            );
+        }
+        sqlx::query("UPDATE upgrade_releases SET suite_entry_https=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            enforce_suite_compatibility(&pool, "9.0.0", Some(&nodes))
+                .await
+                .is_err()
+        );
     }
 
     /// 同版本替换后，发起重启的主控进程不能自行完成升级目标。

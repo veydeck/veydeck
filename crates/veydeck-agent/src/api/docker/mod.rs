@@ -317,25 +317,29 @@ pub fn docker_router() -> Router<Arc<AppState>> {
             "/volumes/{name}",
             get(volumes::inspect_volume).delete(volumes::remove_volume),
         )
-        .route("/suites/install", post(suites::install_suite))
+        .route(
+            "/suites/entry-https",
+            get(|| async { ApiResponse::success_with_raw("Suite HTTPS", true).into_response() }),
+        )
+        .route("/suites/install-https", post(suites::install_suite))
         .route("/suites/install-progress", get(suites::install_progress))
         .route(
             "/suites/install-progress/{instance_id}/cancel",
             post(suites::cancel_install),
         )
-        .route("/suite/{project}/enable", post(suites::enable_suite))
+        .route("/suite/{project}/enable-https", post(suites::enable_suite))
         .route("/suite/{project}/disable", post(suites::disable_suite))
         .route("/suite/{project}/uninstall", post(suites::uninstall_suite))
         .route(
-            "/suite/{project}/proxy/{entry_id}/{*path}",
+            "/suite/{project}/https/proxy/{entry_id}/{*path}",
             axum::routing::any(suites::proxy_suite_entry),
         )
         .route(
-            "/suite/{project}/proxy/{entry_id}/",
+            "/suite/{project}/https/proxy/{entry_id}/",
             axum::routing::any(suites::proxy_suite_entry),
         )
         .route(
-            "/suite/{project}/proxy/{entry_id}",
+            "/suite/{project}/https/proxy/{entry_id}",
             axum::routing::any(suites::proxy_suite_entry),
         )
         .route("/system/df", get(system::system_df))

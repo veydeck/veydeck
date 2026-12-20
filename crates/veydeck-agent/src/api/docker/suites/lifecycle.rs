@@ -57,9 +57,10 @@ pub(super) async fn apply_managed_suite(state: &Arc<AppState>, project: &str) ->
 /// 所有恢复与显式操作均在持有项目锁的条件下执行。
 async fn apply_managed_suite_inner(state: &Arc<AppState>, project: &str) -> ApiResult<()> {
     let metadata = read_suite_metadata(project).await?;
-    let Some(grant) = &metadata.agent_access else {
-        return Ok(());
-    };
+    let grant_enabled = metadata
+        .agent_access
+        .as_ref()
+        .is_some_and(|grant| grant.enabled);
     let desired: String =
         sqlx::query_scalar("SELECT desired_state FROM suite_lifecycle WHERE project_name=?")
             .bind(project)
@@ -69,7 +70,7 @@ async fn apply_managed_suite_inner(state: &Arc<AppState>, project: &str) -> ApiR
     let ps = compose_output(project, &file, &["ps", "--all", "--format", "json"]).await?;
     let containers = parse_compose_ps(&ps)?;
     if desired == "disabled" {
-        if grant.enabled {
+        if grant_enabled {
             rotate_suite_runtime_token(project, false).await?;
         }
         let docker = state.docker_client().await?;
@@ -85,20 +86,22 @@ async fn apply_managed_suite_inner(state: &Arc<AppState>, project: &str) -> ApiR
         }
         return Ok(());
     }
-    if !grant.enabled {
+    entry_tls::check_installation(&metadata)?;
+    if metadata.agent_access.is_some() && !grant_enabled {
         rotate_suite_runtime_token(project, true).await?;
     }
     let expected = compose_output(project, &file, &["config", "--services"]).await?;
     let expected = String::from_utf8_lossy(&expected);
+    let running = containers
+        .iter()
+        .filter(|row| row["State"] == "running")
+        .filter_map(|row| row["Service"].as_str())
+        .collect::<BTreeSet<_>>();
     let all_running = expected
         .lines()
         .filter(|name| !name.is_empty())
-        .all(|name| {
-            containers.iter().any(|row| {
-                row.get("Service").and_then(Value::as_str) == Some(name)
-                    && row.get("State").and_then(Value::as_str) == Some("running")
-            })
-        });
+        .all(|name| running.contains(name));
+    entry_tls::renew(state, &metadata, &running).await?;
     if !all_running {
         ensure_suite_network(state).await?;
         run_compose_command(
@@ -107,8 +110,16 @@ async fn apply_managed_suite_inner(state: &Arc<AppState>, project: &str) -> ApiR
             &["up", "-d", "--no-recreate", "--no-build", "--pull", "never"],
         )
         .await?;
-        wait_for_suite_entries_ready(state, project, project).await?;
+        wait_for_suite_entries_ready(state, &metadata).await?;
         tracing::info!(project, "Enabled suite containers restored");
+    } else {
+        for entry in metadata
+            .app_entries
+            .iter()
+            .filter(|entry| entry.entry_type == "proxied_web")
+        {
+            entry_tls::probe(state, &metadata, entry).await?;
+        }
     }
     Ok(())
 }
@@ -165,7 +176,7 @@ pub(crate) async fn reconcile_projects(
             if !exists {
                 return Ok(());
             }
-            if read_suite_metadata(&project).await?.agent_access.is_none() {
+            if !read_suite_metadata(&project).await?.managed() {
                 return Ok(());
             }
             apply_managed_suite(state, &project).await

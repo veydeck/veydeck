@@ -5,6 +5,8 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
+rcgen.workspace = true
+time = "0.3"
 veydeck-api = { workspace = true }
 veydeck-contracts = { workspace = true }
 veydeck-security = { workspace = true }

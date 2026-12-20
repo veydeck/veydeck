@@ -1,6 +1,7 @@
 //! Docker Compose 套件运行接口：安装、启停、卸载与入口代理。
 
 use crate::api::docker::context::DockerOperationContext;
+mod entry_tls;
 mod lifecycle;
 
 pub(crate) use lifecycle::reconcile_projects;
@@ -26,11 +27,9 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -153,6 +152,8 @@ pub(crate) struct SuiteAgentMetadata {
     version: String,
     pub(crate) compose_project_name: String,
     app_entries: Vec<SuiteAppEntry>,
+    #[serde(default)]
+    entry_https: bool,
     #[serde(default)]
     agent_access: Option<SuiteAgentGrant>,
 }
@@ -345,7 +346,7 @@ pub async fn install_suite(
                 target_type: "suite_instance",
                 target_id: &payload.instance_id,
                 context: &context,
-                request_path: "/api/v1/agent/docker/suites/install",
+                request_path: "/api/v1/agent/docker/suites/install-https",
                 metadata,
                 error: if canceled { None } else { Some(&error) },
             },
@@ -370,7 +371,7 @@ pub async fn install_suite(
             target_type: "suite_instance",
             target_id: &payload.instance_id,
             context: &context,
-            request_path: "/api/v1/agent/docker/suites/install",
+            request_path: "/api/v1/agent/docker/suites/install-https",
             metadata: log_metadata,
             error: None,
         },
@@ -474,6 +475,7 @@ async fn install_suite_inner(
 
     for file in &payload.files {
         let relative = normalize_relative_path(&file.path)?;
+        entry_tls::validate_package_path(&relative)?;
         let target = dir.join(relative);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -500,6 +502,7 @@ async fn install_suite_inner(
         tokio::fs::write(&compose_target, compose_text).await?;
     }
     crate::api::suite_services::prepare_resources(payload, dir).await?;
+    entry_tls::install(payload, dir).await?;
     let agent_access = prepare_suite_runtime_files(state, payload, dir).await?;
     prepare_compose_images(state, payload, &compose_target).await?;
     ensure_install_not_canceled(&payload.instance_id)?;
@@ -511,6 +514,10 @@ async fn install_suite_inner(
         version: payload.version.clone(),
         compose_project_name: payload.compose_project_name.clone(),
         app_entries: payload.app_entries.clone(),
+        entry_https: payload
+            .app_entries
+            .iter()
+            .any(|e| e.entry_type == "proxied_web"),
         agent_access,
     };
     let metadata_text = serde_json::to_string_pretty(&metadata)
@@ -530,7 +537,7 @@ async fn install_suite_inner(
     .execute(&state.metadata_db)
     .await?;
 
-    if payload.agent_access.is_some() {
+    if metadata.managed() {
         sqlx::query("INSERT INTO suite_lifecycle (project_name) VALUES (?)")
             .bind(&payload.compose_project_name)
             .execute(&state.metadata_db)
@@ -598,15 +605,15 @@ pub async fn enable_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
-        if read_suite_metadata(&project).await?.agent_access.is_some() {
+        let metadata = read_suite_metadata(&project).await?;
+        entry_tls::check_installation(&metadata)?;
+        if metadata.managed() {
             set_desired_state(&state, &project, true).await?;
-            apply_managed_suite(&state, &project).await?;
-        } else {
-            ensure_suite_network(&state).await?;
-            let compose_file = suite_project_dir(&project).join(COMPOSE_FILE_NAME);
-            run_compose_command(&project, &compose_file, &["up", "-d"]).await?;
+            return apply_managed_suite(&state, &project).await;
         }
-        wait_for_suite_entries_ready(&state, &project, &project).await
+        ensure_suite_network(&state).await?;
+        let compose_file = suite_project_dir(&project).join(COMPOSE_FILE_NAME);
+        run_compose_command(&project, &compose_file, &["up", "-d"]).await
     }
     .await;
     let error = result.as_ref().err().map(ToString::to_string);
@@ -617,7 +624,7 @@ pub async fn enable_suite(
             target_type: "compose_project",
             target_id: &payload.compose_project_name,
             context: &context,
-            request_path: "/api/v1/agent/docker/suite/{project}/enable",
+            request_path: "/api/v1/agent/docker/suite/{project}/enable-https",
             metadata: action_log_metadata(&payload),
             error: error.as_deref(),
         },
@@ -638,7 +645,7 @@ pub async fn disable_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
-        if read_suite_metadata(&project).await?.agent_access.is_some() {
+        if read_suite_metadata(&project).await?.managed() {
             set_desired_state(&state, &project, false).await?;
             apply_managed_suite(&state, &project).await
         } else {
@@ -686,7 +693,7 @@ pub async fn uninstall_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
-        if read_suite_metadata(&project).await?.agent_access.is_some() {
+        if read_suite_metadata(&project).await?.managed() {
             set_desired_state(&state, &project, false).await?;
         }
         rotate_suite_runtime_token(&project, false).await?;
@@ -738,96 +745,46 @@ pub async fn uninstall_suite(
     Ok(ApiResponse::ok("Suite uninstalled").into_response())
 }
 
-/// 等待套件 Web 入口端口就绪，避免入口已注册但应用进程尚未监听导致立即打开 502。
+/// 启用前通过与代理相同的受信连接验证所有入口。
 async fn wait_for_suite_entries_ready(
     state: &Arc<AppState>,
-    project: &str,
-    compose_project_name: &str,
+    metadata: &SuiteAgentMetadata,
 ) -> ApiResult<()> {
-    let metadata = read_suite_metadata(project).await?;
     for entry in metadata
         .app_entries
         .iter()
-        .filter(|entry| entry.entry_type == "proxied_web")
+        .filter(|e| e.entry_type == "proxied_web")
     {
-        let service = entry
-            .service
-            .as_deref()
-            .ok_or_else(|| ApiError::BadRequest("suite entry service is missing".to_string()))?;
-        let port = entry
-            .port
-            .ok_or_else(|| ApiError::BadRequest("suite entry port is missing".to_string()))?;
-        wait_for_suite_entry_ready(state, compose_project_name, entry, service, port).await?;
+        wait_for_entry(state, metadata, entry).await?;
     }
     Ok(())
 }
 
-async fn wait_for_suite_entry_ready(
+/// 单个服务轮换只等待本服务，避免其他服务故障引起无关回滚。
+async fn wait_for_entry(
     state: &Arc<AppState>,
-    compose_project_name: &str,
+    metadata: &SuiteAgentMetadata,
     entry: &SuiteAppEntry,
-    service: &str,
-    port: u16,
 ) -> ApiResult<()> {
-    let deadline = Instant::now() + SUITE_ENTRY_READY_TIMEOUT;
-
-    loop {
-        let last_error = match resolve_service_ip(state, compose_project_name, service).await {
-            Ok(container_ip) => match container_ip.parse::<IpAddr>() {
-                Ok(ip) => {
-                    let socket = SocketAddr::new(ip, port);
-                    match timeout(SUITE_ENTRY_CONNECT_TIMEOUT, TcpStream::connect(socket)).await {
-                        Ok(Ok(stream)) => {
-                            drop(stream);
-                            tracing::info!(
-                                entry_id = %entry.id,
-                                service = %service,
-                                port = port,
-                                compose_project_name = %compose_project_name,
-                                "suite entry is ready"
-                            );
-                            return Ok(());
-                        }
-                        Ok(Err(err)) => err.to_string(),
-                        Err(err) => err.to_string(),
-                    }
-                }
-                Err(err) => {
-                    format!("invalid container ip {container_ip}: {err}")
-                }
-            },
-            Err(err) => err.to_string(),
-        };
-
-        if Instant::now() >= deadline {
-            let detail = format!(
-                "suite entry did not become ready within {} seconds: entry_id={}, service={}, port={}, last_error={}",
-                SUITE_ENTRY_READY_TIMEOUT.as_secs(),
-                entry.id,
-                service,
-                port,
-                last_error
-            );
-            tracing::error!(
-                entry_id = %entry.id,
-                service = %service,
-                port = port,
-                compose_project_name = %compose_project_name,
-                error = %last_error,
-                "suite entry readiness timed out"
-            );
-            return Err(ApiError::bad_gateway(
-                ErrorCode::ExternalRequestFailed,
-                "suite entry is not ready",
-            )
-            .with_detail(detail));
+    let ready = async {
+        loop {
+            if entry_tls::probe(state, metadata, entry).await.is_ok() {
+                return;
+            }
+            sleep(SUITE_ENTRY_READY_INTERVAL).await;
         }
-
-        sleep(SUITE_ENTRY_READY_INTERVAL).await;
-    }
+    };
+    timeout(SUITE_ENTRY_READY_TIMEOUT, ready)
+        .await
+        .map_err(|_| {
+            ApiError::bad_gateway(
+                ErrorCode::ExternalRequestFailed,
+                "套件 HTTPS 就绪检查超时，请检查服务证书及 /health",
+            )
+        })
 }
 
-/// 代理套件 Web 入口。
+/// 按受信的安装记录选择目标，任意代理请求均须验证服务身份。
 pub async fn proxy_suite_entry(
     State(state): State<Arc<AppState>>,
     context: DockerOperationContext,
@@ -840,6 +797,11 @@ pub async fn proxy_suite_entry(
     validate_project_name(&path.project)?;
     validate_id("entry_id", &path.entry_id)?;
     let metadata = read_suite_metadata(&path.project).await?;
+    let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM suite_lifecycle WHERE project_name=? AND desired_state='enabled')")
+        .bind(&path.project).fetch_one(&state.metadata_db).await?;
+    if !metadata.entry_https || !enabled || metadata.compose_project_name != path.project {
+        return Err(entry_tls::unavailable());
+    }
     let operation_context_id = if matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         Some(
             crate::api::suite_operation_logs::issue_operation_context(
@@ -865,25 +827,17 @@ pub async fn proxy_suite_entry(
             "suite entry is not a proxied web entry".to_string(),
         ));
     }
-    let service = entry
-        .service
-        .as_deref()
-        .ok_or_else(|| ApiError::BadRequest("suite entry service is missing".to_string()))?;
-    let port = entry
-        .port
-        .ok_or_else(|| ApiError::BadRequest("suite entry port is missing".to_string()))?;
-    let container_ip = resolve_service_ip(&state, &metadata.compose_project_name, service).await?;
     let suffix = proxy_suffix(
-        uri.path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or(uri.path()),
+        uri.path_and_query().map_or(uri.path(), |v| v.as_str()),
         &path.project,
         &path.entry_id,
     );
-    let target_url = format!("http://{container_ip}:{port}{suffix}");
-
-    let client = reqwest::Client::new();
-    let mut request = client.request(method, target_url.clone());
+    let mut request = entry_tls::request(&state, &metadata, entry, method, &suffix).await?;
+    let mut headers = headers;
+    // 浏览器的 Master 会话和 Master 调用节点的身份都不能交给套件。
+    headers.remove(header::AUTHORIZATION);
+    headers.remove(header::COOKIE);
+    strip_hop_by_hop_headers(&mut headers);
     for (name, value) in headers.iter() {
         if name.as_str().eq_ignore_ascii_case("host") || name.as_str().starts_with("x-veydeck-") {
             continue;
@@ -896,105 +850,37 @@ pub async fn proxy_suite_entry(
             operation_context_id,
         );
     }
-    if metadata.resources.is_some() {
-        let credential =
-            tokio::fs::read_to_string(suite_project_dir(&path.project).join("entry-token")).await?;
-        request = request.header("x-veydeck-entry-token", credential.trim());
-    }
     let body_stream = body
         .into_data_stream()
         .map(|chunk| chunk.map_err(std::io::Error::other));
-    let response = match request
+    let response = request
         .body(reqwest::Body::wrap_stream(body_stream))
         .send()
         .await
-    {
-        Ok(response) => response,
-        Err(err) => {
-            let detail = format!(
-                "suite entry is not ready: failed to connect to {service}:{port} via {target_url}: {err}"
-            );
-            tracing::error!(
-                error = %err,
-                project = %path.project,
-                entry_id = %path.entry_id,
-                service = %service,
-                port = port,
-                target_url = %target_url,
-                "suite proxy request failed"
-            );
-            return Err(ApiError::bad_gateway(
-                ErrorCode::ExternalRequestFailed,
-                "suite entry is not ready",
-            )
-            .with_detail(detail));
-        }
-    };
-
+        .map_err(|err| {
+            tracing::warn!(project = %path.project, entry = %path.entry_id, timeout = err.is_timeout(), "套件 HTTPS 请求失败");
+            entry_tls::unavailable()
+        })?;
     let status = response.status();
     let mut headers = response.headers().clone();
     strip_hop_by_hop_headers(&mut headers);
-    if status.is_server_error() && !is_event_stream_response(&headers) {
-        let body_bytes = response.bytes().await.map_err(|err| {
-            tracing::error!(
-                error = %err,
-                status = %status,
-                project = %path.project,
-                entry_id = %path.entry_id,
-                service = %service,
-                target_url = %target_url,
-                "suite proxy failed to read upstream error body"
-            );
-            ApiError::from(err)
-        })?;
-        let body_excerpt = response_body_excerpt(&body_bytes);
-        tracing::error!(
-            status = %status,
-            project = %path.project,
-            entry_id = %path.entry_id,
-            service = %service,
-            target_url = %target_url,
-            upstream_body = %body_excerpt,
-            "suite proxy upstream returned server error"
-        );
-        let mut proxied = Response::builder()
-            .status(status)
-            .body(Body::from(body_bytes))?;
-        *proxied.headers_mut() = headers;
-        return Ok(proxied);
+    headers.remove("x-veydeck-entry-token");
+    headers.remove(header::SET_COOKIE);
+    // 防止浏览器按 307/308 把原始认证请求体重新发往代理以外的地址。
+    if status.is_redirection() && headers.contains_key(header::LOCATION) {
+        return Err(entry_tls::unavailable());
     }
-
+    if status.is_server_error() {
+        tracing::warn!(project = %path.project, entry = %path.entry_id, %status, "套件上游服务错误");
+        return Ok(status.into_response());
+    }
     let stream = response
         .bytes_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
+        .map(|chunk| chunk.map_err(|_| std::io::Error::other("套件响应流中断")));
     let body = Body::from_stream(stream);
     let mut proxied = Response::builder().status(status).body(body)?;
     *proxied.headers_mut() = headers;
     Ok(proxied)
-}
-
-fn is_event_stream_response(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        })
-}
-
-fn response_body_excerpt(body: &[u8]) -> String {
-    const MAX_EXCERPT_LEN: usize = 4096;
-
-    let text = String::from_utf8_lossy(body);
-    let excerpt: String = text.chars().take(MAX_EXCERPT_LEN).collect();
-    if text.chars().count() > MAX_EXCERPT_LEN {
-        format!("{excerpt}...[truncated]")
-    } else {
-        excerpt
-    }
 }
 
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
@@ -1416,9 +1302,11 @@ async fn set_secret_file_permissions(path: &FsPath) -> ApiResult<()> {
 }
 
 fn proxy_suffix(path_with_query: &str, project: &str, entry_id: &str) -> String {
-    let prefix = format!("/api/v1/agent/docker/suite/{project}/proxy/{entry_id}");
+    let prefix = format!("/api/v1/agent/docker/suite/{project}/https/proxy/{entry_id}");
     let suffix = path_with_query.strip_prefix(&prefix).unwrap_or("/");
-    if suffix.is_empty() {
+    if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else if suffix.is_empty() {
         "/".to_string()
     } else {
         suffix.to_string()
@@ -1446,7 +1334,8 @@ fn normalize_relative_path(path: &str) -> ApiResult<PathBuf> {
 }
 
 fn validate_id(label: &str, value: &str) -> ApiResult<()> {
-    if value.trim().is_empty()
+    if matches!(value, "." | "..")
+        || value.trim().is_empty()
         || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -1695,6 +1584,10 @@ async fn compose_output(project: &str, compose_file: &FsPath, args: &[&str]) -> 
     let resource_override = compose_file.with_file_name("compose.resources.yaml");
     if resource_override.exists() {
         command.arg("-f").arg(resource_override);
+    }
+    let tls_override = compose_file.with_file_name(entry_tls::OVERLAY);
+    if tls_override.exists() {
+        command.arg("-f").arg(tls_override);
     }
     let runtime_override = compose_file.with_file_name(SUITE_RUNTIME_OVERRIDE_FILE);
     if tokio::fs::metadata(&runtime_override).await.is_ok() {
