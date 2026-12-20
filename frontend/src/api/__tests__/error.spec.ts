@@ -20,10 +20,10 @@ describe('业务错误提示', () => {
     ).toContain('Select “Adopt previously retained suite data”')
   })
 
-  it('区分数据占用和需要接管，未知错误保留公开摘要', () => {
+  it('区分资源占用和保留数据接管，未知错误保留公开摘要', () => {
     i18n.global.locale.value = 'zh'
     expect(localizeErrorSummary('SUITE_RESOURCE_IN_USE', 'technical detail')).toBe(
-      '该套件的数据正在被其他实例使用，请先卸载原实例。',
+      '套件资源正在被实例或任务占用，请先解除占用。',
     )
     expect(localizeErrorSummary('UNKNOWN_ERROR', '公开错误摘要')).toBe('公开错误摘要')
     expect(localizeErrorSummary(undefined, undefined)).toBe('')
