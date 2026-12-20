@@ -248,6 +248,7 @@ const zh: typeof en = {
     close: '关闭',
     minimize: '最小化',
     maximize: '最大化',
+    restoreWindow: '还原',
     actionMenu: '操作',
     noData: '暂无数据',
     clear: '清空',

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watchEffect, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { VeyIcon } from '@veydeck/vue'
 import { useWindowManagerStore, type WindowInstance } from '../../stores/window-manager'
 import { useToastStore } from '../../stores/toast'
 import AppIcon from '../icons/AppIcon.vue'
@@ -15,6 +16,10 @@ const toastStore = useToastStore()
 const { t } = useI18n()
 const isDragging = ref(false)
 const isResizing = ref(false)
+/** 标题提示和无障碍名称均指向当前可执行的窗口操作。 */
+const maximizeLabel = computed(() =>
+  props.windowData.isMaximized ? t('common.restoreWindow') : t('common.maximize'),
+)
 
 // --- 窗口控制函数 ---
 const handleClose = () => {
@@ -198,7 +203,6 @@ const startDrag = (event: MouseEvent) => {
 
   event.preventDefault()
   isDragging.value = true
-  handleFocus() // 拖动即聚焦
 
   // 1. 记录鼠标按下时的绝对位置
   mouseStartX = event.clientX
@@ -359,32 +363,53 @@ onUnmounted(() => {
     <div
       class="window-header"
       data-slot="header"
-      @mousedown="startDrag"
+      @mousedown.left="startDrag"
       @dblclick="handleMaximize"
       @contextmenu.prevent
     >
-      <div class="window-controls">
-        <button
-          class="control-btn btn-close"
-          @click.stop="handleClose"
-          :title="t('common.close')"
-        ></button>
-        <button
-          class="control-btn btn-minimize"
-          @click.stop="handleMinimize"
-          :title="t('common.minimize')"
-        ></button>
-        <button
-          class="control-btn btn-maximize"
-          @click.stop="handleMaximize"
-          :title="t('common.maximize')"
-        ></button>
-      </div>
-
-      <span class="window-title">
-        <AppIcon :name="windowData.icon" :size="16" :label="windowData.title" />
-        <span>{{ windowData.title }}</span>
+      <span class="window-title" data-slot="window-title">
+        <AppIcon :name="windowData.icon" :size="16" decorative />
+        <span class="window-title-text" :title="windowData.title">{{ windowData.title }}</span>
       </span>
+
+      <!-- 控制区单独聚焦，避免按下或双击按钮时触发标题栏操作。 -->
+      <div
+        class="window-controls"
+        data-ui="window-controls"
+        @mousedown.stop="handleFocus"
+        @dblclick.stop
+      >
+        <button
+          type="button"
+          class="control-btn"
+          data-ui="window-minimize"
+          :title="t('common.minimize')"
+          :aria-label="t('common.minimize')"
+          @click.stop="handleMinimize"
+        >
+          <VeyIcon name="minus" :size="18" decorative />
+        </button>
+        <button
+          type="button"
+          class="control-btn"
+          data-ui="window-maximize"
+          :title="maximizeLabel"
+          :aria-label="maximizeLabel"
+          @click.stop="handleMaximize"
+        >
+          <VeyIcon :name="windowData.isMaximized ? 'minimize' : 'maximize'" :size="14" decorative />
+        </button>
+        <button
+          type="button"
+          class="control-btn btn-close"
+          data-ui="window-close"
+          :title="t('common.close')"
+          :aria-label="t('common.close')"
+          @click.stop="handleClose"
+        >
+          <VeyIcon name="x" :size="18" decorative />
+        </button>
+      </div>
     </div>
 
     <div class="window-content" data-slot="content">
@@ -451,19 +476,29 @@ onUnmounted(() => {
   min-height: 200px;
   border-radius: var(--vdl-radius-lg);
   box-shadow: var(--vdl-shadow-window);
-  border-color: var(--vdl-glass-border);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   transition: box-shadow 0.1s;
 }
 
-.window-glass-layer {
+/* 在标题栏和内容区上方统一绘制外框，不占用布局空间或拦截缩放手势。 */
+.window-container::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 1px solid var(--vdl-glass-border);
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.window-container .window-glass-layer {
   position: absolute;
   inset: 0;
   z-index: 0;
   border-radius: inherit;
-  border-color: var(--vdl-glass-border);
+  border: none;
   box-shadow: none;
   pointer-events: none;
 }
@@ -483,7 +518,7 @@ onUnmounted(() => {
   box-shadow: var(--vdl-shadow-brand), var(--vdl-shadow-window);
 }
 
-.window-focused .window-glass-layer {
+.window-focused::after {
   border-color: var(--vdl-border-brand);
 }
 
@@ -497,92 +532,74 @@ onUnmounted(() => {
   align-items: center;
   user-select: none;
   cursor: grab; /* 拖动光标 */
-  padding: 0 var(--vdl-space-2);
-  position: relative; /* 确保标题栏可以拖动 */
+  padding-left: var(--vdl-space-3);
+  position: relative;
   z-index: 1;
 }
 
 .window-title {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  display: inline-flex;
+  min-width: 0;
+  display: flex;
   align-items: center;
   gap: 6px;
+  margin-right: var(--vdl-space-3);
   font-size: var(--vdl-font-body-sm);
   color: var(--vdl-text-primary);
   font-weight: 500;
 }
 
-/* 窗口控制按钮容器 */
-.window-controls {
-  display: flex;
-  gap: 6px;
-  z-index: 10; /* 确保按钮在标题上方 */
+.window-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* 窗口控制按钮 (仿 macOS 红黄绿点) */
-.control-btn {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  border: none;
-  cursor: pointer;
-  padding: 0;
+.window-controls {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
-  transition: filter 0.2s;
+  flex: none;
+  align-self: stretch;
+  margin-left: auto;
+}
+
+.control-btn {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--vdl-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color 0.12s,
+    color 0.12s;
+}
+
+.control-btn:hover {
+  background: var(--vdl-bg-hover);
+  color: var(--vdl-text-primary);
 }
 
 .control-btn:active {
-  filter: brightness(0.8);
+  background: var(--vdl-bg-active);
 }
 
-.control-btn::after {
-  content: '';
-  width: 8px;
-  height: 8px;
-  opacity: 0;
-  transition: opacity 0.2s;
-  background-size: contain;
-  background-repeat: no-repeat;
-  background-position: center;
+.control-btn:focus-visible {
+  outline: 2px solid var(--vdl-primary);
+  outline-offset: -3px;
 }
 
-/* 当鼠标悬停在按钮组上时显示图标 */
-.window-controls:hover .control-btn::after {
-  opacity: 1;
+.btn-close:hover,
+.btn-close:active {
+  background: var(--vdl-danger);
+  color: var(--vdl-text-on-danger);
 }
 
-.btn-close {
-  background-color: #ff5f56; /* 红色 */
-  border: 0.5px solid #e0443e;
-}
-.btn-close::after {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234c0000' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='18' y1='6' x2='6' y2='18'%3E%3C/line%3E%3Cline x1='6' y1='6' x2='18' y2='18'%3E%3C/line%3E%3C/svg%3E");
-}
-
-.btn-minimize {
-  background-color: #ffbd2e; /* 黄色 */
-  border: 0.5px solid #d8a226;
-}
-.btn-minimize::after {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23995700' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='5' y1='12' x2='19' y2='12'%3E%3C/line%3E%3C/svg%3E");
-}
-
-.btn-maximize {
-  background-color: #27c93f; /* 绿色 */
-  border: 0.5px solid #1aab29;
-}
-.btn-maximize::after {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23006400' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='15 3 21 3 21 9'%3E%3C/polyline%3E%3Cpolyline points='9 21 3 21 3 15'%3E%3C/polyline%3E%3Cline x1='21' y1='3' x2='14' y2='10'%3E%3C/line%3E%3Cline x1='3' y1='21' x2='10' y2='14'%3E%3C/line%3E%3C/svg%3E");
-}
-
-/* 如果是全屏状态，绿色按钮显示恢复图标 */
-.window-maximized .btn-maximize::after {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23006400' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='4 14 10 14 10 20'%3E%3C/polyline%3E%3Cpolyline points='20 10 14 10 14 4'%3E%3C/polyline%3E%3Cline x1='14' y1='10' x2='21' y2='3'%3E%3C/line%3E%3Cline x1='3' y1='21' x2='10' y2='14'%3E%3C/line%3E%3C/svg%3E");
+@media (prefers-reduced-motion: reduce) {
+  .control-btn {
+    transition: none;
+  }
 }
 
 /* 窗口内容 */

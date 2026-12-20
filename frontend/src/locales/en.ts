@@ -248,6 +248,7 @@ const en = {
     close: 'Close',
     minimize: 'Minimize',
     maximize: 'Maximize',
+    restoreWindow: 'Restore',
     actionMenu: 'Actions',
     noData: 'No data',
     editor: 'Code editor',
