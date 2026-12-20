@@ -1829,6 +1829,10 @@ const en = {
       upload: 'Upload',
       uploadFile: 'Upload Files',
       uploadFolder: 'Upload Folder',
+      confirmFolderUpload:
+        'Upload folder “{name}” to {target}?\nFiles: {count} · Total size: {size}',
+      folderEmpty: 'The selected folder contains no files to upload',
+      folderReadFailed: 'Could not read the folder. Check access permissions and try again.',
       rename: 'Rename',
       deleteTitle: 'Confirm deletion',
       confirmDelete: 'Confirm deletion',

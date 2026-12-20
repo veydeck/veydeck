@@ -22,6 +22,8 @@ import { fsApi } from '@/api/modules/fs'
 import { localizeErrorSummary } from '@/api/error'
 import type { FsEntry } from '@/api/interface/fs'
 import { fileParent, fileTarget, validateFileAction } from '@/services/file-browser'
+import { getFolderPicker, readUploadFolder } from '@/services/folder-picker'
+import { formatBytes } from '@/utils/units'
 import { captureDroppedFiles } from '@/services/file-drop'
 import { fileIconUrl } from '@/services/file-icons'
 
@@ -143,7 +145,7 @@ const uploadActions = computed(() => [
   {
     label: t('app.fileManager.uploadFolder'),
     icon: 'folder',
-    handler: () => folderInput.value?.click(),
+    handler: uploadFolder,
   },
 ])
 const createActions = computed(() => [
@@ -524,6 +526,47 @@ async function copyPath() {
   } catch {
     toast.error(t('app.fileManager.copyPathUnsupported'))
   }
+}
+/** 选择时固定上传目标，用户确认前不创建任务。旧浏览器沿用原生目录确认。 */
+function uploadFolder() {
+  const pick = getFolderPicker()
+  if (!pick) return folderInput.value?.click()
+  const target = path.value
+  const targetNode = nodeId.value
+  const cancelled = () => disposed || nodeId.value !== targetNode
+  void execute(async () => {
+    let folder: FileSystemDirectoryHandle
+    try {
+      folder = await pick({ mode: 'read' })
+    } catch (error) {
+      if (!cancelled() && !(error instanceof DOMException && error.name === 'AbortError'))
+        toast.error(t('app.fileManager.folderReadFailed'))
+      return
+    }
+    if (cancelled()) return
+    let files
+    try {
+      files = await readUploadFolder(folder, cancelled)
+    } catch {
+      if (!cancelled()) toast.error(t('app.fileManager.folderReadFailed'))
+      return
+    }
+    if (cancelled()) return
+    if (!files.length) return toast.info(t('app.fileManager.folderEmpty'))
+    const accepted = await showConfirmation(
+      t('app.fileManager.confirmFolderUpload', {
+        name: folder.name,
+        count: files.length,
+        size: formatBytes(files.reduce((sum, item) => sum + item.file.size, 0)),
+        target,
+      }),
+      t('app.fileManager.uploadFolder'),
+      t('app.fileManager.upload'),
+      t('app.fileManager.cancel'),
+    )
+    if (accepted && !cancelled())
+      operations.startUpload(target, { kind: 'folder', displayName: folder.name, files })
+  })
 }
 /** 上传入口选择结果立即交给任务中心，窗口不持有执行回调。 */
 function uploadInput(event: Event, folder = false) {

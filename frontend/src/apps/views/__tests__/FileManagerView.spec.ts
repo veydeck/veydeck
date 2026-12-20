@@ -135,6 +135,92 @@ describe('desktop file manager', () => {
     document.body.innerHTML = ''
     vi.unstubAllGlobals()
   })
+  /** 从真实工具栏打开菜单，触发挂载在 body 下的上传文件夹按钮。 */
+  async function chooseFolder(wrapper: ReturnType<typeof render>) {
+    await flushPromises()
+    await wrapper.get('[data-ui="file-upload-actions"]').trigger('click')
+    const buttons = document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')
+    Array.from(buttons)
+      .find((button) => button.textContent?.trim() === '上传文件夹')!
+      .click()
+    await flushPromises()
+  }
+
+  it('确认目录摘要后才提交，保留顶层目录和子目录', async () => {
+    const first = new File(['a'], 'a.txt')
+    const second = new File(['bc'], 'b.txt')
+    const pick = vi.fn().mockResolvedValue({
+      name: 'docs',
+      values: () => [
+        { kind: 'file', name: first.name, getFile: () => first },
+        {
+          kind: 'directory',
+          name: 'sub',
+          values: () => [{ kind: 'file', name: second.name, getFile: () => second }],
+        },
+      ],
+    })
+    vi.stubGlobal('showDirectoryPicker', pick)
+    const wrapper = render()
+    await chooseFolder(wrapper)
+    expect(pick).toHaveBeenCalledWith({ mode: 'read' })
+    expect(document.body.textContent).toContain('将文件夹“docs”上传到 /home？')
+    expect(document.body.textContent).toContain('共 2 个文件，合计 3.0 B')
+    expect(api.upload).not.toHaveBeenCalled()
+    document
+      .querySelector<HTMLButtonElement>('[data-ui="application-confirmation-cancel"]')!
+      .click()
+    await flushPromises()
+    expect(api.upload).not.toHaveBeenCalled()
+    await chooseFolder(wrapper)
+    const buttons = document.querySelectorAll<HTMLButtonElement>(
+      '[data-ui="application-dialog-overlay"] button',
+    )
+    Array.from(buttons)
+      .find((button) => button.textContent?.trim() === '上传')!
+      .click()
+    await flushPromises()
+    expect(api.upload).toHaveBeenCalledExactlyOnceWith('/home', {
+      kind: 'folder',
+      displayName: 'docs',
+      files: [
+        { file: first, relativePath: 'docs/a.txt' },
+        { file: second, relativePath: 'docs/sub/b.txt' },
+      ],
+    })
+  })
+
+  it('取消选择不报错，目录读取失败时不提交部分文件', async () => {
+    const pick = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException('', 'AbortError'))
+      .mockResolvedValueOnce({
+        name: 'docs',
+        values: () => [
+          { kind: 'file', name: 'a', getFile: () => new File(['a'], 'a') },
+          { kind: 'file', name: 'b', getFile: () => Promise.reject(new Error()) },
+        ],
+      })
+    vi.stubGlobal('showDirectoryPicker', pick)
+    const wrapper = render()
+    await chooseFolder(wrapper)
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    await chooseFolder(wrapper)
+    expect(useToastStore().activeNotifications[0]?.type).toBe('error')
+    expect(document.querySelector('[data-ui="application-confirmation-cancel"]')).toBeNull()
+    expect(api.upload).not.toHaveBeenCalled()
+  })
+
+  it('缺少目录选择接口时沿用原生上传控件', async () => {
+    vi.stubGlobal('showDirectoryPicker', undefined)
+    const wrapper = render()
+    const input = wrapper.get<HTMLInputElement>('[data-ui="file-upload-folder"]').element
+    const click = vi.spyOn(input, 'click')
+    await chooseFolder(wrapper)
+    expect(click).toHaveBeenCalledOnce()
+    expect(input.hasAttribute('webkitdirectory')).toBe(true)
+  })
+
   /** 提供同节点安装状态与实际套件图标。 */
   function installedCapture(status = 'enabled', nodeId = 'file-node') {
     api.suites.mockResolvedValue({
