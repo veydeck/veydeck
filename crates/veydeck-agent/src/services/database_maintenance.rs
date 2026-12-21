@@ -699,7 +699,6 @@ mod tests {
             .iter()
             .map(|(_, name)| name.as_str())
             .collect::<Vec<_>>();
-        assert!(!names.contains(&"idx_system_monitoring_samples_sampled_at"));
         assert!(!names.contains(&"idx_file_operation_task_items_source"));
         assert!(!names.contains(&"idx_process_signal_operations_process"));
 

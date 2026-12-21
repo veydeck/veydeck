@@ -30,7 +30,7 @@ pub async fn setup_test_db() -> DbPool {
 /// 构建带测试数据库与默认状态的应用实例。
 pub async fn setup_test_state() -> AppState {
     let metadata_db = setup_test_db().await;
-    let system_monitoring = SystemMonitoringRuntime::load(&metadata_db).await.unwrap();
+    let system_monitoring = SystemMonitoringRuntime::default();
     AppState {
         server_name: "test-agent".to_string(),
         docker: RwLock::new(None),

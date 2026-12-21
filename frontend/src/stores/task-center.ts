@@ -3,7 +3,6 @@ import { computed, effectScope, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { FileOperationTask, FileTransfer, FsEntry } from '@/api/interface/fs'
 import { fsApi } from '@/api/modules/fs'
-import { systemMonitoringApi } from '@/api/modules/systemMonitoring'
 import {
   createFileUploadRunner,
   type FileUploadSelection,
@@ -20,7 +19,7 @@ export type TaskCategory = 'files' | 'other'
 export interface CenterTask {
   id: string
   category: TaskCategory
-  kind: 'upload' | 'download' | 'copy' | 'move' | 'remove' | 'trafficAnalysis' | 'monitoringCleanup'
+  kind: 'upload' | 'download' | 'copy' | 'move' | 'remove' | 'trafficAnalysis'
   nodeId: string
   name: string
   path: string
@@ -81,9 +80,6 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     string,
     { timer?: ReturnType<typeof setTimeout>; inFlight: boolean; delay: number }
   >()
-  const hiddenCleanupTasks = new Set<string>()
-  const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  const cleanupRequests = new Set<string>()
   const speedSamples = new Map<string, { bytes: number; time: number }>()
   let speedTimer: ReturnType<typeof setInterval> | undefined
   let discoveryTimer: ReturnType<typeof setInterval> | undefined
@@ -124,16 +120,10 @@ export const useTaskCenterStore = defineStore('task-center', () => {
 
   /** 清理已结束记录；运行中的记录永不被移除。 */
   function remove(id: string) {
-    const task = tasks.value.find((item) => item.id === id)
-    if (task?.kind === 'monitoringCleanup' && !isTaskActive(task)) hiddenCleanupTasks.add(id)
     tasks.value = tasks.value.filter((task) => task.id !== id || isTaskActive(task))
   }
   /** 清除指定分类的终态记录。 */
   function clearFinished(category: TaskCategory) {
-    for (const task of tasks.value) {
-      if (task.category === category && task.kind === 'monitoringCleanup' && !isTaskActive(task))
-        hiddenCleanupTasks.add(task.id)
-    }
     tasks.value = tasks.value.filter((task) => task.category !== category || isTaskActive(task))
   }
   /** 订阅目录变更；调用方卸载时释放订阅。 */
@@ -537,55 +527,6 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     }
   }
 
-  /** 读取节点后台清理任务，活动任务使用短间隔跟踪。 */
-  async function refreshMonitoringCleanup(nodeId: string) {
-    if (cleanupRequests.has(nodeId)) return
-    const generation = session
-    cleanupRequests.add(nodeId)
-    clearTimeout(cleanupTimers.get(nodeId))
-    cleanupTimers.delete(nodeId)
-    try {
-      const response = await systemMonitoringApi.fetchCleanupTasks(nodeId)
-      if (generation !== session || !response.success) return
-      for (const item of response.data ?? []) {
-        const id = 'monitoring-cleanup:' + nodeId + ':' + item.id
-        if (hiddenCleanupTasks.has(id)) continue
-        const existing = tasks.value.find((task) => task.id === id)
-        const update = {
-          status: item.status,
-          createdAt: item.createdAt,
-          finishedAt: item.finishedAt ?? undefined,
-          error: item.error ?? undefined,
-        }
-        if (existing) Object.assign(existing, update)
-        else
-          tasks.value.push({
-            ...baseTask(nodeId, 'monitoringCleanup', id),
-            ...update,
-            category: 'other',
-            name: i18n.global.t('taskCenter.kind.monitoringCleanup'),
-            serverId: item.id,
-          })
-      }
-    } catch {
-      // 节点重新可用时由轮询恢复。
-    } finally {
-      if (generation === session) {
-        cleanupRequests.delete(nodeId)
-        if (
-          tasks.value.some(
-            (task) =>
-              task.nodeId === nodeId && task.kind === 'monitoringCleanup' && isTaskActive(task),
-          )
-        )
-          cleanupTimers.set(
-            nodeId,
-            setTimeout(() => void refreshMonitoringCleanup(nodeId), 2000),
-          )
-      }
-    }
-  }
-
   /** 在最多四个节点上并行发现活动任务，不恢复浏览器上传。 */
   async function discover() {
     if (discovering) return
@@ -598,11 +539,7 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       while (nodes.length && generation === session) {
         const nodeId = nodes.shift()!
         const client = fsApi.forNode(nodeId)
-        const results = await Promise.allSettled([
-          client.activeTasks(),
-          client.activeTransfers(),
-          refreshMonitoringCleanup(nodeId),
-        ])
+        const results = await Promise.allSettled([client.activeTasks(), client.activeTransfers()])
         if (generation !== session) return
         const [operations, transfers] = results
         if (operations?.status === 'fulfilled' && operations.value.success)
@@ -653,10 +590,6 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     stopNodeWatch = undefined
     for (const state of polls.values()) if (state.timer) clearTimeout(state.timer)
     polls.clear()
-    for (const timer of cleanupTimers.values()) clearTimeout(timer)
-    cleanupTimers.clear()
-    cleanupRequests.clear()
-    hiddenCleanupTasks.clear()
     for (const job of uploads.values()) job.dispose()
     uploads.clear()
     runningNodes.clear()
@@ -685,7 +618,6 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     isCurrentSession,
     registerDownload,
     cancel,
-    refreshMonitoringCleanup,
     start,
     reset,
   }

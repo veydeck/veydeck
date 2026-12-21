@@ -19,7 +19,7 @@ use veydeck_contracts::{
         OperationLogPage, OperationLogQuery, OperationLogSummary, OperationOutcome,
         OperationParameterValue, OperationTarget, SuiteOperationEventRequest,
     },
-    monitoring::{SystemMonitoringCurrent, SystemMonitoringSeriesPage, SystemMonitoringSettings},
+    monitoring::MonitorSnapshot,
     notification::{
         NotificationAction, NotificationArchiveScope, NotificationArchiveStateRequest,
         NotificationAttentionLevel, NotificationBatchArchiveStateRequest, NotificationCapabilities,
@@ -99,9 +99,7 @@ fn export_contract_bindings() {
     export_type::<OperationEventLabel>(&cfg);
     export_type::<AgentOperationEvent>(&cfg);
     export_type::<SuiteOperationEventRequest>(&cfg);
-    export_type::<SystemMonitoringSeriesPage>(&cfg);
-    export_type::<SystemMonitoringCurrent>(&cfg);
-    export_type::<SystemMonitoringSettings>(&cfg);
+    export_type::<MonitorSnapshot>(&cfg);
     export_type::<NotificationCode>(&cfg);
     export_type::<NotificationCategory>(&cfg);
     export_type::<NotificationAttentionLevel>(&cfg);

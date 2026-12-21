@@ -1581,8 +1581,6 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
         true,
         ["disk_operation_submitted", "disk_operation_finished"]
     ),
-    events!(Monitoring, false, ["system_monitoring_settings_update"]),
-    events!(Monitoring, true, ["system_monitoring_history_clear"]),
     events!(
         Scripts,
         false,

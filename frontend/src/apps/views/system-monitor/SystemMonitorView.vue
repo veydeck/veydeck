@@ -1,497 +1,681 @@
 <script setup lang="ts">
-/**
- * @file SystemMonitorView.vue
- * @description 系统监控只读观测视图。
- */
-
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+/** 节点实时监控窗口。导航只切换观察视角，全部资源始终使用同一份快照。 */
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { LineChart } from 'echarts/charts'
-import {
-  DataZoomComponent,
-  GridComponent,
-  LegendComponent,
-  TooltipComponent,
-} from 'echarts/components'
+import { GridComponent, TooltipComponent } from 'echarts/components'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
-import { useThemeStore, buildChartTheme } from '@/stores/theme'
+import { buildChartTheme, useThemeStore } from '@/stores/theme'
+import { useNodeStore } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import { useSystemMonitor } from '@/composables/useSystemMonitor'
-import {
-  buildLoadChartOptions,
-  buildCpuChartOptions,
-  buildMemoryChartOptions,
-  buildDiskIoChartOptions,
-  buildNetworkChartOptions,
-} from './chartOptions'
+import { VeyButton, VeySelect } from '@/components/ui'
+import CpuCoreGrid from './CpuCoreGrid.vue'
 import MonitorChartPanel from './MonitorChartPanel.vue'
-import MonitorCurrentValues from './MonitorCurrentValues.vue'
-import { useSystemMonitorCurrent } from '@/composables/useSystemMonitorCurrent'
-import { VeyAlert, VeyButton, VeyEmpty, VeyLoading, VeySelect, VeyTabs } from '@/components/ui'
+import {
+  aggregate,
+  chartOptions,
+  formatReading as fmt,
+  readings,
+  sparkline,
+  type Resource,
+} from './chartOptions'
 
-import type { SystemMonitoringSettings as MonitoringSettings } from '@/api/generated'
-import { systemMonitoringApi, type SystemMonitoringRange } from '@/api/modules/systemMonitoring'
-import { useNodeStore } from '@/stores/node'
-import SystemMonitoringSettings from './SystemMonitoringSettings.vue'
-
-use([
-  LineChart,
-  GridComponent,
-  TooltipComponent,
-  LegendComponent,
-  DataZoomComponent,
-  CanvasRenderer,
-])
-
-const LOADING_PLACEHOLDER_DELAY_MS = 200
-
+use([LineChart, GridComponent, TooltipComponent, CanvasRenderer])
 const props = defineProps<{
-  isMaximized?: boolean
   windowId?: string
+  isMaximized?: boolean
   payload?: Record<string, unknown>
 }>()
-
 const { t } = useI18n()
+/** 监控分区与指标使用同一组翻译键。 */
+const label = (key: string) => t('app.systemMonitor.' + key)
+const windows = useWindowManagerStore()
+const nodes = useNodeStore()
+const nodeId =
+  typeof props.payload?.nodeId === 'string' ? props.payload.nodeId : nodes.currentNodeId || 'local'
+const nodeName = computed(() => nodes.nodes.find((node) => node.id === nodeId)?.name || nodeId)
+const paused = computed(
+  () => windows.openWindows.find((w) => w.id === props.windowId)?.isMinimized ?? false,
+)
+const { samples, current, status } = useSystemMonitor(nodeId, paused)
 const themeStore = useThemeStore()
-const windowStore = useWindowManagerStore()
-const {
-  activeGroup,
-  memoryType,
-  series,
-  seriesState,
-  timeRange,
-  hasSeriesData,
-  labels,
-  load1,
-  load5,
-  load15,
-  cpu,
-  memory,
-  diskRead,
-  diskWrite,
-  netRx,
-  netTx,
-  diskScale,
-  netScale,
-  busy,
-  refreshSeries,
-  resetHistory,
-} = useSystemMonitor()
-const {
-  current,
-  loading: currentLoading,
-  error: currentError,
-  stale: currentStale,
-} = useSystemMonitorCurrent(activeGroup)
-
-/** 只有当前节点已配置 Swap 时开放切换，未知采样不当作未配置。 */
-const hasSwap = computed(
-  () => current.value?.group === 'memory' && (current.value.metrics.swapTotalBytes ?? 0) > 0,
+const theme = computed(() => buildChartTheme(themeStore.currentTheme))
+const resources: Resource[] = ['cpu', 'memory', 'diskIo', 'network']
+const active = ref<Resource | 'overview'>('overview')
+const cpuMode = ref<'overall' | 'cores'>('overall')
+const showCores = computed(() => active.value === 'cpu' && cpuMode.value === 'cores')
+const chartArea = ref<HTMLElement>()
+/** 面板切换会销毁原图表，键盘焦点跟随当前选中的视图。 */
+async function selectCpuMode(mode: 'overall' | 'cores') {
+  if (mode === cpuMode.value) return
+  cpuMode.value = mode
+  await nextTick()
+  chartArea.value
+    ?.querySelector<HTMLButtonElement>('.cpu-mode [aria-pressed="true"]')
+    ?.focus({ preventScroll: true })
+}
+const device = ref('')
+const memoryType = ref('physical')
+const swap = computed(() => memoryType.value === 'swap')
+const devices = computed(() =>
+  active.value === 'diskIo' ? (current.value?.disks ?? []) : (current.value?.interfaces ?? []),
 )
-const memoryOptions = computed(() => [
-  { value: 'physical', label: t('app.systemMonitor.memoryTypes.physical') },
-  { value: 'swap', label: t('app.systemMonitor.memoryTypes.swap') },
+const deviceOptions = computed(() => [
+  { value: '', label: label(active.value === 'diskIo' ? 'allDisks' : 'allInterfaces') },
+  ...devices.value.map((d) => ({ value: d.name, label: d.name })),
 ])
-watch(current, (snapshot) => {
-  if (snapshot?.group === 'memory' && snapshot.metrics.swapTotalBytes === 0)
-    memoryType.value = 'physical'
+const hasSwap = computed(() => (current.value?.memory.swapTotalBytes ?? 0) > 0)
+watch(active, () => {
+  device.value = ''
+  memoryType.value = 'physical'
 })
-const nodeStore = useNodeStore()
-const nodeId = computed(() => nodeStore.currentNodeId || 'local')
-const settings = ref<MonitoringSettings>()
-const settingsOpen = ref(false)
-const rangeDays: Record<SystemMonitoringRange, number> = {
-  '1h': 1,
-  '6h': 1,
-  '24h': 1,
-  '3d': 3,
-  '7d': 7,
-}
-const ranges = Object.keys(rangeDays) as SystemMonitoringRange[]
-const rangeOptions = computed(() =>
-  ranges.map((value) => ({
-    value,
-    label: t('app.systemMonitor.ranges.' + value),
-    disabled: settings.value
-      ? rangeDays[value] > settings.value.retentionDays
-      : rangeDays[value] > 1,
-  })),
-)
+watch(devices, (list) => {
+  if (!list.some((d) => d.name === device.value)) device.value = ''
+})
+watch(hasSwap, (available) => {
+  if (!available) memoryType.value = 'physical'
+})
+if (props.windowId)
+  windows.updateWindowRuntimeState(props.windowId, {
+    allowsNodeSwitch: false,
+    blockLevel: 'open',
+    blockReason: label('guardOpen'),
+    busy: false,
+  })
 
-/** 将后端保留期应用于当前节点，并收敛已选范围。 */
-function applySettings(node: string, value: MonitoringSettings) {
-  if (node !== nodeId.value) return
-  settings.value = value
-  if (rangeDays[timeRange.value] > value.retentionDays)
-    timeRange.value = value.retentionDays === 3 ? '3d' : '24h'
+/** 保留窗口节点，触发新窗口和已打开窗口相同的诊断动作。 */
+function inspect() {
+  windows.openWindowWithPayload('process-manager', { nodeId, monitorTarget: active.value })
 }
 
-/** 读取当前节点配置；忽略切换节点前发出的请求。 */
-let settingsRequest = 0
-async function loadSettings() {
-  const request = ++settingsRequest
-  const node = nodeId.value
-  try {
-    const response = await systemMonitoringApi.fetchSettings(node)
-    if (request === settingsRequest && response.success && response.data)
-      applySettings(node, response.data)
-  } catch {
-    // 历史图表和实时值沿用各自的请求状态。
+/** 左栏总是整机读数，详情的设备选择只影响右侧图表。 */
+function seriesFor(key: Resource, selected = '', useSwap = false) {
+  const colors = theme.value
+  const names =
+    key === 'diskIo' ? ['read', 'write'] : key === 'network' ? ['receive', 'send'] : ['usage']
+  const palette =
+    key === 'memory'
+      ? [colors.success]
+      : key === 'network'
+        ? [colors.success, colors.primary]
+        : key === 'diskIo'
+          ? [colors.warning, colors.primary]
+          : [colors.primary]
+  const rows = samples.value.map(({ frame }) => readings(frame, key, selected, useSwap))
+  const percent = names.length === 1
+  const traces = names.map((name, i) => ({
+    name: label(name),
+    color: palette[i]!,
+    values: rows.map((row) => row[i] ?? null),
+  }))
+  const maximum = percent
+    ? 100
+    : Math.max(1, ...traces.flatMap((trace) => trace.values.map((v) => v ?? 0)))
+  return {
+    key,
+    traces,
+    percent,
+    summary: traces.map((trace) => ({
+      name: trace.name,
+      color: trace.color,
+      value: fmt(trace.values.at(-1), percent ? 'percent' : 'rate'),
+      path: sparkline(samples.value, trace.values, maximum),
+    })),
   }
 }
-watch(
-  nodeId,
-  () => {
-    settings.value = undefined
-    settingsOpen.value = false
-    timeRange.value = '24h'
-    void loadSettings()
-  },
-  { immediate: true, flush: 'sync' },
-)
-watch(timeRange, () => void loadSettings(), { flush: 'post' })
-watch(
-  () => seriesState.value.error || seriesState.value.warning,
-  (error) => {
-    if (error && rangeDays[timeRange.value] > 1) void loadSettings()
-  },
-)
-
-/** 保存后同步使用该次响应中的保留期。 */
-function settingsSaved(node: string, value: MonitoringSettings) {
-  if (node !== nodeId.value) return
-  settingsRequest++
-  applySettings(node, value)
-  settingsOpen.value = false
-  void refreshSeries()
-}
-const chartTheme = computed(() => buildChartTheme(themeStore.currentTheme))
-const awaitingSeriesWithoutChart = computed(() => seriesState.value.loading)
-const tabs = computed(() =>
-  ['load', 'cpu', 'memory', 'diskIo', 'network'].map((name) => ({
-    name,
-    label: t(`app.systemMonitor.tabs.${name}`),
-  })),
-)
-const showSeriesLoading = ref(false)
-let seriesLoadingTimer: number | null = null
-const collectionNotice = computed(() => {
-  if (series.value?.collectionState === 'stopped')
-    return t('app.systemMonitor.collectionStoppedNotice')
-  if (series.value?.seriesStatus === 'stale') return t('app.systemMonitor.noRecentSamples')
-  return ''
+const navigation = computed(() => resources.map((key) => seriesFor(key)))
+const charts = computed(() => {
+  const key = active.value
+  const items = key === 'overview' ? navigation.value : [seriesFor(key, device.value, swap.value)]
+  return items.map((item) => ({
+    ...item,
+    options: chartOptions(samples.value, item.traces, item.percent, theme.value),
+  }))
 })
-const emptyDescription = computed(() =>
-  series.value?.collectionState === 'stopped'
-    ? t('app.systemMonitor.collectionStopped')
-    : t('app.systemMonitor.noHistory'),
-)
-
-watch(
-  awaitingSeriesWithoutChart,
-  (isAwaiting) => {
-    if (seriesLoadingTimer !== null) {
-      window.clearTimeout(seriesLoadingTimer)
-      seriesLoadingTimer = null
-    }
-    showSeriesLoading.value = false
-    if (!isAwaiting) return
-    seriesLoadingTimer = window.setTimeout(() => {
-      showSeriesLoading.value = true
-      seriesLoadingTimer = null
-    }, LOADING_PLACEHOLDER_DELAY_MS)
-  },
-  { immediate: true },
-)
-
-onBeforeUnmount(() => {
-  if (seriesLoadingTimer !== null) window.clearTimeout(seriesLoadingTimer)
+const uptime = computed(() => {
+  const seconds = current.value?.uptimeSeconds
+  return seconds == null
+    ? '—'
+    : t('app.systemMonitor.duration', {
+        d: Math.floor(seconds / 86400),
+        h: Math.floor(seconds / 3600) % 24,
+        m: Math.floor(seconds / 60) % 60,
+      })
 })
-
-const loadChartOptions = computed(() =>
-  buildLoadChartOptions(labels.value, load1.value, load5.value, load15.value, chartTheme.value, {
-    load1: t('app.systemMonitor.charts.series.load1'),
-    load5: t('app.systemMonitor.charts.series.load5'),
-    load15: t('app.systemMonitor.charts.series.load15'),
-  }),
-)
-const cpuChartOptions = computed(() =>
-  buildCpuChartOptions(
-    labels.value,
-    cpu.value,
-    chartTheme.value,
-    t('app.systemMonitor.charts.series.cpu'),
+const cores = computed(() =>
+  Object.entries(current.value?.cores ?? {}).sort(
+    ([a], [b]) => Number(a.slice(3)) - Number(b.slice(3)),
   ),
 )
-const memoryChartOptions = computed(() =>
-  buildMemoryChartOptions(
-    labels.value,
-    memory.value,
-    chartTheme.value,
-    t(
-      memoryType.value === 'swap'
-        ? 'app.systemMonitor.charts.series.swap'
-        : 'app.systemMonitor.charts.series.memory',
-    ),
-  ),
-)
-const diskIoChartOptions = computed(() =>
-  buildDiskIoChartOptions(
-    labels.value,
-    diskRead.value,
-    diskWrite.value,
-    diskScale.value,
-    chartTheme.value,
-    {
-      read: t('app.systemMonitor.charts.series.read'),
-      write: t('app.systemMonitor.charts.series.write'),
-    },
-  ),
-)
-const networkChartOptions = computed(() =>
-  buildNetworkChartOptions(
-    labels.value,
-    netRx.value,
-    netTx.value,
-    netScale.value,
-    chartTheme.value,
-    {
-      rx: t('app.systemMonitor.charts.series.rx'),
-      tx: t('app.systemMonitor.charts.series.tx'),
-    },
-  ),
-)
-
-const activeChartOptions = computed(
-  () =>
-    ({
-      load: loadChartOptions,
-      cpu: cpuChartOptions,
-      memory: memoryChartOptions,
-      diskIo: diskIoChartOptions,
-      network: networkChartOptions,
-    })[activeGroup.value].value,
-)
-
-watch(
-  busy,
-  (isBusy) => {
-    if (!props.windowId) return
-    windowStore.updateWindowRuntimeState(props.windowId, {
-      busy: isBusy,
-      allowsNodeSwitch: true,
-      blockLevel: 'open',
-      blockReason: t('app.systemMonitor.guardOpen'),
-    })
-  },
-  { immediate: true },
+const load = computed(() => current.value?.load.map((n) => fmt(n, 'number')).join(' / ') ?? '—')
+const memory = computed(() => current.value?.memory)
+const segments = computed(() => {
+  const m = memory.value
+  if (!m?.totalBytes) return []
+  const fields = [
+    ['other', m.otherUsedBytes, theme.value.primary],
+    ['buffers', m.buffersBytes, theme.value.warning],
+    ['cached', m.cachedBytes, theme.value.success],
+    ['free', m.freeBytes, theme.value.pieTrack],
+  ] as const
+  if (fields.some(([, value]) => value == null)) return []
+  return fields.map(([key, value, color]) => ({
+    name: label(key),
+    value: fmt(value, 'bytes'),
+    color,
+    width: (value! / m.totalBytes!) * 100 + '%',
+  }))
+})
+/** 详情区的数字与曲线使用相同的资源范围。 */
+const facts = computed<[string, string][]>(() => {
+  const frame = current.value
+  if (!frame) return []
+  const m = frame.memory
+  switch (active.value) {
+    case 'overview':
+      return [
+        [label('load') + ' · ' + label('loadHint'), load.value],
+        [label('cores'), String(cores.value.length || '—')],
+        [label('uptime'), uptime.value],
+      ]
+    case 'cpu':
+      return [
+        [label('user'), fmt(frame.cpu.userPercent)],
+        [label('system'), fmt(frame.cpu.systemPercent)],
+        [label('wait'), fmt(frame.cpu.ioWaitPercent)],
+        [label('cores'), String(cores.value.length || '—')],
+        [label('load') + ' · ' + label('loadHint'), load.value],
+      ]
+    case 'memory':
+      return swap.value
+        ? [
+            [label('total'), fmt(m.swapTotalBytes, 'bytes')],
+            [label('used'), fmt(m.swapUsedBytes, 'bytes')],
+            [label('free'), fmt(m.swapFreeBytes, 'bytes')],
+          ]
+        : [
+            [label('total'), fmt(m.totalBytes, 'bytes')],
+            [label('used'), fmt(m.usedBytes, 'bytes')],
+            [label('available'), fmt(m.availableBytes, 'bytes')],
+            [label('swap'), fmt(m.swapUsedBytes, 'bytes')],
+          ]
+    case 'diskIo':
+      return [['IOPS', fmt(aggregate(frame.disks, 'iops', device.value), 'number')]]
+    case 'network':
+      return [
+        [label('rxTotal'), fmt(aggregate(frame.interfaces, 'inputBytes', device.value), 'bytes')],
+        [label('txTotal'), fmt(aggregate(frame.interfaces, 'outputBytes', device.value), 'bytes')],
+      ]
+  }
+  return []
+})
+const isIo = computed(() => active.value === 'diskIo' || active.value === 'network')
+const missing = computed(() =>
+  charts.value.some((chart) => chart.traces.some((trace) => trace.values.at(-1) == null)),
 )
 </script>
 
 <template>
-  <div class="system-monitor" data-page="system-monitoring" data-ui="monitoring-workspace">
-    <div class="toolbar" data-ui="toolbar" data-slot="toolbar">
-      <VeyTabs v-model="activeGroup" :tabs="tabs" class="monitor-tabs" data-ui="monitoring-tabs" />
-      <VeySelect
-        id="system-monitoring-range"
-        v-model="timeRange"
-        class="range-select"
-        name="systemMonitoringRange"
-        :aria-label="t('app.systemMonitor.timeRange')"
-        :options="rangeOptions"
-      />
-      <VeyButton
-        type="secondary"
-        :disabled="!settings"
-        data-ui="monitoring-settings-button"
-        @click="settingsOpen = true"
-        >{{ t('app.systemMonitor.settings.title') }}</VeyButton
+  <div data-page="system-monitor" class="monitor">
+    <nav data-ui="resource-navigation" :aria-label="label('appName')">
+      <button
+        type="button"
+        data-ui="monitor-overview"
+        :aria-pressed="active === 'overview'"
+        @click="active = 'overview'"
       >
-    </div>
-
-    <SystemMonitoringSettings
-      v-if="settingsOpen && settings"
-      :node-id="nodeId"
-      :settings="settings"
-      @close="settingsOpen = false"
-      @saved="settingsSaved"
-      @cleared="resetHistory"
-    />
-
-    <VeyAlert
-      v-if="seriesState.warning"
-      type="warning"
-      :title="seriesState.warning"
-      show-icon
-      data-ui="refresh-warning"
-    />
-    <VeyAlert
-      v-if="seriesState.error"
-      type="error"
-      :title="seriesState.error"
-      show-icon
-      data-ui="load-error"
-    />
-    <VeyAlert
-      v-if="collectionNotice"
-      type="warning"
-      :title="collectionNotice"
-      show-icon
-      data-ui="collection-notice"
-    />
-
-    <div
-      v-if="activeGroup === 'memory' && hasSwap"
-      class="memory-controls"
-      data-ui="memory-controls"
-    >
-      <VeySelect
-        v-model="memoryType"
-        class="memory-type-select"
-        name="systemMonitoringMemoryType"
-        :aria-label="t('app.systemMonitor.memoryType')"
-        :options="memoryOptions"
-        data-ui="memory-type-select"
-      />
-    </div>
-    <div
-      class="content"
-      data-slot="content"
-      data-ui="monitoring-panel"
-      role="tabpanel"
-      :aria-label="t(`app.systemMonitor.tabs.${activeGroup}`)"
-      :data-group="activeGroup"
-    >
-      <div
-        v-if="awaitingSeriesWithoutChart"
-        class="series-loading-placeholder"
-        aria-busy="true"
-        data-ui="history-loading"
+        <span class="overview-icon" aria-hidden="true"><i v-for="n in 4" :key="n" /></span
+        >{{ label('overview') }}
+      </button>
+      <button
+        v-for="item in navigation"
+        :key="item.key"
+        type="button"
+        data-ui="monitor-resource"
+        :data-resource="item.key"
+        :aria-pressed="active === item.key"
+        @click="active = item.key"
       >
-        <VeyLoading
-          v-if="showSeriesLoading"
-          :loading="true"
-          :text="t('app.systemMonitor.loading')"
-        />
-      </div>
-      <VeyEmpty
-        v-else-if="series && !hasSeriesData"
-        class="history-empty"
-        :description="emptyDescription"
-        data-ui="history-empty"
-      />
-      <MonitorChartPanel
-        v-else-if="hasSeriesData"
-        :key="`${activeGroup}-${activeGroup === 'memory' ? memoryType : ''}`"
-        :title="
-          t(
-            activeGroup === 'memory' && memoryType === 'swap'
-              ? 'app.systemMonitor.charts.swap'
-              : `app.systemMonitor.charts.${activeGroup}`,
-          )
-        "
-        :options="activeChartOptions"
-        :data-group="activeGroup"
-        data-slot="active-chart"
-      />
+        <strong>{{ label(item.key) }}</strong>
+        <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
+          <path
+            v-for="trace in item.summary"
+            :key="trace.name"
+            :d="trace.path"
+            :stroke="trace.color"
+            fill="none"
+            stroke-width="1.6"
+            vector-effect="non-scaling-stroke"
+          />
+        </svg>
+        <span v-for="trace in item.summary" :key="trace.name" class="readout"
+          ><i :style="{ background: trace.color }" />{{ item.percent ? '' : trace.name }}
+          {{ trace.value }}</span
+        >
+      </button>
+    </nav>
+    <div class="workspace">
+      <header data-ui="monitor-header">
+        <h2>{{ label(active) }}</h2>
+        <span class="node" :title="nodeName">{{ nodeName }}</span>
+        <span role="status" :data-status="status"><i />{{ label(status) }}</span>
+        <VeyButton
+          v-if="active === 'cpu' || active === 'memory' || active === 'network'"
+          data-ui="monitor-inspect"
+          @click="inspect"
+          >{{ label(active + 'Action') }}</VeyButton
+        >
+      </header>
+      <main :class="{ detail: active !== 'overview' }" data-ui="monitor-content">
+        <div class="tools">
+          <span>{{ label('session') }}</span>
+          <time
+            v-if="current"
+            data-ui="monitor-sampled-at"
+            :datetime="new Date(current.sampledAt).toISOString()"
+            >{{ new Date(current.sampledAt).toLocaleTimeString([], { hour12: false }) }}</time
+          >
+          <span v-if="status === 'live' && missing" data-ui="missing-sample">{{
+            label(samples.at(-1)?.gap ? 'waiting' : 'unavailable')
+          }}</span>
+          <span
+            v-if="active === 'cpu' && current?.cpuModel"
+            class="cpu-model"
+            data-ui="cpu-model"
+            :title="current.cpuModel"
+            >{{ current.cpuModel }}</span
+          >
+          <VeySelect
+            v-if="isIo"
+            v-model="device"
+            class="picker"
+            data-ui="monitor-device"
+            :aria-label="label(active === 'diskIo' ? 'selectDisk' : 'selectInterface')"
+            :options="deviceOptions"
+          />
+          <VeySelect
+            v-if="active === 'memory' && hasSwap"
+            v-model="memoryType"
+            class="picker"
+            data-ui="monitor-memory"
+            :aria-label="label('memory')"
+            :options="[
+              { value: 'physical', label: label('memory') },
+              { value: 'swap', label: label('swap') },
+            ]"
+          />
+        </div>
+        <div ref="chartArea" class="charts" data-ui="resource-charts">
+          <MonitorChartPanel
+            v-for="chart in charts"
+            :key="showCores ? 'cores' : chart.key"
+            :data-resource="chart.key"
+            :title="
+              active === 'cpu'
+                ? label('cpuUsage')
+                : label(chart.key === 'memory' && swap ? 'swap' : chart.key)
+            "
+            :options="chart.options"
+          >
+            <template #default>
+              <div class="values">
+                <span v-for="trace in chart.summary" :key="trace.name" class="readout"
+                  ><i :style="{ background: trace.color }" />{{ chart.percent ? '' : trace.name }}
+                  <b>{{ trace.value }}</b></span
+                >
+              </div>
+              <div
+                v-if="active === 'cpu'"
+                class="cpu-mode"
+                role="group"
+                :aria-label="label('cpuUsage')"
+                data-ui="cpu-mode"
+              >
+                <button
+                  type="button"
+                  data-ui="cpu-overall"
+                  :aria-pressed="cpuMode === 'overall'"
+                  @click="selectCpuMode('overall')"
+                >
+                  {{ label('overall') }}
+                </button>
+                <button
+                  type="button"
+                  data-ui="cpu-logical"
+                  :aria-pressed="showCores"
+                  @click="selectCpuMode('cores')"
+                >
+                  {{ label('cores') }}
+                </button>
+              </div>
+            </template>
+            <template v-if="showCores" #body>
+              <CpuCoreGrid v-if="cores.length" :cores="cores" :samples="samples" />
+              <span v-else data-ui="cpu-empty">{{
+                label(current ? 'unavailable' : 'waiting')
+              }}</span>
+            </template>
+          </MonitorChartPanel>
+        </div>
+        <dl class="facts" data-ui="monitor-facts">
+          <div v-for="[name, value] in facts" :key="name">
+            <dt>{{ name }}</dt>
+            <dd>{{ value }}</dd>
+          </div>
+        </dl>
+        <section
+          v-if="active === 'memory' && !swap && segments.length"
+          data-ui="memory-composition"
+        >
+          <h3>{{ label('composition') }}</h3>
+          <div class="bar">
+            <div
+              v-for="segment in segments"
+              :key="segment.name"
+              :style="{ width: segment.width, background: segment.color }"
+            />
+          </div>
+          <div class="values">
+            <span class="readout" v-for="segment in segments" :key="segment.name"
+              ><i :style="{ background: segment.color }" />{{ segment.name }}
+              {{ segment.value }}</span
+            >
+          </div>
+        </section>
+        <section v-if="isIo" data-ui="device-list">
+          <h3>{{ label(active === 'diskIo' ? 'selectDisk' : 'selectInterface') }}</h3>
+          <span v-if="!devices.length">{{ label('noDevice') }}</span>
+          <div class="devices">
+            <button
+              type="button"
+              v-for="item in devices"
+              :key="item.name"
+              :aria-pressed="device === item.name"
+              @click="device = device === item.name ? '' : item.name"
+            >
+              <strong>{{ item.name }}</strong
+              ><span
+                >{{ label(active === 'diskIo' ? 'read' : 'receive') }}
+                {{ fmt(item.inputPerSecond, 'rate') }}</span
+              ><span
+                >{{ label(active === 'diskIo' ? 'write' : 'send') }}
+                {{ fmt(item.outputPerSecond, 'rate') }}</span
+              >
+            </button>
+          </div>
+          <p>
+            {{ label('included') }} ·
+            {{
+              devices
+                .filter((d) => d.included)
+                .map((d) => d.name)
+                .join(', ') || '—'
+            }}
+          </p>
+        </section>
+      </main>
     </div>
-    <MonitorCurrentValues
-      :group="activeGroup"
-      :snapshot="current"
-      :memory-type="memoryType"
-      :loading="currentLoading"
-      :error="currentError"
-      :stale="currentStale"
-    />
   </div>
 </template>
-
 <style scoped>
-.system-monitor {
+.monitor {
+  display: flex;
   height: 100%;
   min-height: 0;
-  padding: var(--vdl-space-3);
-  box-sizing: border-box;
+  container-type: inline-size;
+  background: var(--vdl-bg-panel);
+  color: var(--vdl-text-primary);
+  font-size: var(--vdl-font-body-sm);
+  font-variant-numeric: tabular-nums;
+}
+nav {
+  flex: 0 0 180px;
+  overflow: auto;
+  padding: 10px;
+  border-right: 1px solid var(--vdl-border-default);
+  background: var(--vdl-bg-sunken);
+}
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--vdl-radius-md);
+}
+nav button {
+  width: 100%;
   display: flex;
   flex-direction: column;
-  gap: var(--vdl-space-3);
-  overflow: hidden;
-  background: var(--vdl-bg-canvas);
+  gap: 5px;
+  padding: 10px 12px;
+  margin-bottom: 4px;
 }
-
-.toolbar {
+button:hover {
+  background: var(--vdl-bg-card);
+  border-color: var(--vdl-border-default);
+}
+button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--vdl-primary) 10%, transparent);
+  border-color: color-mix(in srgb, var(--vdl-primary) 36%, transparent);
+}
+button:focus-visible {
+  outline: 2px solid var(--vdl-primary);
+}
+nav button:first-child {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+}
+.overview-icon {
+  display: grid;
+  grid-template-columns: repeat(2, 6px);
+  gap: 2px;
+}
+.overview-icon i {
+  height: 6px;
+  border-radius: 1px;
+  background: var(--vdl-primary);
+}
+svg {
+  width: 100%;
+  height: 32px;
+}
+.readout,
+.values,
+header,
+.tools,
+[role='status'] {
   display: flex;
   align-items: center;
-  flex-shrink: 0;
-  gap: var(--vdl-space-3);
-  min-width: 0;
+  gap: 6px;
 }
-
-.monitor-tabs {
+.readout {
+  white-space: nowrap;
+  font-size: var(--vdl-font-caption);
+  color: var(--vdl-text-secondary);
+}
+.readout i,
+[role='status'] i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.workspace {
   flex: 1;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-.monitor-tabs :deep(.vl-tabs-nav) {
-  width: max-content;
-  min-width: 100%;
-  gap: var(--vdl-space-2);
-}
-
-.monitor-tabs :deep(.vl-tabs-item) {
-  flex-shrink: 0;
-}
-
-.range-select {
-  width: 130px;
-  flex: 0 0 130px;
-}
-
-.memory-controls {
   display: flex;
-  justify-content: flex-end;
-  flex-shrink: 0;
+  flex-direction: column;
 }
-
-.memory-type-select {
-  width: 166px;
-  flex: 0 0 166px;
+header {
+  padding: 10px 16px;
+  min-height: 52px;
+  gap: 14px;
+  border-bottom: 1px solid var(--vdl-border-default);
+  flex-wrap: wrap;
 }
-
-.content {
-  position: relative;
+h2,
+h3,
+p,
+dl,
+dd {
+  margin: 0;
+}
+h2 {
+  font-size: 16px;
+}
+h3 {
+  font-size: var(--vdl-font-body);
+  margin-bottom: 12px;
+}
+.node {
   flex: 1;
-  min-height: 0;
+  min-width: 3em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node,
+.tools,
+dt,
+section span,
+p {
+  color: var(--vdl-text-secondary);
+}
+[role='status'] {
+  color: var(--vdl-warning);
+}
+[data-status='live'] {
+  color: var(--vdl-success);
+}
+main {
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  flex: 1;
+}
+.tools {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.picker {
+  width: 190px;
+  margin-left: auto;
+}
+.charts {
+  min-height: 340px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(164px, 1fr));
+  flex: 1;
+  gap: 12px;
+}
+.detail .charts {
+  min-height: 220px;
+  display: flex;
+  flex: 1 0 220px;
+}
+.values {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.values b {
+  font-size: var(--vdl-font-body);
+  color: var(--vdl-text-primary);
+}
+.facts {
+  display: flex;
+  gap: 14px 26px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--vdl-border-default);
+}
+dd {
+  font-size: 16px;
+  font-weight: 600;
+  margin-top: 5px;
+}
+section {
+  padding-top: 8px;
+}
+.cpu-model {
+  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
+  text-align: right;
+  color: var(--vdl-text-primary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.cpu-mode {
+  display: flex;
+  padding: 2px;
+  margin-left: auto;
+  background: var(--vdl-bg-sunken);
+  border: 1px solid var(--vdl-border-default);
+  border-radius: var(--vdl-radius-md);
+}
+.cpu-mode button {
+  font-size: var(--vdl-font-body-sm);
+  padding: 4px 10px;
+  color: var(--vdl-text-secondary);
+  border-radius: var(--vdl-radius-sm);
+}
+.cpu-mode button[aria-pressed='true'] {
+  color: var(--vdl-primary);
+  font-weight: 600;
+}
+.bar {
   display: flex;
   overflow: hidden;
+  height: 18px;
+  border-radius: var(--vdl-radius-sm);
+  margin-bottom: 10px;
 }
-
-.history-empty {
-  flex: 1;
-  min-width: 0;
+.devices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 8px;
 }
-
-.series-loading-placeholder {
-  flex: 1;
-  min-height: 0;
-  display: flex;
+.devices button {
+  display: grid;
+  gap: 5px;
+  padding: 10px;
+  border-color: var(--vdl-border-default);
+  overflow-wrap: anywhere;
 }
-
-.series-loading-placeholder > :deep(*) {
-  width: 100%;
+p {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
 }
-
-@media (max-width: 640px) {
-  .toolbar {
-    gap: var(--vdl-space-2);
+@container (max-width:900px) {
+  nav {
+    flex-basis: 155px;
+    padding: 6px;
   }
-
-  .range-select {
-    width: 120px;
-    flex-basis: 120px;
+  nav button {
+    padding: 8px;
+  }
+  main {
+    padding: 10px;
+  }
+  .charts {
+    gap: 8px;
+  }
+}
+@container (max-width:760px) {
+  .charts {
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(4, 200px);
+    min-height: 824px;
   }
 }
 </style>

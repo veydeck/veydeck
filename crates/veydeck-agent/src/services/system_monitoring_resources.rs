@@ -1,16 +1,12 @@
-//! Linux CPU 时间差值与内存结构采集；同一采样结果供历史与实时展示使用。
+//! Linux CPU 时间差值与内存结构采集。
 
 use veydeck_contracts::monitoring::{CurrentCpuMetrics, CurrentMemoryMetrics};
 
-/// 读取聚合 CPU 的前八个时间计数，guest 已包含在 user 中，不重复求和。
-pub fn read_cpu_times() -> Option<[u64; 8]> {
-    parse_cpu_times(&std::fs::read_to_string("/proc/stat").ok()?)
-}
-
-/// 解析聚合 CPU 行，不使用单核行。
-fn parse_cpu_times(content: &str) -> Option<[u64; 8]> {
+/// 解析聚合 CPU 或单核行，guest 已包含在 user 内。
+pub fn parse_cpu_times(content: &str) -> Option<[u64; 8]> {
     let mut fields = content.lines().next()?.split_whitespace();
-    if fields.next()? != "cpu" {
+    let name = fields.next()?;
+    if name != "cpu" && name.strip_prefix("cpu")?.parse::<usize>().is_err() {
         return None;
     }
     let mut times = [0; 8];
@@ -128,7 +124,11 @@ mod tests {
         assert_eq!(metrics.user_percent, Some(30.0));
         assert_eq!(metrics.system_percent, Some(15.0));
         assert_eq!(metrics.io_wait_percent, Some(10.0));
-        assert!(parse_cpu_times("cpu0 1 2 3 4 5 6 7 8").is_none());
+        assert_eq!(
+            parse_cpu_times("cpu0 1 2 3 4 5 6 7 8"),
+            Some([1, 2, 3, 4, 5, 6, 7, 8])
+        );
+        assert!(parse_cpu_times("cpuX 1 2 3 4 5 6 7 8").is_none());
         assert!(parse_cpu_times("cpu 1 2 invalid").is_none());
     }
 

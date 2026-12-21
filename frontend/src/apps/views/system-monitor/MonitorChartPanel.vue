@@ -39,8 +39,11 @@ defineExpose({ instance })
 
 <template>
   <div class="monitor-chart-panel" data-ui="chart-panel">
-    <h3 class="chart-title" data-slot="chart-title">{{ title }}</h3>
-    <div ref="chartRef" class="chart-body" data-slot="chart-canvas"></div>
+    <div class="chart-heading">
+      <h3 class="chart-title" data-slot="chart-title">{{ title }}</h3>
+      <slot />
+    </div>
+    <slot name="body"><div ref="chartRef" class="chart-body" data-slot="chart-canvas"></div></slot>
   </div>
 </template>
 
@@ -57,6 +60,13 @@ defineExpose({ instance })
   background: var(--vdl-bg-card);
 }
 
+.chart-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .chart-title {
   margin: 0 0 var(--vdl-space-2);
   font-size: var(--vdl-font-body-sm);
@@ -65,8 +75,16 @@ defineExpose({ instance })
 }
 
 .chart-body {
+  contain: size;
   width: 100%;
   flex: 1;
-  min-height: 180px;
+  min-height: 80px;
+}
+.monitor-chart-panel[data-resource='cpu'] .chart-heading:has([data-ui='cpu-mode']) {
+  justify-content: flex-start;
+  margin-bottom: var(--vdl-space-2);
+}
+.chart-heading:has([data-ui='cpu-mode']) .chart-title {
+  margin: 0;
 }
 </style>

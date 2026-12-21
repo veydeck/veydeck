@@ -84,8 +84,6 @@ pub async fn create_router() -> Result<(
     let pool = db::establish_connection().await?;
     let pool_for_shutdown = pool.clone();
     tracing::info!("Database connection pool established successfully.");
-    let system_monitoring =
-        Arc::new(monitoring_service::SystemMonitoringRuntime::load(&pool).await?);
     let process_manager = Arc::new(crate::services::process_manager::ProcessManagerRuntime::new());
     let controller_runtime =
         Arc::new(crate::services::controller_runtime::ControllerRuntime::new());
@@ -103,7 +101,7 @@ pub async fn create_router() -> Result<(
         server_name: "Veydeck".to_string(),
         docker: tokio::sync::RwLock::new(docker),
         docker_status: tokio::sync::RwLock::new(docker_status),
-        system_monitoring: Arc::clone(&system_monitoring),
+        system_monitoring: Arc::new(monitoring_service::SystemMonitoringRuntime::default()),
         process_manager: Arc::clone(&process_manager),
         controller_runtime: Arc::clone(&controller_runtime),
         metadata_db: pool,
@@ -115,7 +113,6 @@ pub async fn create_router() -> Result<(
     crate::services::database_maintenance::spawn_worker(app_state.metadata_db.clone());
     docker_project_tasks::spawn_retention_worker(app_state.metadata_db.clone());
     crate::services::file_transfers::spawn_retention_worker(app_state.metadata_db.clone());
-    monitoring_service::spawn_sampler(app_state.metadata_db.clone(), system_monitoring);
     process_manager
         .refresh_process_snapshot(&app_state)
         .await

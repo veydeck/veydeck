@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn semantic_system_monitoring_cannot_bypass_master_gateway() {
-        assert!(ensure_proxy_path_allowed("/api/v1/agent/system-monitoring/settings").is_err());
+        assert!(ensure_proxy_path_allowed("/api/v1/agent/system-monitoring/ws").is_err());
         assert!(ensure_proxy_path_allowed("/api/v1/agent/system/about").is_ok());
         assert!(ensure_proxy_path_allowed("/api/v1/agent/firewall/rules/list").is_err());
     }

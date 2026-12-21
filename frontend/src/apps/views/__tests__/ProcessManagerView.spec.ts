@@ -325,4 +325,27 @@ describe('ProcessManagerView', () => {
     expect(wrapper.text()).toContain('部分网络连接来源暂不可用')
     wrapper.unmount()
   })
+  it('已打开窗口响应监控的 CPU、内存和网络导航，拒绝其他节点载荷', async () => {
+    const wrapper = mount(ProcessManagerView, {
+      props: { payload: { nodeId: 'node-a', monitorTarget: 'cpu' } },
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+    })
+    await flushPromises()
+    expect(api.listProcesses.mock.calls.at(-1)?.[0]).toMatchObject({
+      sortBy: 'cpuPercent',
+      sortOrder: 'desc',
+    })
+    await wrapper.setProps({ payload: { nodeId: 'node-a', monitorTarget: 'memory' } })
+    await flushPromises()
+    expect(api.listProcesses.mock.calls.at(-1)?.[0]).toMatchObject({
+      sortBy: 'memoryPercent',
+      sortOrder: 'desc',
+    })
+    await wrapper.setProps({ payload: { nodeId: 'node-b', monitorTarget: 'network' } })
+    expect(api.listNetworkConnections).not.toHaveBeenCalled()
+    await wrapper.setProps({ payload: { nodeId: 'node-a', monitorTarget: 'network' } })
+    await flushPromises()
+    expect(api.listNetworkConnections).toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

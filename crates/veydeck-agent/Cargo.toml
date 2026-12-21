@@ -54,3 +54,6 @@ shadow-rs = { workspace = true, features = ["metadata"] }
 [build-dependencies]
 anyhow = { workspace = true }
 shadow-rs = { workspace = true }
+
+[dev-dependencies]
+reqwest-websocket = { workspace = true }

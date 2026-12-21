@@ -19,11 +19,6 @@ vi.mock('@/stores/window-manager', () => ({
   useWindowManagerStore: () => ({ openWindow: vi.fn(), openWindowWithPayload: mocks.openSuite }),
 }))
 vi.mock('@/api/modules/fs', () => ({ fsApi: { forNode: mocks.forNode } }))
-vi.mock('@/api/modules/systemMonitoring', () => ({
-  systemMonitoringApi: {
-    fetchCleanupTasks: vi.fn().mockResolvedValue({ success: true, data: [] }),
-  },
-}))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ nodes: mocks.nodes }) }))
 vi.mock('@/stores/toast', () => ({
   useToastStore: () => ({ info: mocks.info, error: mocks.error }),

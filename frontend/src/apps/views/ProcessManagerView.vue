@@ -144,6 +144,31 @@ watch(
   { immediate: true },
 )
 
+/** 从监控窗口再次导航时也应用本次诊断目标，避免旧筛选隐藏高占用进程。 */
+watch(
+  () => props.payload,
+  (payload) => {
+    if (payload?.nodeId !== targetNodeId) return
+    const target = payload.monitorTarget
+    if (target === 'network') {
+      networkKeyword.value = ''
+      networkState.value = 'ALL'
+      Object.assign(processManager.networkQuery, { page: 1, query: undefined, state: undefined })
+      activeTab.value = 'network'
+    } else if (target === 'cpu' || target === 'memory') {
+      processStatus.value = 'ALL'
+      Object.assign(processManager.processQuery, {
+        page: 1,
+        status: undefined,
+        sortBy: target === 'cpu' ? 'cpuPercent' : 'memoryPercent',
+        sortOrder: 'desc',
+      })
+      activeTab.value = 'process'
+    }
+  },
+  { immediate: true },
+)
+
 const networkStateOptions = computed(() => [
   'ALL',
   ...Object.keys(processManager.networkPage.value?.byState ?? {}).sort(),
