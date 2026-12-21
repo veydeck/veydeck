@@ -1,0 +1,3 @@
+cookieSecure = true
+agentBinary = "/usr/local/bin/veydeck-agent"
+veydeckctlPath = "/usr/local/bin/veydeckctl"

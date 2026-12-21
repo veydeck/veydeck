@@ -92,8 +92,9 @@ fn default_download_cache_dir() -> String {
 
 /// Veydeck 服务的运行配置（从文件或默认值加载）。
 #[derive(Debug, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VeydeckConfig {
+    #[serde(default = "default_true")]
     pub cookie_secure: bool,
     #[serde(default)]
     pub agent_version_compatibility: AgentVersionCompatibilityConfig,
@@ -108,7 +109,7 @@ pub struct VeydeckConfig {
 impl Default for VeydeckConfig {
     fn default() -> Self {
         Self {
-            cookie_secure: false,
+            cookie_secure: true,
             agent_version_compatibility: AgentVersionCompatibilityConfig::default(),
             upgrade: UpgradeConfig::default(),
             agent_binary: default_agent_binary(),
@@ -119,7 +120,7 @@ impl Default for VeydeckConfig {
 
 /// 在线升级配置。
 #[derive(Debug, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpgradeConfig {
     #[serde(default = "default_release_repository")]
     pub release_repository: String,
@@ -151,7 +152,7 @@ impl Default for UpgradeConfig {
 
 /// Agent 与主控的 SemVer 兼容策略配置。
 #[derive(Debug, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentVersionCompatibilityConfig {
     #[serde(default = "default_runtime_protocol_version")]
     pub runtime_protocol_version: String,
@@ -195,20 +196,53 @@ fn default_min_supported_agent_version() -> String {
 
 static CONFIG: OnceLock<VeydeckConfig> = OnceLock::new();
 
-/// 读取配置并初始化全局缓存。
-pub fn init() {
-    let config = load_config().unwrap_or_default();
-    let _ = CONFIG.set(config);
+/// 在启动服务前验证整份配置，禁止用默认值掩盖读取或解析失败。
+pub fn init() -> anyhow::Result<()> {
+    let config = load_config(&config_path())?;
+    CONFIG
+        .set(config)
+        .map_err(|_| anyhow::anyhow!("Master configuration already initialized"))
 }
 
-/// 返回全局配置实例，必要时使用默认值。
+/// 返回全局配置实例，未执行启动流程的测试使用默认配置。
 pub fn get() -> &'static VeydeckConfig {
     CONFIG.get_or_init(VeydeckConfig::default)
 }
 
-fn load_config() -> Option<VeydeckConfig> {
-    let raw = fs::read_to_string(config_path()).ok()?;
-    toml::from_str(&raw).ok()
+/// 仅文件缺失时使用默认值。解析器的原始错误可能包含密钥，仅报告位置。
+fn load_config(path: &Path) -> anyhow::Result<VeydeckConfig> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            tracing::warn!(
+                "Master configuration missing at {}, using defaults",
+                path.display()
+            );
+            return Ok(VeydeckConfig::default());
+        }
+        Err(err) => anyhow::bail!(
+            "Cannot read Master configuration at {}: {err}",
+            path.display()
+        ),
+    };
+    toml::from_str(&raw).map_err(|err: toml::de::Error| {
+        let line = err.span().map_or(1, |span| {
+            raw.as_bytes()[..span.start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1
+        });
+        let reason = if err.message().starts_with("unknown field") {
+            "unknown field"
+        } else {
+            "invalid TOML or field value"
+        };
+        anyhow::anyhow!(
+            "Invalid Master configuration at {} line {line}: {reason}",
+            path.display()
+        )
+    })
 }
 
 fn dev_base_dir() -> PathBuf {
@@ -270,5 +304,63 @@ pub fn certs_dir() -> PathBuf {
         dev_base_dir().join("config").join("certs")
     } else {
         production_home().join("config").join("certs")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 安装包直接复制此模板，校验显式字段及生产路径，防止模板与主控漂移。
+    #[test]
+    fn installer_template_matches_master_config() {
+        let template = include_str!("../../../deploy/templates/veydeck.toml");
+        let config: VeydeckConfig = toml::from_str(template).unwrap();
+        assert!(config.cookie_secure);
+        assert_eq!(config.agent_binary, DEFAULT_AGENT_BINARY);
+        assert_eq!(config.veydeckctl_path, DEFAULT_VEYDECKCTL_PATH);
+    }
+
+    /// 省略安全选项不能丢失其他配置，显式关闭仍然生效。
+    #[test]
+    fn cookie_default_preserves_custom_settings() {
+        let raw = r#"agentBinary = "/custom/agent"
+veydeckctlPath = "/custom/ctl"
+[upgrade]
+releaseChannel = "preview"
+[agentVersionCompatibility]
+requireSemver = false"#;
+        for (prefix, expected) in [("", true), ("cookieSecure = false\n", false)] {
+            let config: VeydeckConfig = toml::from_str(&format!("{prefix}{raw}")).unwrap();
+            assert_eq!(config.cookie_secure, expected);
+            assert_eq!(config.agent_binary, "/custom/agent");
+            assert_eq!(config.veydeckctl_path, "/custom/ctl");
+            assert_eq!(config.upgrade.release_channel, "preview");
+            assert!(!config.agent_version_compatibility.require_semver);
+        }
+    }
+
+    /// 缺失、无法读取和内容无效应分别处理，错误信息不得包含配置值。
+    #[test]
+    fn only_absent_config_uses_defaults() {
+        let dir = env::temp_dir().join(format!("veydeck-config-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("veydeck.toml");
+        assert!(load_config(&path).unwrap().cookie_secure);
+        assert!(load_config(&dir).is_err());
+        for raw in [
+            "cookieSecure = 'private-value'",
+            "jwtSecret = 'private-value'",
+            "[upgrade]\nunknown = 'private-value'",
+            "[agentVersionCompatibility]\nunknown = 'private-value'",
+            "cookieSecure = true\ninvalid = [",
+        ] {
+            fs::write(&path, raw).unwrap();
+            let error = load_config(&path).unwrap_err().to_string();
+            assert!(error.contains("veydeck.toml line"));
+            assert!(!error.contains("private-value"));
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

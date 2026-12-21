@@ -76,13 +76,15 @@ async fn main() -> std::process::ExitCode {
     services::upgrades::initialize_controller_process_identity();
     load_env();
     let _log_guard = veydeck_api::logging::init("master");
-    config::init();
+    let args = Cli::parse();
+    if let Err(err) = config::init() {
+        tracing::error!("{err}");
+        return std::process::ExitCode::FAILURE;
+    }
     if default_provider().install_default().is_err() {
         tracing::error!("Failed to install TLS provider");
         return std::process::ExitCode::FAILURE;
     }
-
-    let args = Cli::parse();
 
     let (listen_host, listen_port, runtime_listen) = match args.command {
         Commands::InitRuntimeConfig {

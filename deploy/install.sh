@@ -497,6 +497,10 @@ if [[ -n "$VEYDECK_PUBLIC_HOST" ]]; then
 elif [[ "$installed" != "true" || "$VEYDECK_PUBLIC_HOST_FROM_ARG" == "true" ]]; then
   fail "default callback host cannot be empty"
 fi
+
+MASTER_CONFIG_TEMPLATE="$SCRIPT_DIR/templates/veydeck.toml"
+[[ -s "$MASTER_CONFIG_TEMPLATE" ]] || fail "missing configuration template: $MASTER_CONFIG_TEMPLATE"
+
 PRESERVE_EXISTING_SECURITY="false"
 if [[ -s "${VEYDECK_DB_DIR}/master.db" ]]; then
   PRESERVE_EXISTING_SECURITY="true"
@@ -688,14 +692,10 @@ if [[ -x "$SCRIPT_DIR/veydeckctl" ]]; then
   $PREFIX ln -sf /usr/local/bin/veydeckctl /usr/bin/veydeckctl
 fi
 
-if command -v openssl >/dev/null 2>&1; then
-  JWT_SECRET="$(openssl rand -hex 24)"
-else
-  JWT_SECRET="veydeck_dev_jwt_secret"
+if ! $PREFIX test -e "$VEYDECK_CONFIG_DIR/veydeck.toml"; then
+  log "write config: ${VEYDECK_CONFIG_DIR}/veydeck.toml"
+  $PREFIX install -m 0600 "$MASTER_CONFIG_TEMPLATE" "$VEYDECK_CONFIG_DIR/veydeck.toml"
 fi
-
-log "write config: ${VEYDECK_CONFIG_DIR}/veydeck.toml"
-write_file_if_missing "$VEYDECK_CONFIG_DIR/veydeck.toml" "jwtSecret = \"$JWT_SECRET\"\nagentBinary = \"/usr/local/bin/veydeck-agent\"\nveydeckctlPath = \"/usr/local/bin/veydeckctl\"\n"
 if [[ "$installed" != "true" || "$VEYDECK_HOST_FROM_ARG" == "true" || "$VEYDECK_PORT_FROM_ARG" == "true" || "$VEYDECK_PUBLIC_HOST_FROM_ARG" == "true" ]]; then
   log "init Veydeck listen config: ${VEYDECK_HOST}:${VEYDECK_PORT}"
   if [[ -n "$VEYDECK_PUBLIC_HOST" ]]; then
