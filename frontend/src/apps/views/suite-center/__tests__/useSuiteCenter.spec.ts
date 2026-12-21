@@ -37,6 +37,10 @@ const windowManager = vi.hoisted(() => ({
   closeWindowsBySuiteInstanceId: vi.fn(),
 }))
 
+const healthRequest = vi.hoisted(() => vi.fn())
+vi.mock('@/api/modules/docker', () => ({
+  dockerApi: { forNode: (node: string) => ({ suiteHealth: () => healthRequest(node) }) },
+}))
 vi.mock('@/api/modules/suites', () => ({ suitesApi: api }))
 vi.mock('@/stores/window-manager', () => ({ useWindowManagerStore: () => windowManager }))
 
@@ -44,9 +48,16 @@ const response = <T>(data: T) => ({ success: true, code: 200, message: '', data 
 const failedResponse = { success: false, code: 503, message: 'temporary', data: null }
 
 const suite = (suiteId: string, instanceCount = 0): SuiteCatalogItem => ({
+  composeProjectName: 'veydeck-example',
+  recommendedPackageId: `package-${suiteId}`,
+  hasUpdate: false,
   versions: [
     {
       packageId: `package-${suiteId}`,
+      installable: true,
+      prerelease: false,
+      nodeIds: [],
+      sizeBytes: 20,
       version: '1.0.0',
       name: suiteId,
       summary: '',
@@ -81,6 +92,7 @@ const instance = (suiteId: string, nodeId = 'local'): SuiteInstanceSummary => ({
 })
 
 const task = (taskId = 'task-1', finished = false): SuiteInstallTaskResponse => ({
+  autoEnable: true,
   packageId: 'package-suite-1',
   version: '1.0.0',
   checksum: 'checksum',
@@ -119,7 +131,7 @@ function mountHarness() {
       zh: {
         app: {
           suiteCenter: {
-            installOperationTitle: '安装 {suiteId}',
+            installOperationTitle: '安装 {name}',
             messages: {
               loadFailed: '加载失败',
               pollFailed: '轮询失败',
@@ -141,13 +153,117 @@ describe('useSuiteCenter', () => {
     vi.useFakeTimers()
     resetSuiteCenterRuntimeForTests()
     vi.clearAllMocks()
+    healthRequest.mockResolvedValue(response([]))
     localStorage.clear()
-    api.fetchSuites.mockResolvedValue(response<SuiteListResponse>({ catalog: [], instances: [] }))
+    api.fetchSuites.mockResolvedValue(
+      response<SuiteListResponse>({
+        testChannel: false,
+        hiddenPrereleaseSuites: 0,
+        hiddenPrereleases: 0,
+        catalog: [],
+        instances: [],
+      }),
+    )
     api.fetchInstallTasks.mockResolvedValue(response([]))
   })
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  /** 构造已启用、探针正在启动的实例，健康结果由各用例推进。 */
+  function startingSuite() {
+    api.fetchSuites.mockResolvedValue(
+      response({ catalog: [suite('web')], instances: [{ ...instance('web'), status: 'enabled' }] }),
+    )
+    const snapshot = {
+      instanceId: 'instance-web',
+      project: 'web',
+      expected: ['web'],
+      containers: [
+        { id: 'web', service: 'web', name: 'web', state: 'running', health: 'starting' },
+      ],
+    }
+    healthRequest.mockResolvedValue(response([snapshot]))
+    return snapshot
+  }
+
+  it('刷新结果未变也更新时间，失败后可重新读取', async () => {
+    startingSuite()
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    const previous = wrapper.vm.healthUpdatedAt
+    await vi.advanceTimersByTimeAsync(1200)
+    const request = wrapper.vm.refreshHealth()
+    expect(wrapper.vm.checkingHealth).toBe(true)
+    await request
+    expect(wrapper.vm.healthUpdatedAt).toBe(Number(previous) + 1200)
+    healthRequest.mockResolvedValueOnce({ success: false, message: '连接超时' })
+    await wrapper.vm.refreshHealth()
+    expect(wrapper.vm.healthError).toBe('连接超时')
+    expect(wrapper.vm.checkingHealth).toBe(false)
+    await wrapper.vm.refreshHealth()
+    expect(wrapper.vm.healthError).toBe('')
+    wrapper.unmount()
+  })
+
+  it('只轮询启动中的健康快照，探针稳定后停止，不重复加载目录', async () => {
+    const snapshot = startingSuite()
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    expect(healthRequest).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(healthRequest).toHaveBeenCalledTimes(1)
+    healthRequest.mockResolvedValue(
+      response([{ ...snapshot, containers: [{ ...snapshot.containers[0], health: 'healthy' }] }]),
+    )
+    await vi.advanceTimersByTimeAsync(1)
+    expect(wrapper.vm.health['instance-web']?.containers[0]?.health).toBe('healthy')
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(healthRequest).toHaveBeenCalledTimes(2)
+    expect(api.fetchSuites).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it.each(['unmount', 'node', 'library'])('启动轮询在 %s 后不再请求旧节点', async (action) => {
+    startingSuite()
+    const { wrapper, nodeStore } = mountHarness()
+    await flushPromises()
+    if (action === 'unmount') wrapper.unmount()
+    if (action === 'node') {
+      api.fetchSuites.mockResolvedValue(response({ catalog: [], instances: [] }))
+      nodeStore.currentNodeId = 'node-2'
+    }
+    if (action === 'library') wrapper.vm.libraryMode = true
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(healthRequest).toHaveBeenCalledTimes(1)
+    if (action !== 'unmount') wrapper.unmount()
+  })
+
+  it('切换节点后丢弃上一个节点的容器快照', async () => {
+    const late = deferred<unknown>()
+    healthRequest
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(
+        response([{ instanceId: 'instance-new', project: 'new', expected: [], containers: [] }]),
+      )
+    api.fetchSuites
+      .mockResolvedValueOnce(response({ catalog: [suite('old')], instances: [instance('old')] }))
+      .mockResolvedValueOnce(
+        response({ catalog: [suite('new')], instances: [instance('new', 'node-2')] }),
+      )
+    const { wrapper, nodeStore } = mountHarness()
+    await flushPromises()
+    nodeStore.currentNodeId = 'node-2'
+    await flushPromises()
+    late.resolve(
+      response([{ instanceId: 'instance-old', project: 'old', expected: [], containers: [] }]),
+    )
+    await flushPromises()
+    expect(healthRequest).toHaveBeenLastCalledWith('node-2')
+    expect(Object.keys(wrapper.vm.health)).toEqual(['instance-new'])
+    wrapper.unmount()
   })
 
   it('节点快速切换时旧响应不能覆盖当前节点', async () => {
@@ -160,9 +276,25 @@ describe('useSuiteCenter', () => {
     nodeStore.currentNodeId = 'node-2'
     await flushPromises()
 
-    nodeRequest.resolve(response({ catalog: [suite('node-suite')], instances: [] }))
+    nodeRequest.resolve(
+      response({
+        testChannel: false,
+        hiddenPrereleaseSuites: 0,
+        hiddenPrereleases: 0,
+        catalog: [suite('node-suite')],
+        instances: [],
+      }),
+    )
     await flushPromises()
-    localRequest.resolve(response({ catalog: [suite('local-suite')], instances: [] }))
+    localRequest.resolve(
+      response({
+        testChannel: false,
+        hiddenPrereleaseSuites: 0,
+        hiddenPrereleases: 0,
+        catalog: [suite('local-suite')],
+        instances: [],
+      }),
+    )
     await flushPromises()
 
     expect(wrapper.vm.catalog[0]?.suiteId).toBe('node-suite')
@@ -214,7 +346,13 @@ describe('useSuiteCenter', () => {
     expect(second.vm.refreshing).toBe(false)
 
     silentRefresh.resolve(
-      response({ catalog: [suite('suite-1')], instances: [instance('suite-1')] }),
+      response({
+        testChannel: false,
+        hiddenPrereleaseSuites: 0,
+        hiddenPrereleases: 0,
+        catalog: [suite('suite-1')],
+        instances: [instance('suite-1')],
+      }),
     )
     await flushPromises()
     expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('suite-install:task-1')
@@ -261,12 +399,21 @@ describe('useSuiteCenter', () => {
     api.fetchSuites
       .mockResolvedValueOnce(
         response<SuiteListResponse>({
+          testChannel: false,
+          hiddenPrereleaseSuites: 0,
+          hiddenPrereleases: 0,
           catalog: [installedSuite],
           instances: [installedInstance],
         }),
       )
       .mockResolvedValueOnce(
-        response<SuiteListResponse>({ catalog: [suite('suite-1')], instances: [] }),
+        response<SuiteListResponse>({
+          testChannel: false,
+          hiddenPrereleaseSuites: 0,
+          hiddenPrereleases: 0,
+          catalog: [suite('suite-1')],
+          instances: [],
+        }),
       )
     const uninstallRequest = deferred<ReturnType<typeof response<null>>>()
     api.uninstallInstance.mockImplementationOnce(() => uninstallRequest.promise)
@@ -290,6 +437,9 @@ describe('useSuiteCenter', () => {
     const installedInstance = instance('suite-1')
     api.fetchSuites.mockResolvedValueOnce(
       response<SuiteListResponse>({
+        testChannel: false,
+        hiddenPrereleaseSuites: 0,
+        hiddenPrereleases: 0,
         catalog: [installedSuite],
         instances: [installedInstance],
       }),
@@ -342,7 +492,7 @@ describe('useSuiteCenter', () => {
     expect(await wrapper.vm.installSuite(suite('suite-1'), 'foreign-package')).toBe(false)
     expect(api.installSuite).not.toHaveBeenCalled()
     expect(await wrapper.vm.installSuite(suite('suite-1'), 'package-suite-1', true)).toBe(true)
-    expect(api.installSuite).toHaveBeenCalledWith('suite-1', 'local', 'package-suite-1', true)
+    expect(api.installSuite).toHaveBeenCalledWith('suite-1', 'local', 'package-suite-1', true, true)
     wrapper.unmount()
   })
 })

@@ -1,8 +1,11 @@
 //! Docker Compose 套件运行接口：安装、启停、卸载与入口代理。
 
 use crate::api::docker::context::DockerOperationContext;
+pub(super) mod backups;
+pub(super) mod diagnostics;
 mod entry_tls;
 mod lifecycle;
+pub(super) mod upgrade;
 
 pub(crate) use lifecycle::reconcile_projects;
 use lifecycle::{apply_managed_suite, set_desired_state};
@@ -470,6 +473,35 @@ async fn install_suite_inner(
     payload: &SuiteInstallRequest,
     dir: &FsPath,
 ) -> ApiResult<()> {
+    let metadata = prepare_release(state, payload, dir).await?;
+    let dir_str = dir.to_string_lossy().to_string();
+    sqlx::query(
+        "INSERT INTO docker_compose_projects (\
+            name, compose_dir, management_kind, owner_name, \
+            config_revision, applied_revision\
+         ) VALUES (?1, ?2, 'suite', ?3, 1, 1)",
+    )
+    .bind(&payload.compose_project_name)
+    .bind(&dir_str)
+    .bind(&payload.suite_id)
+    .execute(&state.metadata_db)
+    .await?;
+
+    if metadata.managed() {
+        sqlx::query("INSERT INTO suite_lifecycle (project_name) VALUES (?)")
+            .bind(&payload.compose_project_name)
+            .execute(&state.metadata_db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 在独立目录完整生成程序、授权、入口证书和 Compose 文件，登记由调用者负责。
+async fn prepare_release(
+    state: &Arc<AppState>,
+    payload: &SuiteInstallRequest,
+    dir: &FsPath,
+) -> ApiResult<SuiteAgentMetadata> {
     ensure_install_not_canceled(&payload.instance_id)?;
     tokio::fs::create_dir_all(&dir).await?;
 
@@ -524,26 +556,7 @@ async fn install_suite_inner(
         .map_err(|err| ApiError::Internal(err.to_string()))?;
     tokio::fs::write(dir.join(SUITE_METADATA_FILE), metadata_text).await?;
 
-    let dir_str = dir.to_string_lossy().to_string();
-    sqlx::query(
-        "INSERT INTO docker_compose_projects (\
-            name, compose_dir, management_kind, owner_name, \
-            config_revision, applied_revision\
-         ) VALUES (?1, ?2, 'suite', ?3, 1, 1)",
-    )
-    .bind(&payload.compose_project_name)
-    .bind(&dir_str)
-    .bind(&payload.suite_id)
-    .execute(&state.metadata_db)
-    .await?;
-
-    if metadata.managed() {
-        sqlx::query("INSERT INTO suite_lifecycle (project_name) VALUES (?)")
-            .bind(&payload.compose_project_name)
-            .execute(&state.metadata_db)
-            .await?;
-    }
-    Ok(())
+    Ok(metadata)
 }
 
 /// 在安装关键步骤前检查取消状态，已取消时中止安装事务。

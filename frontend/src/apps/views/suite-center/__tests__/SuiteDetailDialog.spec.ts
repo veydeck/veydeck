@@ -17,6 +17,9 @@ const Dialog = defineComponent({
 function suite(): SuiteCatalogItem {
   return {
     suiteId: 'example',
+    composeProjectName: 'veydeck-example',
+    recommendedPackageId: 'package-2.0.0',
+    hasUpdate: false,
     version: '2.0.0',
     name: '新版名称',
     summary: '',
@@ -28,6 +31,10 @@ function suite(): SuiteCatalogItem {
     instanceCount: 1,
     versions: ['2.0.0', '1.0.0'].map((version) => ({
       packageId: `package-${version}`,
+      installable: true,
+      prerelease: false,
+      nodeIds: [],
+      sizeBytes: 10,
       version,
       name: `套件 ${version}`,
       summary: '',
@@ -93,23 +100,27 @@ describe('SuiteDetailDialog', () => {
     other.remove()
   })
 
-  it('不默认选择版本，明确选择旧版后提交该包身份', async () => {
+  it('默认选择推荐版本，明确选择旧版后提交该包身份', async () => {
     const wrapper = mountDetail()
     const button = wrapper.get('[data-ui="suite-install-action"]')
-    expect(button.attributes('disabled')).toBeDefined()
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.getComponent(VeySelect).props('modelValue')).toBe('package-2.0.0')
     wrapper.getComponent(VeySelect).vm.$emit('update:modelValue', 'package-1.0.0')
     await wrapper.vm.$nextTick()
     await button.trigger('click')
-    expect(wrapper.emitted('install')).toEqual([['package-1.0.0', false]])
+    expect(wrapper.emitted('install')).toEqual([['package-1.0.0', false, true]])
     wrapper.unmount()
   })
 
-  it('目标节点切换或所选包消失时清空版本选择', async () => {
+  it('切换节点重新选择推荐版本，所选包消失时要求重新确认', async () => {
     const wrapper = mountDetail()
     wrapper.getComponent(VeySelect).vm.$emit('update:modelValue', 'package-1.0.0')
     await wrapper.setProps({ nodeName: '节点 A' })
-    expect(wrapper.getComponent(VeySelect).props('modelValue')).toBeNull()
+    expect(wrapper.getComponent(VeySelect).props('modelValue')).toBe('package-2.0.0')
     wrapper.getComponent(VeySelect).vm.$emit('update:modelValue', 'package-1.0.0')
+    wrapper.getComponent(VeySelect).vm.$emit('update:modelValue', 'package-1.0.0')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('套件 1.0.0')
     const next = suite()
     next.versions = next.versions.filter((item) => item.version !== '1.0.0')
     await wrapper.setProps({ suite: next })
@@ -134,9 +145,67 @@ describe('SuiteDetailDialog', () => {
     expect(wrapper.find('[data-ui="suite-install-action"]').exists()).toBe(false)
     await wrapper.get('[data-ui="suite-uninstall-action"]').trigger('click')
     expect(wrapper.emitted('uninstall')).toHaveLength(1)
+    expect(wrapper.find('[data-ui="suite-delete-version"]').exists()).toBe(false)
+    await wrapper.setProps({ library: true })
     const versions = wrapper.findAll('[data-ui="suite-delete-version"]')
     await versions[0]!.trigger('click')
     expect(wrapper.emitted('delete')).toEqual([['package-2.0.0']])
     wrapper.unmount()
   })
+})
+
+it('在线升级只列出高版本，确认中断提示后才提交选定包', async () => {
+  const wrapper = mountDetail({
+    packageId: 'package-1.0.0',
+    instanceId: 'test',
+    suiteId: 'example',
+    version: '1.0.0',
+    nodeId: 'local',
+    composeProjectName: 'example',
+    status: 'enabled',
+    createdAt: '',
+    updatedAt: '',
+  })
+  const next = suite()
+  next.hasUpdate = true
+  Object.assign(next.versions[0]!, { online: true, upgradeable: true })
+  await wrapper.setProps({ suite: next })
+  expect(wrapper.getComponent(VeySelect).props('options')).toHaveLength(1)
+  const button = wrapper.get('[data-ui="suite-upgrade-action"]')
+  await button.trigger('click')
+  expect(wrapper.emitted('upgrade')).toBeUndefined()
+  expect(wrapper.get('[data-ui="suite-upgrade-warning"]').text()).toContain('2.0.0')
+  await button.trigger('click')
+  expect(wrapper.emitted('upgrade')).toEqual([['package-2.0.0']])
+  wrapper.unmount()
+})
+
+it('升级执行时不允许再次投递，失联后才能继续确认原任务', async () => {
+  const wrapper = mountDetail({
+    packageId: 'old',
+    instanceId: 'test',
+    suiteId: 'example',
+    version: '1.0.0',
+    nodeId: 'local',
+    composeProjectName: 'example',
+    status: 'upgrading',
+    createdAt: '',
+    updatedAt: '',
+  })
+  const task = {
+    taskId: 'upgrade',
+    fromVersion: '1.0.0',
+    toVersion: '2.0.0',
+    startedAt: 1,
+    finishedAt: null,
+    error: null,
+    status: 'running' as const,
+  }
+  await wrapper.setProps({ upgradeTask: task })
+  expect(wrapper.get('[data-ui=suite-upgrade-task]').text()).toContain('2.0.0')
+  expect(wrapper.find('[data-ui=suite-resume]').exists()).toBe(false)
+  await wrapper.setProps({ upgradeTask: { ...task, status: 'pending' } })
+  await wrapper.get('[data-ui=suite-resume]').trigger('click')
+  expect(wrapper.emitted('upgrade')).toEqual([[]])
+  wrapper.unmount()
 })

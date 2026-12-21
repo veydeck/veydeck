@@ -51,6 +51,7 @@ fn installation(
         updated_at: String::new(),
     };
     let task = SuiteInstallTaskRecord {
+        auto_enable: true,
         package_id: package_id.to_string(),
         version: version.to_string(),
         checksum: version.to_string(),
@@ -98,7 +99,9 @@ async fn suite_packages_are_immutable_and_duplicate_import_is_atomic() {
     );
     let (v2, p2) = fixture("2.0.0");
     import_package(&pool, &v2, &p2, "2.0.0").await.unwrap();
-    let list = list_suites(&pool, Some("zh"), Some("local")).await.unwrap();
+    let list = list_catalog(&pool, Some("zh"), Some("local"), false)
+        .await
+        .unwrap();
     assert_eq!(list.catalog.len(), 1);
     assert_eq!(list.catalog[0].versions.len(), 2);
     assert_eq!(list.catalog[0].versions[0].version, "2.0.0");
@@ -348,4 +351,135 @@ async fn suite_install_and_delete_are_serialized_across_connections() {
     }
     pool.close().await;
     std::fs::remove_file(path).unwrap();
+}
+
+/// 通道切换只改变候选集，不能改变已绑定实例，也不能从旧页面绕过安装限制。
+#[tokio::test]
+async fn suite_channel_filters_and_guards_reservation() {
+    let pool = setup_test_db().await;
+    let (manifest, package) = fixture("2.0.0-alpha.10");
+    let version = &manifest.metadata.version;
+    let id = import_package(&pool, &manifest, &package, version)
+        .await
+        .unwrap();
+    let (instance, task) = installation(&id, version, "local");
+    let list = list_catalog(&pool, None, Some("local"), false)
+        .await
+        .unwrap();
+    assert!(!list.test_channel && list.catalog.is_empty());
+    assert_eq!(list.hidden_prereleases, 1);
+    let (other, files) = fixture("2.0.0-alpha.8");
+    import_package(&pool, &other, &files, "alpha8")
+        .await
+        .unwrap();
+    let hidden = list_catalog(&pool, None, Some("local"), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (hidden.hidden_prerelease_suites, hidden.hidden_prereleases),
+        (1, 2)
+    );
+    let library = list_catalog(&pool, None, Some("local"), true)
+        .await
+        .unwrap();
+    assert!(!library.catalog[0].versions[0].installable);
+    assert!(reserve_installation(&pool, &instance, &task).await.is_err());
+    sqlx::query("INSERT INTO system_config(id,suite_test_channel) VALUES(1,1) ON CONFLICT(id) DO UPDATE SET suite_test_channel=1").execute(&pool).await.unwrap();
+    for v in ["2.0.0-alpha.9", "1.10.0", "1.9.0"] {
+        let (m, p) = fixture(v);
+        import_package(&pool, &m, &p, v).await.unwrap();
+    }
+    let list = list_catalog(&pool, None, Some("local"), false)
+        .await
+        .unwrap();
+    assert_eq!(list.catalog[0].recommended_package_id.as_ref(), Some(&id));
+    reserve_installation(&pool, &instance, &task).await.unwrap();
+    assert!(
+        fetch_install_task(&pool, &task.task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_enable
+    );
+    sqlx::query("UPDATE system_config SET suite_test_channel=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let list = list_catalog(&pool, None, Some("local"), false)
+        .await
+        .unwrap();
+    assert_eq!(list.instances[0].package_id, id);
+    assert!(!list.catalog[0].versions[0].installable);
+    let other = list_catalog(&pool, None, Some("node-b"), false)
+        .await
+        .unwrap();
+    assert_eq!(other.catalog[0].version, "1.10.0");
+    assert_eq!(other.catalog[0].versions.len(), 2);
+    let (other_instance, other_task) = installation(&id, version, "node-b");
+    assert!(
+        reserve_installation(&pool, &other_instance, &other_task)
+            .await
+            .is_err()
+    );
+}
+
+/// 同一目录中，空节点可新装 Alpha，已有 Alpha 不提示升级，Beta 选择最高合规版本。
+#[tokio::test]
+async fn suite_recommendations_separate_fresh_installs_from_upgrades() {
+    let pool = setup_test_db().await;
+    sqlx::query("UPDATE system_config SET suite_test_channel=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (version, node) in [
+        ("1.0.0-alpha.1", Some("alpha")),
+        ("1.0.0-beta.1", Some("beta")),
+        ("1.0.0", None),
+        ("2.0.0-rc.1", None),
+        ("3.0.0-alpha.1", None),
+    ] {
+        let (manifest, package) = fixture(version);
+        let id = import_package(&pool, &manifest, &package, version)
+            .await
+            .unwrap();
+        if let Some(node) = node {
+            let (mut instance, _) = installation(&id, version, node);
+            instance.status = "enabled".into();
+            insert_instance(&pool, &instance).await.unwrap();
+        }
+    }
+    let list = list_catalog(&pool, None, Some("fresh"), false)
+        .await
+        .unwrap();
+    assert_eq!(list.catalog[0].version, "3.0.0-alpha.1");
+    assert!(list.catalog[0].versions[0].installable);
+    let list = list_catalog(&pool, None, Some("alpha"), false)
+        .await
+        .unwrap();
+    assert!(!list.catalog[0].has_update);
+    assert!(list.catalog[0].versions.iter().all(|v| !v.upgradeable));
+    let list = list_catalog(&pool, None, Some("beta"), false)
+        .await
+        .unwrap();
+    let group = &list.catalog[0];
+    assert!(group.has_update);
+    assert_eq!(group.version, "2.0.0-rc.1");
+    assert_eq!(
+        group
+            .versions
+            .iter()
+            .filter(|v| v.upgradeable)
+            .map(|v| v.version.as_str())
+            .collect::<Vec<_>>(),
+        ["2.0.0-rc.1", "1.0.0"]
+    );
+    sqlx::query("UPDATE system_config SET suite_test_channel=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let list = list_catalog(&pool, None, Some("beta"), false)
+        .await
+        .unwrap();
+    assert_eq!(list.catalog[0].version, "1.0.0");
+    assert!(list.catalog[0].has_update);
 }

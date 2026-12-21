@@ -26,7 +26,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 semver = { workspace = true }
 thiserror = { workspace = true }
-uuid = { workspace = true, features = ["v4", "v7"] }
+uuid = { workspace = true, features = ["v4", "v7", "serde"] }
 chrono = { workspace = true, features = ["serde"] }
 chrono-tz = { workspace = true }
 sha2 = { workspace = true }

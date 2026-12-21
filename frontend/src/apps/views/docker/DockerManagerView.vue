@@ -89,6 +89,7 @@ const menuItems = computed(() => [
 ])
 
 const activeMenu = ref('overview')
+const projectRequest = ref<{ name: string }>()
 const targetNodeId = computed(() => {
   const payloadNodeId = typeof props.payload?.nodeId === 'string' ? props.payload.nodeId : ''
   return payloadNodeId || nodeStore.currentNodeId || 'local'
@@ -96,11 +97,24 @@ const targetNodeId = computed(() => {
 
 /** 切换当前激活的菜单项 */
 function switchMenu(key: string) {
+  if (key !== 'projects') projectRequest.value = undefined
   activeMenu.value = key
   if (key !== 'containers') {
     store.isContainerDetailActive = false
   }
 }
+
+/** 从套件详情打开指定项目，已有窗口也响应新的定位请求。 */
+watch(
+  () => props.payload,
+  (value) => {
+    if (typeof value?.composeProject === 'string' && value.composeProject) {
+      projectRequest.value = { name: value.composeProject }
+      switchMenu('projects')
+    }
+  },
+  { immediate: true },
+)
 
 /** 当前激活的动态组件 */
 const activeComponent = computed(() => {
@@ -291,6 +305,7 @@ onUnmounted(() => {
       <component
         v-else
         :is="activeComponent"
+        v-bind="activeMenu === 'projects' ? { projectRequest } : {}"
         :containers="store.containers"
         :container-resource-stats="store.containerResourceStats"
         :is-create-active="activeMenu === 'containers' ? store.isContainerCreateActive : false"

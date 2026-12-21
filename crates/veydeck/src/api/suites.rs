@@ -1,5 +1,7 @@
 //! 套件中心 API：导入、安装、生命周期管理与代理入口。
 
+pub(crate) mod online;
+mod upgrade;
 use crate::api::auth::AuthenticatedAdmin;
 use crate::models::NodeRuntimeClient;
 use crate::models::desktop_apps::{delete_desktop_apps, hide_suite_desktop_apps};
@@ -7,12 +9,12 @@ use crate::models::logging::LogModule;
 use crate::models::node_runtime_client::{AgentOperationContext, RuntimeApiError};
 use crate::models::suites::{
     SuiteAppEntryManifest, SuiteAppEntryRecord, SuiteInstallTaskRecord, SuiteInstanceSummary,
-    SuiteManifest, SuitePackageFile, SuitePackageSnapshot, delete_instance,
-    delete_instance_app_entries, delete_packages, fail_install_task, fetch_install_task,
-    fetch_instance, fetch_instance_by_suite_and_node, fetch_package_payload, import_package,
-    install_task_cancel_requested, list_install_tasks, list_suites, mark_install_task_canceling,
-    mark_install_task_recovery_pending, replace_instance_app_entries, reserve_installation,
-    update_install_task, update_instance_status,
+    SuiteManifest, SuitePackageFile, SuitePackageSnapshot, build_compose_project_name,
+    delete_instance, delete_instance_app_entries, delete_packages, fail_install_task,
+    fetch_install_task, fetch_instance, fetch_instance_by_suite_and_node, fetch_package_payload,
+    import_package, install_task_cancel_requested, list_catalog, list_install_tasks,
+    mark_install_task_canceling, mark_install_task_recovery_pending, replace_instance_app_entries,
+    reserve_installation, update_install_task, update_instance_status,
 };
 use crate::services::logging::{self, OperationEventBuilder};
 use crate::state::{AppState, DbPool};
@@ -46,6 +48,11 @@ const MIN_SUITE_ICON_SIZE: u32 = 128;
 pub fn suites_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/list", get(list))
+        .route("/online", axum::routing::put(online::settings))
+        .route("/online/refresh", post(online::refresh))
+        .route("/online/download", post(online::download))
+        .route("/channel", axum::routing::put(set_channel))
+        .route("/preflight", get(preflight))
         .route("/import", post(import_suite))
         .route("/{suite_id}/install", post(install_suite))
         .route("/{suite_id}", delete(delete_suite))
@@ -64,6 +71,8 @@ pub fn suite_packages_router() -> Router<Arc<AppState>> {
 /// 构建套件实例路由集合。
 pub fn suite_instances_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/{instance_id}/upgrades", get(upgrade::tasks))
+        .route("/{instance_id}/upgrade", post(upgrade::upgrade))
         .route("/{instance_id}/enable", post(enable_instance))
         .route("/{instance_id}/disable", post(disable_instance))
         .route("/{instance_id}/uninstall", post(uninstall_instance))
@@ -88,6 +97,7 @@ pub fn suite_install_tasks_router() -> Router<Arc<AppState>> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallSuiteRequest {
+    pub auto_enable: bool,
     #[serde(default)]
     pub adopt_retained_data: bool,
     pub node_id: String,
@@ -98,6 +108,8 @@ pub struct InstallSuiteRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuiteListQuery {
+    #[serde(default)]
+    pub library: bool,
     pub node_id: Option<String>,
 }
 
@@ -293,8 +305,79 @@ pub async fn list(
     // 套件清单本地化只依赖请求语言，不把语言状态写入数据库。
     let locale = resolve_request_locale(&headers);
     let node_id = query.node_id.as_deref().unwrap_or("local");
-    let data = list_suites(&state.metadata_db, locale.as_deref(), Some(node_id)).await?;
+    let data = list_catalog(
+        &state.metadata_db,
+        locale.as_deref(),
+        Some(node_id),
+        query.library,
+    )
+    .await?;
     Ok(ApiResponse::success_with_raw("Suites loaded", data).into_response())
+}
+
+/// 全局通道开关，由管理员显式确认后保存。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChannelSettings {
+    test_channel: bool,
+}
+
+/// 仅影响新安装，已有实例继续绑定原始制品。
+async fn set_channel(
+    State(state): State<Arc<AppState>>,
+    admin: AuthenticatedAdmin,
+    ConnectInfo(conn): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(settings): Json<ChannelSettings>,
+) -> ApiResult<Response> {
+    sqlx::query("INSERT INTO system_config (id,suite_test_channel) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET suite_test_channel=excluded.suite_test_channel")
+        .bind(settings.test_channel).execute(&state.metadata_db).await?;
+    let ctx = SuiteAuditContext::from_request(&admin, &headers, conn);
+    finish_suite_platform_log(
+        &state,
+        &ctx,
+        SuitePlatformLog {
+            event: "suite_channel_changed",
+            method: "PUT",
+            request_path: "/api/v1/suites/channel",
+            target_type: "suite_catalog",
+            target_id: "channel",
+            metadata: serde_json::json!({"test_channel":settings.test_channel}),
+            error: None,
+        },
+    );
+    Ok(ApiResponse::ok("Suite channel updated").into_response())
+}
+
+/// 预检不创建任务，提交时仍需重新确认节点与容器运行时。
+async fn preflight(
+    State(state): State<Arc<AppState>>,
+    _admin: AuthenticatedAdmin,
+    Query(query): Query<SuiteListQuery>,
+) -> ApiResult<Response> {
+    ensure_suite_node_ready(&state, query.node_id.as_deref().unwrap_or("local")).await?;
+    Ok(ApiResponse::ok("Node ready").into_response())
+}
+
+/// 本地上传与在线下载共用不可变版本的去重和冲突处理。
+async fn store_package(
+    pool: &DbPool,
+    manifest: &SuiteManifest,
+    package: &SuitePackageSnapshot,
+    checksum: &str,
+) -> ApiResult<(String, bool)> {
+    Ok(
+        match import_package(pool, manifest, package, checksum).await {
+            Ok(id) => (id, false),
+            Err(err) if err.code == ErrorCode::SuiteVersionAlreadyExists => {
+                let existing = sqlx::query_scalar::<_,String>("SELECT package_id FROM suite_packages WHERE suite_id=? AND version=? AND checksum=?")
+                    .bind(&manifest.metadata.suite_id).bind(&manifest.metadata.version).bind(checksum)
+                    .fetch_optional(pool).await?;
+                (existing.ok_or(err)?, true)
+            }
+            Err(err) => return Err(err),
+        },
+    )
 }
 
 /// 上传并导入套件包。
@@ -310,13 +393,14 @@ pub async fn import_suite(
         let bytes = read_suite_upload(&mut multipart).await?;
         let checksum = hex::encode(digest::digest(&digest::SHA256, &bytes).as_ref());
         let (manifest, package) = parse_suite_package(&bytes)?;
-        let package_id = import_package(&state.metadata_db, &manifest, &package, &checksum).await?;
-        Ok::<_, ApiError>((manifest, checksum, package_id))
+        let (package_id, skipped) =
+            store_package(&state.metadata_db, &manifest, &package, &checksum).await?;
+        Ok::<_, ApiError>((manifest, checksum, package_id, skipped))
     }
     .await;
 
     match &result {
-        Ok((manifest, checksum, _)) => finish_suite_platform_log(
+        Ok((manifest, checksum, _, skipped)) => finish_suite_platform_log(
             &state,
             &ctx,
             SuitePlatformLog {
@@ -329,6 +413,7 @@ pub async fn import_suite(
                     let mut metadata = suite_manifest_log_metadata(manifest);
                     if let Some(object) = metadata.as_object_mut() {
                         object.insert("checksum".to_string(), serde_json::json!(checksum));
+                        object.insert("skipped".to_string(), serde_json::json!(skipped));
                     }
                     metadata
                 },
@@ -350,8 +435,8 @@ pub async fn import_suite(
         ),
     }
 
-    let (manifest, checksum, package_id) = result?;
-    Ok(ApiResponse::success_with_raw("Suite imported", serde_json::json!({ "packageId": package_id, "suiteId": manifest.metadata.suite_id, "version": manifest.metadata.version, "checksum": checksum })).into_response())
+    let (manifest, checksum, package_id, skipped) = result?;
+    Ok(ApiResponse::success_with_raw("Suite imported", serde_json::json!({ "skipped": skipped, "packageId": package_id, "suiteId": manifest.metadata.suite_id, "version": manifest.metadata.version, "checksum": checksum })).into_response())
 }
 
 /// 删除整个套件及其全部空闲版本包。
@@ -434,7 +519,7 @@ async fn delete_suite_packages(
     Ok(ApiResponse::ok("Suite deleted").into_response())
 }
 
-/// 启动套件安装任务；套件安装完成后不自动启用。
+/// 创建绑定不可变版本包及启用意图的后台任务。
 pub async fn install_suite(
     State(state): State<Arc<AppState>>,
     admin: AuthenticatedAdmin,
@@ -562,6 +647,7 @@ pub async fn install_suite(
             .await?
             .ok_or(ApiError::NotFound)?;
     let install_task = SuiteInstallTaskRecord {
+        auto_enable: payload.auto_enable,
         package_id: package_id.clone(),
         version: manifest.metadata.version.clone(),
         checksum,
@@ -582,24 +668,24 @@ pub async fn install_suite(
         updated_at: String::new(),
         finished_at: None,
     };
+    let running = RunningInstall::register(&task_id);
     reserve_installation(&state.metadata_db, &instance, &install_task).await?;
     let install_task = fetch_install_task(&state.metadata_db, &task_id)
         .await?
         .ok_or(ApiError::NotFound)?;
 
     let state_for_task = Arc::clone(&state);
-    let task_id_for_task = task_id.clone();
-    let instance_id_for_task = instance_id.clone();
-    let node_id_for_task = node_id.clone();
+    let background_task = install_task.clone();
     let ctx_for_task = ctx.clone();
+    let locale = resolve_request_locale(&headers);
     tokio::spawn(async move {
+        let _running = running;
         run_suite_install_task(
             state_for_task,
-            task_id_for_task,
-            node_id_for_task,
-            instance_id_for_task,
+            background_task,
             request,
             ctx_for_task,
+            locale,
         )
         .await;
     });
@@ -642,6 +728,32 @@ pub async fn list_install_task_progress(
     Ok(ApiResponse::success_with_raw("Suite install tasks loaded", tasks).into_response())
 }
 
+/// 存活的后台任务拥有终态写入权，避免 Agent 的阶段完成覆盖后续启用结果。
+struct RunningInstall(String);
+static RUNNING_INSTALLS: std::sync::LazyLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+impl RunningInstall {
+    /// 重连时同一实例只能有一个切换请求，避免失败恢复后被重复投递。
+    fn reserve_upgrade(id: &str) -> ApiResult<Self> {
+        let key = format!("upgrade:{id}");
+        if !RUNNING_INSTALLS.lock().unwrap().insert(key.clone()) {
+            return Err(ApiError::validation("suite upgrade already running"));
+        }
+        Ok(Self(key))
+    }
+
+    /// 运行标记只在当前 Master 进程内有效，重启后由恢复流程接管。
+    fn register(id: &str) -> Self {
+        RUNNING_INSTALLS.lock().unwrap().insert(id.to_owned());
+        Self(id.to_owned())
+    }
+}
+impl Drop for RunningInstall {
+    fn drop(&mut self) {
+        RUNNING_INSTALLS.lock().unwrap().remove(&self.0);
+    }
+}
+
 /// 查询套件安装任务的实时进度。
 pub async fn install_progress(
     State(state): State<Arc<AppState>>,
@@ -652,6 +764,13 @@ pub async fn install_progress(
         .ok_or(ApiError::NotFound)?;
 
     if !progress.is_finished {
+        let running = RUNNING_INSTALLS.lock().unwrap().contains(&progress.task_id);
+        if running && progress.current_step == "enabling" {
+            return Ok(
+                ApiResponse::success_with_raw("Suite install progress fetched", progress)
+                    .into_response(),
+            );
+        }
         let mut recovered = false;
         if let Ok(client) =
             NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&progress.node_id)).await
@@ -664,6 +783,32 @@ pub async fn install_progress(
                 && let Some(agent_progress) =
                     parse_agent_install_progress(&agent_response, &progress)
             {
+                if running {
+                    if !agent_progress.is_finished
+                        && agent_progress.progress_percent > progress.progress_percent
+                    {
+                        progress = agent_progress;
+                    }
+                    return Ok(ApiResponse::success_with_raw(
+                        "Suite install progress fetched",
+                        progress,
+                    )
+                    .into_response());
+                }
+                // 查询恢复只核对已有结果，避免 GET 重放启用操作或把已启用实例降回已安装。
+                let mut agent_progress = agent_progress;
+                if agent_progress.is_finished
+                    && agent_progress.status == "success"
+                    && progress.auto_enable
+                {
+                    let installed =
+                        fetch_instance(&state.metadata_db, &progress.instance_id).await?;
+                    if !installed.is_some_and(|instance| instance.status == "enabled") {
+                        agent_progress.status = "failed".into();
+                        agent_progress.current_step = "enable_failed".into();
+                        agent_progress.error=Some("Activation interrupted. Verify the installed instance and retry activation.".into());
+                    }
+                }
                 progress = agent_progress;
                 persist_install_progress(&state.metadata_db, &progress).await?;
                 reconcile_recovered_install(&state.metadata_db, &progress).await?;
@@ -671,13 +816,14 @@ pub async fn install_progress(
             }
         }
 
-        if !recovered {
+        if !recovered && !running {
             progress = mark_install_task_recovery_pending(&state.metadata_db, &progress.task_id)
                 .await?
                 .ok_or(ApiError::NotFound)?;
         }
 
-        if !recovered
+        if !running
+            && !recovered
             && progress
                 .recovery_started_at
                 .as_deref()
@@ -723,6 +869,9 @@ pub async fn cancel_install(
     let progress = mark_install_task_canceling(&state.metadata_db, &path.task_id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if progress.current_step == "enabling" {
+        return Err(ApiError::validation("installation already completed"));
+    }
     if progress.is_finished {
         finish_suite_platform_log(
             &state,
@@ -808,12 +957,18 @@ pub async fn cancel_install(
 /// 在后台执行套件安装，并把最终状态写入进度会话。
 async fn run_suite_install_task(
     state: Arc<AppState>,
-    task_id: String,
-    node_id: String,
-    instance_id: String,
+    task: SuiteInstallTaskRecord,
     request: AgentSuiteInstallRequest,
     audit_ctx: SuiteAuditContext,
+    locale: Option<String>,
 ) {
+    let SuiteInstallTaskRecord {
+        task_id,
+        node_id,
+        instance_id,
+        auto_enable,
+        ..
+    } = task;
     if is_install_cancel_requested(&state.metadata_db, &task_id).await {
         let _ = delete_instance(&state.metadata_db, &instance_id).await;
         update_install_progress(
@@ -1138,6 +1293,39 @@ async fn run_suite_install_task(
             },
         );
         return;
+    }
+
+    // 安装已持久化，启用失败时保留实例，允许管理员独立重试。
+    if auto_enable {
+        update_install_progress(
+            &state.metadata_db,
+            &task_id,
+            99,
+            "running",
+            "enabling",
+            None,
+            false,
+            None,
+        )
+        .await;
+        if let Err(err) = enable_installed(&state, &audit_ctx, instance_id.clone(), locale).await {
+            let detail = err.to_string();
+            let _ =
+                update_instance_status(&state.metadata_db, &instance_id, "error", Some(&detail))
+                    .await;
+            update_install_progress(
+                &state.metadata_db,
+                &task_id,
+                100,
+                "failed",
+                "enable_failed",
+                None,
+                true,
+                Some(detail),
+            )
+            .await;
+            return;
+        }
     }
 
     update_install_progress(
@@ -1483,6 +1671,7 @@ async fn reconcile_recovered_install(
         return Ok(());
     }
     match progress.status.as_str() {
+        "success" if progress.auto_enable => Ok(()),
         "success" => update_instance_status(pool, &progress.instance_id, "installed", None).await,
         "canceled" => delete_instance(pool, &progress.instance_id).await,
         _ => {
@@ -1506,6 +1695,16 @@ pub async fn enable_instance(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let ctx = SuiteAuditContext::from_request(&admin, &headers, conn);
+    enable_installed(&state, &ctx, instance_id, resolve_request_locale(&headers)).await
+}
+
+/// 手动启用和安装后的自动启用使用相同校验、入口注册与审计路径。
+async fn enable_installed(
+    state: &Arc<AppState>,
+    ctx: &SuiteAuditContext,
+    instance_id: String,
+    locale: Option<String>,
+) -> ApiResult<Response> {
     let instance = fetch_instance(&state.metadata_db, &instance_id)
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("suite instance not found: {instance_id}")))?;
@@ -1513,7 +1712,7 @@ pub async fn enable_instance(
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
     require_entry_https(&client).await?;
-    update_instance_status(&state.metadata_db, &instance_id, "enabling", None).await?;
+    begin_transition(&state.metadata_db, &instance, "enabling").await?;
 
     let request = AgentSuiteActionRequest {
         suite_id: instance.suite_id.clone(),
@@ -1551,7 +1750,7 @@ pub async fn enable_instance(
             .ok_or_else(|| {
                 ApiError::BadRequest(format!("suite not found: {}", instance.suite_id))
             })?;
-        let locale = resolve_request_locale(&headers);
+
         let entries = build_app_entry_records(
             &instance,
             &manifest.metadata.icon,
@@ -1566,8 +1765,8 @@ pub async fn enable_instance(
     .await;
     let error = result.as_ref().err().map(ToString::to_string);
     finish_suite_platform_log(
-        &state,
-        &ctx,
+        state,
+        ctx,
         SuitePlatformLog {
             event: "suite_enable",
             method: "POST",
@@ -1595,6 +1794,9 @@ pub(crate) async fn apply_runtime_suite_state(
         })
         .ok_or_else(|| ApiError::BadRequest("suite report does not belong to this node".into()))?;
     // 卸载请求负责收尾，后台结果不能重新创建已移除的应用入口。
+    if instance.status == "upgrading" {
+        return Ok(());
+    }
     if instance.status == "uninstalling" {
         return Err(ApiError::BadRequest(
             "suite uninstall is still in progress".into(),
@@ -1655,7 +1857,7 @@ pub async fn disable_instance(
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("suite instance not found: {instance_id}")))?;
     validate_instance_transition(&instance, "disable")?;
-    update_instance_status(&state.metadata_db, &instance_id, "disabling", None).await?;
+    begin_transition(&state.metadata_db, &instance, "disabling").await?;
 
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
@@ -1742,7 +1944,7 @@ pub async fn uninstall_instance(
         ));
     }
     validate_instance_transition(&instance, "uninstall")?;
-    update_instance_status(&state.metadata_db, &instance_id, "uninstalling", None).await?;
+    begin_transition(&state.metadata_db, &instance, "uninstalling").await?;
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
     let request = AgentSuiteActionRequest {
@@ -1919,23 +2121,29 @@ pub async fn proxy_suite_entry(
 }
 
 async fn read_suite_upload(multipart: &mut Multipart) -> ApiResult<Vec<u8>> {
-    while let Some(field) = multipart.next_field().await? {
+    while let Some(mut field) = multipart.next_field().await? {
         if field.name() != Some("file") {
             continue;
         }
         let file_name = field.file_name().unwrap_or_default().to_string();
-        if !file_name.ends_with(SUITE_PACKAGE_EXTENSION) {
+        if !file_name
+            .to_ascii_lowercase()
+            .ends_with(SUITE_PACKAGE_EXTENSION)
+        {
             return Err(ApiError::BadRequest(
                 "suite package must be .vsp".to_string(),
             ));
         }
-        let bytes = field.bytes().await?;
-        if bytes.len() > MAX_SUITE_PACKAGE_BYTES {
-            return Err(ApiError::BadRequest(
-                "suite package is too large".to_string(),
-            ));
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field.chunk().await? {
+            if chunk.len() > MAX_SUITE_PACKAGE_BYTES - bytes.len() {
+                return Err(ApiError::BadRequest(
+                    "suite package is too large".to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
     Err(ApiError::BadRequest(
         "missing suite package file".to_string(),
@@ -2140,9 +2348,9 @@ fn validate_manifest(manifest: &SuiteManifest, files: &[SuitePackageFile]) -> Ap
     }
     validate_id("suite_id", &manifest.metadata.suite_id)?;
     validate_slug(&manifest.metadata.slug)?;
-    if manifest.metadata.version.trim().is_empty() {
+    if semver::Version::parse(&manifest.metadata.version).is_err() {
         return Err(ApiError::BadRequest(
-            "suite version is required".to_string(),
+            "suite version must follow SemVer".to_string(),
         ));
     }
     if manifest.metadata.name.trim().is_empty() {
@@ -2229,7 +2437,7 @@ fn validate_min_veydeck_version(value: &str) -> ApiResult<()> {
     })?;
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|err| ApiError::Internal(format!("current Veydeck version is invalid: {err}")))?;
-    if current < minimum {
+    if current.cmp_precedence(&minimum).is_lt() {
         return Err(ApiError::BadRequest(format!(
             "suite requires Veydeck {} or newer, current version is {}",
             minimum, current
@@ -2476,10 +2684,6 @@ fn validate_locale_tag(label: &str, value: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn build_compose_project_name(slug: &str) -> String {
-    format!("veydeck-{slug}")
-}
-
 fn build_app_entry_records(
     instance: &SuiteInstanceSummary,
     suite_icon: &str,
@@ -2610,6 +2814,20 @@ fn build_suite_proxy_target(instance_id: &str, entry_id: &str, entry_path: Optio
     } else {
         format!("{base}/{path}")
     }
+}
+
+/// 只允许仍指向读到的版本和状态的实例开始启停或卸载，避免与升级交错。
+async fn begin_transition(
+    pool: &DbPool,
+    instance: &SuiteInstanceSummary,
+    status: &str,
+) -> ApiResult<()> {
+    let changed=sqlx::query("UPDATE suite_instances SET status=?,last_error=NULL WHERE instance_id=? AND package_id=? AND status=?")
+        .bind(status).bind(&instance.instance_id).bind(&instance.package_id).bind(&instance.status).execute(pool).await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::validation("suite instance changed"));
+    }
+    Ok(())
 }
 
 /// 校验实例生命周期操作是否允许从当前状态进入。

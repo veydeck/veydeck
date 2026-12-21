@@ -559,7 +559,9 @@ pub(crate) fn format_log_output(log: LogOutput) -> Option<String> {
 }
 
 /// 将 Docker 原始容器摘要转换为稳定领域模型。
-fn summary_from_container(container: &ContainerSummary) -> Option<docker::DockerContainerSummary> {
+pub(super) fn summary_from_container(
+    container: &ContainerSummary,
+) -> Option<docker::DockerContainerSummary> {
     let id = container.id.clone()?;
     let name = container
         .names

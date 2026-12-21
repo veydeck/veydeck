@@ -71,6 +71,46 @@ struct LegacySystemDataUsageResponse {
     build_cache: Option<Vec<bollard::models::BuildCache>>,
 }
 
+/// 仅在查看套件占用时请求卷明细。负值表示驱动不提供容量。
+pub(super) async fn volume_sizes(
+    docker: &Docker,
+) -> ApiResult<std::collections::HashMap<String, u64>> {
+    let client = reqwest::Client::builder()
+        .unix_socket(DOCKER_SOCKET_PATH)
+        .build()
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let url = format!(
+        "http://localhost/v{}/system/df?type=volume&verbose=true",
+        docker.client_version()
+    );
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let body = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let items = if docker.client_version().minor_version >= DOCKER_AGGREGATED_DISK_USAGE_API_MINOR {
+        &body["VolumeUsage"]["Items"]
+    } else {
+        &body["Volumes"]
+    };
+    Ok(items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some((
+                item["Name"].as_str()?.to_owned(),
+                item["UsageData"]["Size"].as_u64()?,
+            ))
+        })
+        .collect())
+}
+
 /// 将 Docker Engine 的磁盘统计归一化为稳定领域模型。
 fn summarize_disk_usage(
     df: bollard::models::SystemDataUsageResponse,

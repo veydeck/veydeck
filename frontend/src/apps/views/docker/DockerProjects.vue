@@ -30,6 +30,7 @@ import DockerProjectDetailDrawer from './DockerProjectDetailDrawer.vue'
 import DockerProjectDeploymentProgress from './DockerProjectDeploymentProgress.vue'
 import DockerContentWorkspace from './DockerContentWorkspace.vue'
 
+const props = defineProps<{ projectRequest?: { name: string } }>()
 const { t } = useI18n()
 const store = useDockerStore()
 const nodeStore = useNodeStore()
@@ -222,6 +223,14 @@ const openDetail = async (name: string) => {
   detailVisible.value = true
   await store.fetchComposeProjectDetail(name)
 }
+/** 复用项目详情抽屉，定位请求不允许触发项目写操作。 */
+watch(
+  () => props.projectRequest,
+  (request) => {
+    if (request) void openDetail(request.name)
+  },
+  { immediate: true },
+)
 const closeDetail = () => {
   detailVisible.value = false
   detailProjectName.value = ''

@@ -1,257 +1,242 @@
 <script setup lang="ts">
-/** 套件中心内容区导入工作台。 */
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+/** 多文件导入工作台，单包独立请求，批次结束只刷新一次目录。 */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton } from '@/components/ui'
-import VeyIcon from '@/components/icons/VeyIcon.vue'
+import { VeyButton, VeyTag } from '@/components/ui'
 import { validateSuitePackage } from './useSuiteCenter'
 
+interface ImportRow {
+  id: number
+  file: File
+  status: 'queue' | 'uploading' | 'failed' | 'done' | 'skipped'
+  message?: string
+  invalid?: boolean
+}
 const props = defineProps<{
-  busy: boolean
+  upload: (file: File) => Promise<{ valid: boolean; skipped?: boolean; message?: string }>
 }>()
-
-const emit = defineEmits<{
-  back: []
-  submit: [file: File]
-}>()
-
+const emit = defineEmits<{ back: []; complete: [] }>()
 const { t } = useI18n()
-const titleElement = ref<HTMLHeadingElement | null>(null)
-const fileInput = ref<HTMLInputElement | null>(null)
-const selectedFile = ref<File | null>(null)
-const validationError = ref('')
-
-/** 工作台进入内容区后将键盘焦点移动到标题。 */
-onMounted(() => {
-  titleElement.value?.focus({ preventScroll: true })
-})
-
-/** 工作台离开后将焦点恢复到套件导入入口。 */
+const titleElement = ref<HTMLElement>()
+const fileInput = ref<HTMLInputElement>()
+const rows = ref<ImportRow[]>([])
+const busy = ref(false)
+const dragging = ref(false)
+let nextId = 0
+let closed = false
+const pending = computed(() => rows.value.some((row) => row.status === 'queue'))
+const retryable = computed(() => rows.value.some((row) => row.status === 'failed' && !row.invalid))
+const summary = computed(() =>
+  t('app.suiteCenter.summary', {
+    total: rows.value.length,
+    done: rows.value.filter((row) => row.status === 'done').length,
+    skipped: rows.value.filter((row) => row.status === 'skipped').length,
+    failed: rows.value.filter((row) => row.status === 'failed').length,
+  }),
+)
+onMounted(() => titleElement.value?.focus({ preventScroll: true }))
 onBeforeUnmount(() => {
-  void nextTick(() => {
-    document.querySelector<HTMLElement>('[data-ui="suite-import"]')?.focus({ preventScroll: true })
-  })
+  closed = true
+  void nextTick(() =>
+    document.querySelector<HTMLElement>('[data-ui="suite-import"]')?.focus({ preventScroll: true }),
+  )
 })
-
-/** 在未上传时返回套件列表。 */
-function handleBack() {
-  if (!props.busy) emit('back')
-}
-
-/** 打开原生套件文件选择器。 */
-function openFilePicker() {
-  if (!props.busy) fileInput.value?.click()
-}
-
-/** 接收并校验用户选择的套件包。 */
-function handleFile(event: Event) {
-  selectedFile.value = (event.target as HTMLInputElement).files?.[0] ?? null
-  validationError.value = ''
-  if (!selectedFile.value) return
-  const validation = validateSuitePackage(selectedFile.value)
-  if (!validation.valid) {
-    validationError.value = t(`app.suiteCenter.importValidation.${validation.reason}`)
+/** 保留不同文件的独立校验结果，同名包由服务端按版本与摘要判断。 */
+function append(files?: FileList | null) {
+  dragging.value = false
+  if (busy.value || !files) return
+  for (const file of Array.from(files)) {
+    const check = validateSuitePackage(file)
+    rows.value.push({
+      id: nextId++,
+      file,
+      status: check.valid ? 'queue' : 'failed',
+      invalid: !check.valid,
+      message: check.valid ? '' : t('app.suiteCenter.importValidation.' + check.reason),
+    })
   }
+  if (fileInput.value) fileInput.value.value = ''
 }
-
-/** 提交已通过本地校验的套件包。 */
-function submit() {
-  if (selectedFile.value && !validationError.value && !props.busy) {
-    emit('submit', selectedFile.value)
+/** 两个工作协程各自领取等待项，取消只影响未发出的请求。 */
+async function submit(retry = false) {
+  if (busy.value) return
+  if (retry)
+    for (const row of rows.value) if (row.status === 'failed' && !row.invalid) row.status = 'queue'
+  if (!pending.value) return
+  busy.value = true
+  async function worker() {
+    while (!closed) {
+      const row = rows.value.find((item) => item.status === 'queue')
+      if (!row) return
+      row.status = 'uploading'
+      row.message = ''
+      try {
+        const result = await props.upload(row.file)
+        row.status = result.valid ? (result.skipped ? 'skipped' : 'done') : 'failed'
+        row.message =
+          result.message || (!result.valid ? t('app.suiteCenter.messages.importFailed') : '')
+      } catch {
+        row.status = 'failed'
+        row.message = t('app.suiteCenter.messages.importFailed')
+      }
+    }
+  }
+  try {
+    await Promise.all([worker(), worker()])
+  } finally {
+    busy.value = false
+    emit('complete')
   }
 }
 </script>
-
 <template>
   <section class="import-workspace" data-ui="suite-import-view">
-    <header class="import-workspace__header" data-slot="header">
+    <header>
       <VeyButton
         type="secondary"
         :disabled="busy"
         data-ui="suite-import-header-back"
-        @click="handleBack"
+        @click="emit('back')"
+        >{{ t('common.back') }}</VeyButton
       >
-        {{ t('common.back') }}
-      </VeyButton>
       <h2 ref="titleElement" tabindex="-1">{{ t('app.suiteCenter.importTitle') }}</h2>
     </header>
-
-    <div class="import-workspace__body" data-slot="body">
-      <div class="import-workspace__picker" data-slot="package-picker">
-        <VeyIcon class="import-workspace__package-icon" name="package" :size="32" />
-        <div class="import-workspace__info">
-          <div class="import-workspace__filename" data-slot="selected-package">
-            {{ selectedFile?.name || t('app.suiteCenter.noPackageSelected') }}
-          </div>
-          <div class="import-workspace__hint">{{ t('app.suiteCenter.importFormatHint') }}</div>
-        </div>
-        <div v-if="validationError" class="import-workspace__error" role="alert">
-          {{ validationError }}
-        </div>
+    <div
+      class="body"
+      data-slot="body"
+      @dragover.prevent="dragging = !busy"
+      @dragleave.self="dragging = false"
+      @drop.prevent="append($event.dataTransfer?.files)"
+    >
+      <div class="picker" :class="{ dragging }" data-slot="package-picker">
+        <span>{{ t('app.suiteCenter.batchHint') }}</span>
         <input
           id="suite-package-file"
           ref="fileInput"
           class="import-workspace__native-input"
-          name="suitePackageFile"
           type="file"
+          hidden
+          multiple
           accept=".vsp"
           :disabled="busy"
-          :aria-label="t('app.suiteCenter.selectPackage')"
-          @change="handleFile"
+          @change="append(fileInput?.files)"
         />
         <VeyButton
-          class="import-workspace__select-button"
+          type="secondary"
           :disabled="busy"
           data-ui="suite-file-select"
-          @click="openFilePicker"
+          @click="fileInput?.click()"
+          >{{
+            t(rows.length ? 'app.suiteCenter.importAnother' : 'app.suiteCenter.selectPackage')
+          }}</VeyButton
         >
-          <VeyIcon name="package" :size="14" />
-          {{ t('app.suiteCenter.selectPackage') }}
-        </VeyButton>
+      </div>
+      <div v-if="!rows.length" class="empty" data-slot="selected-package">
+        {{ t('app.suiteCenter.noPackageSelected') }}
+      </div>
+      <div v-for="row in rows" :key="row.id" class="row" data-ui="suite-import-row">
+        <div class="name">
+          <strong data-slot="selected-package">{{ row.file.name }}</strong>
+          <small :role="row.status === 'failed' ? 'alert' : undefined"
+            >{{ (row.file.size / 1024).toFixed(1) }} KiB {{ row.message }}</small
+          >
+        </div>
+        <VeyTag
+          effect="plain"
+          :type="row.status === 'failed' ? 'danger' : row.status === 'done' ? 'success' : 'default'"
+          >{{ t('app.suiteCenter.' + row.status) }}</VeyTag
+        >
+        <VeyButton
+          v-if="row.status === 'queue' || row.status === 'failed'"
+          size="small"
+          type="secondary"
+          @click="rows = rows.filter((item) => item.id !== row.id)"
+          >{{ t('app.suiteCenter.remove') }}</VeyButton
+        >
       </div>
     </div>
-
-    <footer class="import-workspace__footer" data-slot="footer">
+    <footer>
+      <span aria-live="polite">{{ summary }}</span>
+      <VeyButton
+        v-if="busy && pending"
+        type="secondary"
+        @click="rows = rows.filter((item) => item.status !== 'queue')"
+        >{{ t('app.suiteCenter.cancelPending') }}</VeyButton
+      >
+      <VeyButton
+        v-if="retryable && !busy"
+        data-ui="suite-retry-import"
+        type="secondary"
+        @click="submit(true)"
+        >{{ t('app.suiteCenter.retryFailed') }}</VeyButton
+      >
       <VeyButton
         type="primary"
-        :disabled="!selectedFile || !!validationError || busy"
-        :loading="busy"
         data-ui="suite-confirm-import"
-        @click="submit"
+        :disabled="busy || !pending"
+        :loading="busy"
+        @click="submit()"
+        >{{ t('common.import') }}</VeyButton
       >
-        {{ t('common.import') }}
-      </VeyButton>
     </footer>
   </section>
 </template>
-
 <style scoped>
 .import-workspace {
   display: flex;
-  min-height: 0;
-  flex: 1;
   flex-direction: column;
-  overflow: hidden;
+  flex: 1;
+  min-height: 0;
   background: var(--vdl-bg-panel);
-}
-
-.import-workspace__header,
-.import-workspace__footer {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: var(--vdl-space-3);
-  padding: var(--vdl-space-4) var(--vdl-space-5);
-}
-
-.import-workspace__header {
-  border-bottom: 1px solid var(--vdl-border-subtle);
-}
-
-.import-workspace__header h2 {
-  margin: 0;
-  color: var(--vdl-text-primary);
-  font: var(--vdl-font-title);
-}
-
-.import-workspace__body {
-  display: flex;
-  min-height: 0;
-  flex: 1;
-  overflow: auto;
-  padding: var(--vdl-space-5);
-  scrollbar-gutter: stable;
-}
-
-.import-workspace__footer {
-  justify-content: flex-end;
-  border-top: 1px solid var(--vdl-border-subtle);
-}
-
-.import-workspace__picker {
-  display: flex;
-  min-width: 0;
-  min-height: 16rem;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vdl-space-4);
-  padding: var(--vdl-space-5);
-  border: 1px solid var(--vdl-border-subtle);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-muted);
-  text-align: center;
-}
-
-.import-workspace__info {
-  width: 100%;
-  min-width: 0;
-}
-
-.import-workspace__package-icon {
-  flex-shrink: 0;
-  color: var(--vdl-primary);
-}
-
-.import-workspace__filename {
-  overflow: hidden;
-  color: var(--vdl-text-primary);
-  font: var(--vdl-font-body);
-  font-weight: var(--vdl-font-weight-semibold);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.import-workspace__select-button :deep(.vl-button-content) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vdl-space-2);
-  line-height: 1;
-}
-
-.import-workspace__native-input {
-  display: none;
-}
-
-.import-workspace__hint,
-.import-workspace__error {
-  color: var(--vdl-text-muted);
   font: var(--vdl-font-body-sm);
 }
-
-.import-workspace__error {
-  max-width: 36rem;
+header,
+footer,
+.row,
+.picker {
+  display: flex;
+  align-items: center;
+  gap: var(--vdl-space-3);
+  padding: var(--vdl-space-4);
+  border-bottom: 1px solid var(--vdl-border-subtle);
 }
-
-.import-workspace__hint {
+h2 {
+  font: var(--vdl-font-title);
+  margin: 0;
+}
+.body {
+  overflow: auto;
+  flex: 1;
+  padding: var(--vdl-space-4);
+}
+.picker {
+  justify-content: space-between;
+  border: 1px dashed var(--vdl-border-strong);
+  border-radius: var(--vdl-radius-lg);
+  background: var(--vdl-bg-canvas);
+}
+.dragging {
+  border-color: var(--vdl-primary);
+  background: var(--vdl-bg-active);
+}
+.name,
+footer span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+small {
+  display: block;
   margin-top: var(--vdl-space-1);
+  color: var(--vdl-text-secondary);
 }
-
-.import-workspace__error {
-  color: var(--vdl-danger);
+.empty {
+  text-align: center;
+  color: var(--vdl-text-secondary);
+  padding: var(--vdl-space-5);
 }
-
-@media (max-width: 30rem) {
-  .import-workspace__header {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .import-workspace__body,
-  .import-workspace__header,
-  .import-workspace__footer {
-    padding: var(--vdl-space-3);
-  }
-
-  .import-workspace__picker {
-    min-height: 12rem;
-    padding: var(--vdl-space-4);
-  }
-
-  .import-workspace__select-button {
-    width: 100%;
-  }
+footer {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--vdl-border-subtle);
 }
 </style>

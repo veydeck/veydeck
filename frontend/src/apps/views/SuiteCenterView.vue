@@ -11,22 +11,33 @@ import type {
   SuiteInstallTaskResponse,
   SuiteInstanceSummary,
 } from '@/api/interface/suites'
-import { VeyButton, VeyEmpty, VeyInput, VeyLoading, VeySelect } from '@/components/ui'
+import {
+  VeyButton,
+  VeyEmpty,
+  VeyGlassSurface,
+  VeyInput,
+  VeyLoading,
+  VeySelect,
+} from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { useNodeStore } from '@/stores/node'
+import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
+import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
+import { suiteRuntimeStatus } from './suite-center/suiteHealth'
 import SuiteCard from './suite-center/SuiteCard.vue'
 import SuiteDangerDialogs from './suite-center/SuiteDangerDialogs.vue'
 import SuiteDetailDialog from './suite-center/SuiteDetailDialog.vue'
 import SuiteImportWorkspace from './suite-center/SuiteImportWorkspace.vue'
 import { useSuiteCenter } from './suite-center/useSuiteCenter'
 
-type SuiteCategory = 'all' | 'tools' | 'other'
-type SuiteStatusFilter = 'all' | 'available' | 'installed' | 'running' | 'error'
+type SuiteCategory = string
+type SuiteStatusFilter = 'all' | 'available' | 'installed' | 'running' | 'error' | 'update'
 
 interface SuiteCardModel {
   suite: SuiteCatalogItem
   instance?: SuiteInstanceSummary
   task?: SuiteInstallTaskResponse
+  failure?: SuiteInstallTaskResponse
   category: SuiteCategory
   status: string
 }
@@ -34,7 +45,26 @@ interface SuiteCardModel {
 const { t } = useI18n()
 const nodeStore = useNodeStore()
 const {
-  activeOperations,
+  health,
+  refreshHealth,
+  checkingHealth,
+  healthUpdatedAt,
+  healthError,
+  onlineEnabled,
+  syncOnline,
+  syncing,
+  syncError,
+  refreshedAt,
+  toggleOnline,
+  upgradeSuite,
+  upgrades,
+  downloadFor,
+  testChannel,
+  libraryMode,
+  hiddenPrereleaseSuites,
+  hiddenPrereleases,
+  savingChannel,
+  saveChannel,
   cancelInstall,
   catalog,
   currentNodeId,
@@ -55,11 +85,13 @@ const {
   tasksById,
 } = useSuiteCenter()
 
+const settingsOpen = ref(false)
+const confirmChannel = ref(false)
 const activeCategory = ref<SuiteCategory>('all')
 const statusFilter = ref<SuiteStatusFilter>('all')
 const searchQuery = ref('')
 const selectedSuiteId = ref('')
-const viewMode = ref<'list' | 'import'>('list')
+const viewMode = ref<'list' | 'import' | 'storage'>('list')
 const deleteTarget = ref<SuiteCatalogItem | null>(null)
 const deletePackageId = ref<string>()
 const uninstallTarget = ref<SuiteCardModel | null>(null)
@@ -72,28 +104,65 @@ const taskBySuite = computed(() => {
   return result
 })
 
+/** 同一套件只以目标节点最近的任务判断失败状态。 */
+const history = computed(() =>
+  Object.values(tasksById.value)
+    .filter((task) => task.nodeId === currentNodeId.value)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.taskId.localeCompare(a.taskId)),
+)
 const suiteCards = computed<SuiteCardModel[]>(() =>
   catalog.value.map((suite) => {
     const instance = instances.value.find((item) => item.suiteId === suite.suiteId)
     const task = taskBySuite.value.get(suite.suiteId)
+    const recent = history.value.find((item) => item.suiteId === suite.suiteId)
+    const failure =
+      recent?.status === 'failed' && !task && (!instance || instance.status === 'error')
+        ? recent
+        : undefined
+    const observed =
+      instance &&
+      !libraryMode.value &&
+      !currentNodeUnavailable.value &&
+      ['enabled', 'installed', 'disabled'].includes(instance.status)
+        ? suiteRuntimeStatus(instance, health.value[instance.instanceId])
+        : undefined
+    const runtime =
+      observed === 'stopped' && instance?.status === 'installed' ? 'installed' : observed
     return {
+      failure,
       suite,
       instance,
       task,
       category: resolveCategory(suite),
-      status: instance?.status ?? task?.status ?? suite.status,
+      status: task?.status ?? runtime ?? instance?.status ?? failure?.status ?? suite.status,
     }
   }),
 )
+
+/** 已安装实例以实际项目为准，卸载保留的数据使用目录清单中的关联。 */
+const storageNames = computed(() => {
+  const names = new Map(catalog.value.map((item) => [item.composeProjectName, item.name]))
+  for (const { suite, instance } of suiteCards.value) {
+    if (instance)
+      names.set(
+        instance.composeProjectName,
+        suite.versions.find((item) => item.packageId === instance.packageId)?.name || suite.name,
+      )
+  }
+  return names
+})
 
 const selectedCard = computed(
   () => suiteCards.value.find((card) => card.suite.suiteId === selectedSuiteId.value) ?? null,
 )
 
 const categoryItems = computed(() =>
-  (['all', 'tools', 'other'] as SuiteCategory[]).map((key) => ({
+  [
+    'all',
+    ...new Set(suiteCards.value.map((card) => card.category).filter((key) => key !== 'all')),
+  ].map((key) => ({
     key,
-    label: t(`app.suiteCenter.categories.${key}`),
+    label: ['all', 'tools', 'other'].includes(key) ? t(`app.suiteCenter.categories.${key}`) : key,
     count:
       key === 'all'
         ? suiteCards.value.length
@@ -102,10 +171,13 @@ const categoryItems = computed(() =>
 )
 
 const statusOptions = computed(() =>
-  (['all', 'available', 'installed', 'running', 'error'] as SuiteStatusFilter[]).map((value) => ({
-    value,
-    label: t(`app.suiteCenter.filters.${value}`),
-  })),
+  (['all', 'available', 'installed', 'running', 'update', 'error'] as SuiteStatusFilter[]).map(
+    (value) => ({
+      value,
+      label:
+        value === 'update' ? t('app.suiteCenter.update') : t(`app.suiteCenter.filters.${value}`),
+    }),
+  ),
 )
 
 const filteredCards = computed(() => {
@@ -123,21 +195,35 @@ const filteredCards = computed(() => {
 })
 
 function resolveCategory(suite: SuiteCatalogItem): SuiteCategory {
-  return suite.category?.toLowerCase() === 'tools' ? 'tools' : 'other'
+  return suite.category?.trim().toLowerCase() || 'other'
 }
 
 function matchesStatusFilter(card: SuiteCardModel, filter: SuiteStatusFilter) {
   if (filter === 'all') return true
-  if (filter === 'available') return !card.instance && !card.task
+  if (filter === 'available')
+    return (
+      !!card.suite.recommendedPackageId &&
+      !currentNodeUnavailable.value &&
+      !card.instance &&
+      !card.task
+    )
+  if (filter === 'update') return card.suite.hasUpdate
   if (filter === 'installed') return !!card.instance
-  if (filter === 'running') return card.instance?.status === 'enabled'
-  return card.instance?.status === 'error' || card.task?.status === 'failed'
+  if (filter === 'running') return ['healthy', 'active'].includes(card.status)
+  return card.status === 'abnormal' || card.instance?.status === 'error' || !!card.failure
 }
 
 function statusLabel(status: string) {
   const knownStatuses = new Set([
+    'healthy',
+    'abnormal',
+    'active',
+    'starting',
+    'unobserved',
+    'stopped',
     'available',
     'installing',
+    'upgrading',
     'installed',
     'enabling',
     'enabled',
@@ -155,10 +241,12 @@ function statusLabel(status: string) {
 }
 
 function statusType(status: string) {
-  if (status === 'enabled') return 'success' as const
-  if (status === 'error' || status === 'failed') return 'danger' as const
-  if (['installed', 'disabled', 'canceled'].includes(status)) return 'default' as const
-  if (['canceling', 'uninstalling', 'disabling'].includes(status)) return 'warning' as const
+  if (['healthy', 'active', 'enabled'].includes(status)) return 'success' as const
+  if (['error', 'failed', 'abnormal'].includes(status)) return 'danger' as const
+  if (['installed', 'disabled', 'canceled', 'unobserved', 'stopped'].includes(status))
+    return 'default' as const
+  if (['canceling', 'uninstalling', 'disabling', 'enabling', 'starting'].includes(status))
+    return 'warning' as const
   return 'primary' as const
 }
 
@@ -170,6 +258,48 @@ function closeDetail() {
   selectedSuiteId.value = ''
 }
 
+/** 仅响应当前详情中正在跟踪的安装任务，恢复历史记录或切换套件不会关闭其他窗口。 */
+watch(
+  () => selectedCard.value?.task,
+  (current, previous) => {
+    if (
+      current ||
+      !previous ||
+      libraryMode.value ||
+      previous.nodeId !== currentNodeId.value ||
+      previous.suiteId !== selectedSuiteId.value
+    )
+      return
+    const result = tasksById.value[previous.taskId]
+    if (result?.isFinished && result.autoEnable && result.status === 'success') closeDetail()
+  },
+)
+
+/** 数据视图独立于可安装版本，便于查找卸载保留的数据。 */
+function openStorage() {
+  closeDetail()
+  viewMode.value = 'storage'
+  // 数据页的分类始终指向套件目录，即使从本地版本库进入。
+  if (libraryMode.value) {
+    libraryMode.value = false
+    catalog.value = []
+    void refreshSuites()
+  }
+}
+
+/** 从数据页直接进入指定分类，清除上一次目录中的搜索条件。 */
+function selectCategory(key: SuiteCategory) {
+  if (viewMode.value === 'storage') switchLibrary(false)
+  activeCategory.value = key
+}
+
+const settingsLabel = computed(() =>
+  [
+    t(testChannel.value ? 'app.suiteCenter.channel' : 'app.suiteCenter.stable'),
+    t('app.suiteCenter.channelSettings'),
+  ].join(' · '),
+)
+
 /** 打开套件导入工作台并关闭可能存在的详情。 */
 function openImport() {
   closeDetail()
@@ -178,16 +308,44 @@ function openImport() {
 
 /** 在未上传时返回套件列表。 */
 function closeImport() {
-  if (activeOperations.value.import) return
   viewMode.value = 'list'
 }
 
-/** 导入成功后恢复套件列表，失败时保留工作台供重试。 */
-async function handleImport(file: File) {
-  const result = await importSuite(file)
-  if (result.valid) viewMode.value = 'list'
+/** 切换视图时重新请求对应目录，普通列表不复用未筛选的管理数据。 */
+function switchLibrary(enabled: boolean) {
+  if (viewMode.value === 'import' || refreshing.value) return
+  closeDetail()
+  viewMode.value = 'list'
+  activeCategory.value = 'all'
+  statusFilter.value = 'all'
+  searchQuery.value = ''
+  if (libraryMode.value !== enabled) {
+    libraryMode.value = enabled
+    catalog.value = []
+    void refreshSuites()
+  }
 }
 
+/** 每次打开设置都必须重新确认通道影响范围。 */
+function openSettings() {
+  confirmChannel.value = false
+  settingsOpen.value = true
+}
+
+/** 通道变更需要显式确认，保存后由服务端重新筛选。 */
+async function changeChannel() {
+  if (!confirmChannel.value) {
+    confirmChannel.value = true
+    return
+  }
+  if (await saveChannel(!testChannel.value)) {
+    settingsOpen.value = false
+    confirmChannel.value = false
+  }
+}
+watch(categoryItems, (items) => {
+  if (!items.some((item) => item.key === activeCategory.value)) activeCategory.value = 'all'
+})
 /** 打开指定版本或整个套件的删除确认。 */
 function requestDelete(packageId?: string) {
   deletePackageId.value = packageId
@@ -224,33 +382,81 @@ watch(currentNodeId, () => {
   closeDetail()
   deleteTarget.value = null
   uninstallTarget.value = null
-  if (!activeOperations.value.import) viewMode.value = 'list'
 })
 </script>
 
 <template>
   <div class="suite-center" data-page="suite-center">
-    <aside class="suite-categories" data-slot="category-navigation">
-      <div class="suite-categories__title">{{ t('app.suiteCenter.appName') }}</div>
-      <div class="suite-categories__list" role="list" data-ui="suite-category-list">
-        <button
-          v-for="category in categoryItems"
-          :key="category.key"
-          type="button"
-          class="suite-category"
-          :class="{ 'is-active': activeCategory === category.key }"
-          :aria-pressed="activeCategory === category.key"
-          @click="activeCategory = category.key"
-        >
-          <span>{{ category.label }}</span>
-          <span class="suite-category__count">{{ category.count }}</span>
-        </button>
+    <VeyGlassSurface as="aside" class="suite-categories" data-slot="category-navigation">
+      <div class="suite-categories__scroll">
+        <div class="suite-categories__title">{{ t('app.suiteCenter.appName') }}</div>
+        <div class="suite-categories__list">
+          <button
+            v-for="mode in [false, true]"
+            :key="String(mode)"
+            type="button"
+            class="suite-category"
+            :data-ui="mode ? 'suite-library' : 'suite-catalog'"
+            :aria-pressed="viewMode !== 'storage' && libraryMode === mode"
+            :class="{ 'is-active': viewMode !== 'storage' && libraryMode === mode }"
+            :disabled="viewMode === 'import' || refreshing"
+            @click="switchLibrary(mode)"
+          >
+            {{ t(mode ? 'app.suiteCenter.library' : 'app.suiteCenter.catalog') }}
+          </button>
+          <button
+            class="suite-category"
+            type="button"
+            data-ui="suite-data"
+            :class="{ 'is-active': viewMode === 'storage' }"
+            :aria-pressed="viewMode === 'storage'"
+            :disabled="viewMode === 'import' || refreshing"
+            @click="openStorage"
+          >
+            {{ t('app.suiteCenter.data') }}
+          </button>
+        </div>
+        <div class="suite-categories__title">
+          {{ t('app.suiteCenter.categoryTitle') }}
+        </div>
+        <div class="suite-categories__list" role="list" data-ui="suite-category-list">
+          <button
+            v-for="category in categoryItems"
+            :key="category.key"
+            type="button"
+            class="suite-category"
+            :class="{ 'is-active': viewMode !== 'storage' && activeCategory === category.key }"
+            :aria-pressed="viewMode !== 'storage' && activeCategory === category.key"
+            :disabled="viewMode === 'import' || refreshing"
+            :data-slot="category.key"
+            @click="selectCategory(category.key)"
+          >
+            <span>{{ category.label }}</span>
+            <span class="suite-category__count">{{ category.count }}</span>
+          </button>
+        </div>
       </div>
-    </aside>
+      <VeyButton
+        class="suite-settings-button"
+        type="secondary"
+        :aria-label="settingsLabel"
+        :title="settingsLabel"
+        data-ui="suite-channel"
+        :disabled="viewMode === 'import'"
+        @click="openSettings"
+      >
+        <VeyIcon name="settings" :size="18" decorative />
+      </VeyButton>
+    </VeyGlassSurface>
 
     <main class="suite-main">
       <template v-if="viewMode === 'list'">
-        <div class="suite-toolbar" data-ui="suite-toolbar">
+        <VeyGlassSurface
+          profile="control"
+          class="suite-toolbar"
+          :class="{ library: libraryMode }"
+          data-ui="suite-toolbar"
+        >
           <VeyInput
             v-model="searchQuery"
             :placeholder="t('app.suiteCenter.searchPlaceholder')"
@@ -258,6 +464,7 @@ watch(currentNodeId, () => {
             data-slot="suite-search"
           />
           <VeySelect
+            v-if="!libraryMode"
             v-model="statusFilter"
             :options="statusOptions"
             :aria-label="t('app.suiteCenter.statusFilterLabel')"
@@ -266,9 +473,10 @@ watch(currentNodeId, () => {
           <VeyButton
             class="suite-toolbar__action"
             type="secondary"
-            :disabled="refreshing"
+            :disabled="refreshing || syncing"
+            :loading="syncing"
             data-ui="suite-refresh"
-            @click="refreshSuites()"
+            @click="syncOnline()"
           >
             <VeyIcon name="refresh" :size="14" />
             {{ t('common.refresh') }}
@@ -282,8 +490,31 @@ watch(currentNodeId, () => {
             <VeyIcon name="plus" :size="14" />
             {{ t('common.import') }}
           </VeyButton>
-        </div>
+        </VeyGlassSurface>
 
+        <div
+          v-if="currentNodeUnavailable && !libraryMode"
+          class="notice"
+          data-ui="node-unavailable"
+        >
+          {{ t('app.suiteCenter.offlineHint') }}
+        </div>
+        <div
+          v-if="onlineEnabled && syncError && !libraryMode"
+          class="notice"
+          role="alert"
+          data-ui="suite-sync-error"
+        >
+          {{ t('app.suiteCenter.syncError') }}
+        </div>
+        <div v-if="hiddenPrereleases && !libraryMode" class="notice" data-ui="hidden-prereleases">
+          {{
+            t('app.suiteCenter.hidden', {
+              suites: hiddenPrereleaseSuites,
+              count: hiddenPrereleases,
+            })
+          }}
+        </div>
         <div
           class="suite-results"
           data-slot="suite-results"
@@ -297,15 +528,17 @@ watch(currentNodeId, () => {
           >
             <VeyLoading :loading="true" :text="t('app.suiteCenter.loading')" />
           </div>
-          <div v-else-if="currentNodeUnavailable" class="suite-state" data-ui="node-unavailable">
-            <VeyEmpty :description="t('app.suiteCenter.nodeUnavailable')" icon="server" />
-          </div>
           <div v-else-if="phase === 'error'" class="suite-state" data-ui="suite-load-error">
             <VeyEmpty :description="loadError" icon="alert-circle" />
             <VeyButton type="secondary" @click="refreshSuites()">{{ t('common.retry') }}</VeyButton>
           </div>
           <div v-else-if="phase === 'empty'" class="suite-state" data-ui="suite-empty-catalog">
-            <VeyEmpty :description="t('app.suiteCenter.empty')" icon="package" />
+            <VeyEmpty
+              :description="
+                hiddenPrereleases ? t('app.suiteCenter.noVersion') : t('app.suiteCenter.empty')
+              "
+              icon="package"
+            />
           </div>
           <div
             v-else-if="filteredCards.length === 0"
@@ -319,6 +552,8 @@ watch(currentNodeId, () => {
               v-for="card in filteredCards"
               :key="card.suite.suiteId"
               :suite="card.suite"
+              :library="libraryMode"
+              :failure="card.failure"
               :instance="card.instance"
               :status-label="statusLabel(card.status)"
               :status-type="statusType(card.status)"
@@ -328,15 +563,90 @@ watch(currentNodeId, () => {
         </div>
       </template>
 
+      <SuiteStoragePanel
+        v-else-if="viewMode === 'storage'"
+        :names="storageNames"
+        :node-id="currentNodeId"
+        :node-name="nodeName(currentNodeId)"
+        :offline="currentNodeUnavailable"
+      />
       <SuiteImportWorkspace
         v-else
-        :busy="!!activeOperations.import"
+        :upload="importSuite"
         @back="closeImport"
-        @submit="handleImport"
+        @complete="refreshSuites({ showLoading: false })"
       />
     </main>
 
+    <ApplicationDialog
+      :visible="settingsOpen"
+      :title="t('app.suiteCenter.channelSettings')"
+      width="min(28rem,100%)"
+      data-ui="suite-settings"
+      :style="{ background: 'var(--vdl-bg-panel)', color: 'var(--vdl-text-primary)' }"
+      @close="settingsOpen = false"
+    >
+      <section data-ui="suite-source">
+        <strong>{{ t('app.suiteCenter.source') }}</strong>
+        <p>
+          {{
+            t('app.suiteCenter.lastSync', {
+              time: refreshedAt
+                ? new Date(refreshedAt * 1000).toLocaleString()
+                : t('app.suiteCenter.never'),
+            })
+          }}
+        </p>
+        <VeyButton
+          size="small"
+          :disabled="syncing"
+          data-ui="suite-source-toggle"
+          @click="toggleOnline"
+          >{{
+            t(onlineEnabled ? 'app.suiteCenter.disableSource' : 'app.suiteCenter.enableSource')
+          }}</VeyButton
+        >
+      </section>
+      <strong>{{ t(testChannel ? 'app.suiteCenter.channel' : 'app.suiteCenter.stable') }}</strong>
+      <p>{{ t('app.suiteCenter.channelScope') }}</p>
+      <p v-if="confirmChannel" role="alert">
+        {{ t(testChannel ? 'app.suiteCenter.leaveHint' : 'app.suiteCenter.joinHint') }}
+      </p>
+      <template #footer>
+        <VeyButton type="secondary" @click="settingsOpen = false">{{
+          t('common.cancel')
+        }}</VeyButton>
+        <VeyButton
+          type="primary"
+          data-ui="suite-change-channel"
+          :loading="savingChannel"
+          :disabled="savingChannel"
+          @click="changeChannel"
+          >{{
+            t(
+              confirmChannel
+                ? 'common.confirm'
+                : testChannel
+                  ? 'app.suiteCenter.leave'
+                  : 'app.suiteCenter.join',
+            )
+          }}</VeyButton
+        >
+      </template>
+    </ApplicationDialog>
     <SuiteDetailDialog
+      :upgrade-task="
+        selectedCard?.instance ? upgrades[selectedCard.instance.instanceId] : undefined
+      "
+      :snapshot="selectedCard?.instance ? health[selectedCard.instance.instanceId] : undefined"
+      :checking-health="checkingHealth"
+      :health-updated-at="healthUpdatedAt"
+      :health-error="healthError"
+      @refresh-health="refreshHealth"
+      :resolve-node="nodeName"
+      :library="libraryMode"
+      :failure="selectedCard?.failure"
+      :node-id="currentNodeId"
       :suite="selectedCard?.suite ?? null"
       :instance="selectedCard?.instance"
       :task="selectedCard?.task"
@@ -347,9 +657,15 @@ watch(currentNodeId, () => {
       :node-unavailable="currentNodeUnavailable"
       :polling-error="selectedCard?.task ? pollingErrors[selectedCard.task.taskId] : undefined"
       @close="closeDetail"
+      :downloading="!!selectedCard && !!downloadFor(selectedCard.suite.suiteId)"
+      @cancel-download="selectedCard && downloadFor(selectedCard.suite.suiteId)?.abort()"
+      @upgrade="
+        (id) =>
+          selectedCard?.instance && upgradeSuite(selectedCard.suite, selectedCard.instance, id)
+      "
       @install="
-        (packageId, adoptRetainedData) =>
-          selectedCard && installSuite(selectedCard.suite, packageId, adoptRetainedData)
+        (packageId, adoptRetainedData, autoEnable) =>
+          selectedCard && installSuite(selectedCard.suite, packageId, adoptRetainedData, autoEnable)
       "
       @enable="
         selectedCard?.instance &&
@@ -366,6 +682,7 @@ watch(currentNodeId, () => {
     />
 
     <SuiteDangerDialogs
+      :resolve-node="nodeName"
       :delete-target="deleteTarget"
       :package-version="
         deleteTarget?.versions.find((item) => item.packageId === deletePackageId)?.version
@@ -388,9 +705,34 @@ watch(currentNodeId, () => {
 </template>
 
 <style scoped>
-.suite-center {
+[data-ui='suite-source'] {
   display: grid;
-  grid-template-columns: minmax(10rem, 13rem) minmax(0, 1fr);
+  grid-template-columns: 1fr auto;
+  gap: var(--vdl-space-2);
+  align-items: center;
+  border-bottom: 1px solid var(--vdl-border-default);
+  padding-bottom: var(--vdl-space-4);
+  margin-bottom: var(--vdl-space-4);
+}
+[data-ui='suite-source'] p {
+  grid-column: 1/-1;
+  margin: 0;
+  grid-row: 2;
+  font-size: var(--vdl-font-size-sm);
+}
+
+.notice {
+  padding: var(--vdl-space-3) var(--vdl-space-4) 0;
+  font: var(--vdl-font-body-sm);
+  color: var(--vdl-text-secondary);
+}
+.suite-toolbar.library {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+.suite-center {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -399,18 +741,37 @@ watch(currentNodeId, () => {
 }
 
 .suite-categories {
+  box-sizing: border-box;
+  width: clamp(8rem, 20cqi, 13rem);
   display: flex;
   min-height: 0;
   flex-direction: column;
-  gap: var(--vdl-space-4);
-  padding: var(--vdl-space-5) var(--vdl-space-3);
-  border-right: 1px solid var(--vdl-border-subtle);
-  background: var(--vdl-bg-panel);
+  overflow: hidden;
+  gap: var(--vdl-space-3);
+  padding: var(--vdl-space-4) var(--vdl-space-3);
+  margin: var(--vdl-space-3) 0 var(--vdl-space-3) var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
 }
 
+.suite-categories__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.suite-settings-button {
+  align-self: flex-start;
+}
 .suite-categories__title {
-  padding-inline: var(--vdl-space-2);
-  font: var(--vdl-font-title);
+  padding: var(--vdl-space-1) var(--vdl-space-3) var(--vdl-space-2);
+  font-size: var(--vdl-font-size-xs, 0.75rem);
+  line-height: 1.5;
+  color: var(--vdl-text-muted);
+  font-weight: 600;
+}
+.suite-categories__list + .suite-categories__title {
+  margin-top: var(--vdl-space-4);
+  padding-top: var(--vdl-space-4);
+  border-top: 1px solid var(--vdl-border-subtle);
 }
 
 .suite-categories__list {
@@ -423,10 +784,10 @@ watch(currentNodeId, () => {
   align-items: center;
   justify-content: space-between;
   gap: var(--vdl-space-3);
-  padding: var(--vdl-space-3);
+  padding: var(--vdl-space-2) var(--vdl-space-3) var(--vdl-space-2) var(--vdl-space-4);
   border: 0;
   border-radius: var(--vdl-radius-md);
-  color: var(--vdl-text-secondary);
+  color: var(--vdl-text-primary);
   font: var(--vdl-font-body-sm);
   text-align: left;
   background: transparent;
@@ -439,8 +800,20 @@ watch(currentNodeId, () => {
 }
 
 .suite-category.is-active {
+  position: relative;
+  font-weight: 600;
   color: var(--vdl-primary);
   background: var(--vdl-bg-active);
+}
+
+.suite-category.is-active::before {
+  content: '';
+  position: absolute;
+  inset-block: var(--vdl-space-2);
+  inset-inline-start: var(--vdl-space-1);
+  width: 3px;
+  border-radius: var(--vdl-radius-pill);
+  background: var(--vdl-primary);
 }
 
 .suite-category:focus-visible {
@@ -464,9 +837,16 @@ watch(currentNodeId, () => {
   display: grid;
   grid-template-columns: minmax(12rem, 1fr) minmax(9rem, 12rem) auto auto;
   gap: var(--vdl-space-3);
-  padding: var(--vdl-space-4) var(--vdl-space-5);
-  border-bottom: 1px solid var(--vdl-border-subtle);
-  background: var(--vdl-bg-panel);
+  align-items: center;
+  margin: var(--vdl-space-3) var(--vdl-space-3) 0;
+  padding: var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
+}
+
+.suite-toolbar[data-glass-mode='solid'],
+.suite-categories[data-glass-mode='solid'] {
+  border-color: var(--vdl-border-subtle);
+  box-shadow: none;
 }
 
 .suite-toolbar__action :deep(.vl-button-content) {
@@ -482,7 +862,7 @@ watch(currentNodeId, () => {
   min-height: 0;
   flex: 1;
   overflow: auto;
-  padding: var(--vdl-space-5);
+  padding: var(--vdl-space-3);
 }
 
 .suite-grid {
@@ -503,40 +883,23 @@ watch(currentNodeId, () => {
   place-items: stretch;
 }
 
-@media (max-width: 680px) {
-  .suite-center {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
+@container (max-width: 760px) {
   .suite-categories {
-    display: block;
-    padding: var(--vdl-space-2) var(--vdl-space-3);
-    border-right: 0;
-    border-bottom: 1px solid var(--vdl-border-subtle);
+    padding: var(--vdl-space-3) var(--vdl-space-2);
   }
-
-  .suite-categories__title {
-    display: none;
-  }
-
-  .suite-categories__list {
-    display: flex;
-    overflow-x: auto;
-  }
-
   .suite-category {
-    flex: 0 0 auto;
-    padding: var(--vdl-space-2) var(--vdl-space-3);
+    padding: var(--vdl-space-2);
+    padding-inline-start: var(--vdl-space-3);
+    gap: var(--vdl-space-1);
+    overflow-wrap: anywhere;
   }
-
-  .suite-toolbar {
-    grid-template-columns: minmax(0, 1fr) minmax(8rem, 0.7fr);
+  .suite-toolbar,
+  .suite-toolbar.library {
+    grid-template-columns: minmax(0, 1fr) auto auto;
     padding: var(--vdl-space-3);
   }
-
-  .suite-results {
-    padding: var(--vdl-space-3);
+  .suite-toolbar:not(.library) > :first-child {
+    grid-column: 1 / -1;
   }
 
   .suite-grid {

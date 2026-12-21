@@ -41,7 +41,16 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_active ON auth_sessions (user_id, e
 -- 系统配置
 
 -- 系统安全配置。单行宽表，id 固定为 1。
+CREATE TABLE IF NOT EXISTS suite_index (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    body BLOB NOT NULL,
+    signature BLOB NOT NULL,
+    refreshed_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS system_config (
+    suite_test_channel INTEGER NOT NULL DEFAULT 0 CHECK (suite_test_channel IN (0,1)),
+    suite_online_enabled INTEGER NOT NULL DEFAULT 1 CHECK (suite_online_enabled IN (0,1)),
     id INTEGER PRIMARY KEY CHECK (id = 1),
 
     -- 当前安全入口路径，空字符串表示关闭。
@@ -1126,7 +1135,27 @@ CREATE INDEX idx_disk_operations_node_created
 -- 套件安装任务
 
 -- 持久化套件安装任务，支持窗口关闭和 Master 重启后的进度恢复。
+-- 升级意图与旧实例同时保留，允许主控重启后重新确认节点结果。
+-- 历史仅保留版本与结果，不占用可删除的旧包。
+CREATE TABLE IF NOT EXISTS suite_upgrade_tasks (
+    task_id TEXT PRIMARY KEY,
+    instance_id TEXT NOT NULL REFERENCES suite_instances(instance_id) ON DELETE CASCADE,
+    from_version TEXT NOT NULL,
+    to_version TEXT NOT NULL,
+    started_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    finished_at INTEGER,
+    error TEXT
+);
+CREATE UNIQUE INDEX idx_active_suite_upgrade ON suite_upgrade_tasks(instance_id) WHERE finished_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS suite_upgrades (
+    instance_id TEXT PRIMARY KEY REFERENCES suite_instances(instance_id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES suite_packages(package_id) ON DELETE RESTRICT,
+    prior_status TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS suite_install_tasks (
+    auto_enable INTEGER NOT NULL DEFAULT 0 CHECK (auto_enable IN (0,1)),
     task_id TEXT PRIMARY KEY,
     instance_id TEXT NOT NULL,
     suite_id TEXT NOT NULL,

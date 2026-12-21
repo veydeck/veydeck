@@ -4,7 +4,7 @@ use crate::state::DbPool;
 use crate::types::{ApiError, ApiResult, new_uuid_v7};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use veydeck_contracts::api::ErrorCode;
 
 /// 套件清单顶层结构。
@@ -173,6 +173,10 @@ pub struct SuitePackageSnapshot {
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SuiteCatalogItem {
+    /// 与节点数据卷归属匹配的项目名，不能由套件 ID 推断。
+    pub compose_project_name: String,
+    pub recommended_package_id: Option<String>,
+    pub has_update: bool,
     pub versions: Vec<SuitePackageItem>,
     pub suite_id: String,
     pub version: String,
@@ -191,6 +195,14 @@ pub struct SuiteCatalogItem {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SuitePackageItem {
+    /// 仅在本地同版本与官方摘要冲突时返回。
+    pub conflicting_checksum: Option<String>,
+    pub online: bool,
+    pub upgradeable: bool,
+    pub prerelease: bool,
+    pub installable: bool,
+    pub size_bytes: i64,
+    pub node_ids: Vec<String>,
     pub package_id: String,
     pub version: String,
     pub name: String,
@@ -222,6 +234,12 @@ pub struct SuiteInstanceSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SuiteListResponse {
+    pub online_enabled: bool,
+    pub refreshed_at: Option<i64>,
+    pub test_channel: bool,
+    /// 只统计被通道过滤的版本涉及的不同套件。
+    pub hidden_prerelease_suites: usize,
+    pub hidden_prereleases: usize,
     pub catalog: Vec<SuiteCatalogItem>,
     pub instances: Vec<SuiteInstanceSummary>,
 }
@@ -230,6 +248,8 @@ pub struct SuiteListResponse {
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SuiteInstallTaskRecord {
+    #[serde(default)]
+    pub auto_enable: bool,
     pub package_id: String,
     pub version: String,
     pub checksum: String,
@@ -271,15 +291,30 @@ pub struct SuiteAppEntryRecord {
     pub enabled: i64,
 }
 
-/// 读取套件中心列表。
-pub async fn list_suites(
+/// 通道开关对全部节点生效，首次启动的空配置表按正式通道处理。
+pub async fn test_channel_enabled(
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT suite_test_channel FROM system_config WHERE id=1), 0)",
+    )
+    .fetch_one(db)
+    .await
+}
+
+/// 本地库保留所有包；普通目录只展示本通道的版本及当前节点绑定的包。
+pub async fn list_catalog(
     pool: &DbPool,
     locale: Option<&str>,
     node_id: Option<&str>,
+    library: bool,
 ) -> sqlx::Result<SuiteListResponse> {
-    let catalog_rows = sqlx::query_as::<_, SuiteCatalogRow>(
+    let test_channel = test_channel_enabled(pool).await?;
+    let mut hidden_suite_ids = HashSet::new();
+    let mut hidden_prereleases = 0;
+    let mut catalog_rows = sqlx::query_as::<_, SuiteCatalogRow>(
         r#"
-        SELECT package_id, suite_id,
+        SELECT package_id, suite_id, CASE WHEN ?1 THEN length(CAST(package_json AS BLOB)) ELSE 0 END AS size_bytes,
                version,
                manifest_json,
                status,
@@ -290,44 +325,57 @@ pub async fn list_suites(
         ORDER BY created_at DESC, package_id DESC
         "#,
     )
+    .bind(library)
     .fetch_all(pool)
     .await?;
+    let online_enabled = crate::api::suites::online::enabled(pool).await?;
+    let mut refreshed_at = None;
+    let mut conflicts = HashMap::new();
+    if online_enabled {
+        let (groups, at) = crate::api::suites::online::cached(pool).await?;
+        refreshed_at = at;
+        for group in groups {
+            for release in group.versions {
+                let meta = &release.manifest.metadata;
+                // 同版本不同摘要不得静默复用。保留本地记录用于查看占用和手动处理。
+                if let Some(local) = catalog_rows
+                    .iter()
+                    .find(|row| row.suite_id == meta.suite_id && row.version == meta.version)
+                {
+                    if local.checksum != release.sha256 {
+                        conflicts.insert(local.package_id.clone(), release.sha256);
+                    }
+                    continue;
+                }
+                if library {
+                    continue;
+                }
+                catalog_rows.push(SuiteCatalogRow {
+                    package_id: format!("online:{}", release.sha256),
+                    size_bytes: release.size_bytes,
+                    suite_id: meta.suite_id.clone(),
+                    version: meta.version.clone(),
+                    manifest_json: serde_json::to_string(&release.manifest)
+                        .map_err(|e| sqlx::Error::Encode(Box::new(e)))?,
+                    status: "available".into(),
+                    checksum: release.sha256,
+                    created_at: release.published_at.clone(),
+                    updated_at: release.published_at,
+                    online_icon: Some(group.icon.clone()),
+                });
+            }
+        }
+    }
     // name/summary 需要根据请求语言从 manifest_json 解析，不能直接使用表中的默认文案。
-    let counts = sqlx::query_as::<_, (String, i64)>(
-        "SELECT package_id, COUNT(*) FROM suite_instances GROUP BY package_id",
+    let mut occupants = HashMap::<String, Vec<String>>::new();
+    for (id, node) in sqlx::query_as::<_, (String, String)>(
+        "SELECT package_id,node_id FROM suite_instances ORDER BY node_id",
     )
     .fetch_all(pool)
     .await?
-    .into_iter()
-    .collect::<HashMap<_, _>>();
-    let mut catalog: Vec<SuiteCatalogItem> = Vec::new();
-    for row in catalog_rows {
-        let package_id = row.package_id.clone();
-        let mut item = row.into_catalog_item(locale)?;
-        let count = counts.get(&package_id).copied().unwrap_or(0);
-        let package = SuitePackageItem {
-            package_id,
-            version: item.version.clone(),
-            name: item.name.clone(),
-            summary: item.summary.clone(),
-            icon: item.icon.clone(),
-            checksum: item.checksum.clone(),
-            created_at: item.created_at.clone(),
-            instance_count: count,
-        };
-        if let Some(existing) = catalog
-            .iter_mut()
-            .find(|value| value.suite_id == item.suite_id)
-        {
-            existing.instance_count += count;
-            existing.versions.push(package);
-        } else {
-            item.instance_count = count;
-            item.versions.push(package);
-            catalog.push(item);
-        }
+    {
+        occupants.entry(id).or_default().push(node);
     }
-
     let instances = if let Some(node_id) = node_id {
         sqlx::query_as::<_, SuiteInstanceSummary>(
             r#"
@@ -370,12 +418,107 @@ pub async fn list_suites(
         .await?
     };
 
-    Ok(SuiteListResponse { catalog, instances })
+    let mut rows = catalog_rows
+        .into_iter()
+        .map(|row| (semver::Version::parse(&row.version).ok(), row))
+        .collect::<Vec<_>>();
+    // 稳定排序保留查询给出的同优先级顺序，构建元数据不参与版本比较。
+    rows.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => b.cmp_precedence(a),
+        _ => b.is_some().cmp(&a.is_some()),
+    });
+    let mut catalog: Vec<SuiteCatalogItem> = Vec::new();
+    let mut indices = HashMap::<String, usize>::new();
+    let contracts = crate::services::upgrades::current_supported_suite_contract_versions()
+        .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
+    let platform =
+        semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo package version");
+    for (version, row) in rows {
+        let prerelease = version.as_ref().is_some_and(|v| !v.pre.is_empty());
+        let visible = version.is_some() && (!prerelease || test_channel);
+        let installed = instances.iter().find(|item| item.suite_id == row.suite_id);
+        if !visible && !library && !installed.is_some_and(|i| i.package_id == row.package_id) {
+            if prerelease {
+                hidden_prereleases += 1;
+                hidden_suite_ids.insert(row.suite_id);
+            }
+            continue;
+        }
+        let manifest = serde_json::from_str::<SuiteManifest>(&row.manifest_json)
+            .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+        let conflicting_checksum = conflicts.remove(&row.package_id);
+        let installable = visible
+            && conflicting_checksum.is_none()
+            && row.status == "available"
+            && contracts.contains(&manifest.compatibility.platform_contract_version)
+            && semver::Version::parse(&manifest.metadata.min_veydeck_version)
+                .is_ok_and(|min| platform.cmp_precedence(&min).is_ge());
+        let package_id = row.package_id.clone();
+        let size_bytes = row.size_bytes;
+        let mut item = row.into_catalog_item(&manifest, locale);
+        let node_ids = occupants.remove(&package_id).unwrap_or_default();
+        let count = node_ids.len() as i64;
+        let package = SuitePackageItem {
+            conflicting_checksum,
+            online: package_id.starts_with("online:"),
+            upgradeable: installable
+                && installed
+                    .and_then(|i| semver::Version::parse(&i.version).ok())
+                    .is_some_and(|old| {
+                        version
+                            .as_ref()
+                            .is_some_and(|v| veydeck_upgrade::suite::can_upgrade_suite(&old, v))
+                    }),
+            package_id: package_id.clone(),
+            prerelease,
+            installable,
+            size_bytes,
+            node_ids: if library { node_ids } else { Vec::new() },
+            version: item.version.clone(),
+            name: item.name.clone(),
+            summary: item.summary.clone(),
+            icon: item.icon.clone(),
+            checksum: item.checksum.clone(),
+            created_at: item.created_at.clone(),
+            instance_count: count,
+        };
+        let index = *indices.entry(item.suite_id.clone()).or_insert_with(|| {
+            catalog.push(item.clone());
+            catalog.len() - 1
+        });
+        let group = &mut catalog[index];
+        // 已安装实例优先推荐最高可升级版本，避免更高的仅限新装版本遮住合法目标。
+        if installable
+            && (group.recommended_package_id.is_none()
+                || (!group.has_update && package.upgradeable))
+        {
+            item.recommended_package_id = Some(package_id);
+            item.has_update = package.upgradeable;
+            item.versions = std::mem::take(&mut group.versions);
+            item.instance_count = group.instance_count;
+            *group = item;
+        }
+        group.instance_count += count;
+        group.versions.push(package);
+    }
+    catalog.sort_by(|a, b| a.name.cmp(&b.name).then(a.suite_id.cmp(&b.suite_id)));
+    Ok(SuiteListResponse {
+        online_enabled,
+        refreshed_at,
+        catalog,
+        instances,
+        test_channel,
+        hidden_prerelease_suites: hidden_suite_ids.len(),
+        hidden_prereleases,
+    })
 }
 
 #[derive(Debug, FromRow)]
 struct SuiteCatalogRow {
+    #[sqlx(skip)]
+    online_icon: Option<String>,
     package_id: String,
+    size_bytes: i64,
     suite_id: String,
     version: String,
     manifest_json: String,
@@ -385,18 +528,27 @@ struct SuiteCatalogRow {
     updated_at: String,
 }
 
+/// 安装和目录查询共用清单中的项目命名规则。
+pub(crate) fn build_compose_project_name(slug: &str) -> String {
+    format!("veydeck-{slug}")
+}
+
 impl SuiteCatalogRow {
-    fn into_catalog_item(self, locale: Option<&str>) -> sqlx::Result<SuiteCatalogItem> {
-        let manifest = serde_json::from_str::<SuiteManifest>(&self.manifest_json)
-            .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
+    /// 根据请求语言生成版本条目，资源始终绑定不可变包。
+    fn into_catalog_item(self, manifest: &SuiteManifest, locale: Option<&str>) -> SuiteCatalogItem {
         // 图标路径仍使用清单原始值，只有用户可见文案参与国际化覆盖。
         let metadata = manifest.localized_metadata(locale);
-        Ok(SuiteCatalogItem {
+        SuiteCatalogItem {
+            compose_project_name: build_compose_project_name(&manifest.metadata.slug),
+            recommended_package_id: None,
+            has_update: false,
             versions: Vec::new(),
-            icon: format!(
-                "/api/v1/suite-packages/{}/{}",
-                self.package_id, manifest.metadata.icon
-            ),
+            icon: self.online_icon.unwrap_or_else(|| {
+                format!(
+                    "/api/v1/suite-packages/{}/{}",
+                    self.package_id, manifest.metadata.icon
+                )
+            }),
             suite_id: self.suite_id,
             version: self.version,
             name: metadata.name,
@@ -407,7 +559,7 @@ impl SuiteCatalogRow {
             updated_at: self.updated_at,
             category: manifest.metadata.category.clone(),
             instance_count: 0,
-        })
+        }
     }
 }
 
@@ -552,6 +704,10 @@ pub async fn delete_packages(
         "SELECT package_id, version, node_id, instance_id, NULL AS task_id FROM suite_instances
          WHERE suite_id = ?1 AND (?2 IS NULL OR package_id = ?2)
          UNION ALL
+         SELECT p.package_id, p.version, i.node_id, i.instance_id, NULL FROM suite_upgrades u
+         JOIN suite_instances i ON i.instance_id=u.instance_id JOIN suite_packages p ON p.package_id=u.target_id
+         WHERE p.suite_id=?1 AND (?2 IS NULL OR p.package_id=?2)
+         UNION ALL
          SELECT package_id, version, node_id, instance_id, task_id FROM suite_install_tasks
          WHERE suite_id = ?1 AND (?2 IS NULL OR package_id = ?2) AND is_finished = 0",
     )
@@ -598,8 +754,16 @@ pub async fn reserve_installation(
         ));
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    crate::api::suites::online::ensure_consistent_package(&mut tx, &task.package_id).await?;
+    let version = semver::Version::parse(&task.version)
+        .map_err(|_| ApiError::validation("invalid suite version"))?;
+    if !version.pre.is_empty() && !test_channel_enabled(&mut *tx).await? {
+        return Err(ApiError::validation(
+            "suite prerelease requires the test channel",
+        ));
+    }
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM suite_packages WHERE package_id = ? AND suite_id = ? AND version = ? AND checksum = ?)",
+        "SELECT EXISTS(SELECT 1 FROM suite_packages WHERE package_id = ? AND suite_id = ? AND version = ? AND checksum = ? AND status = 'available')",
     ).bind(&task.package_id).bind(&task.suite_id).bind(&task.version).bind(&task.checksum)
         .fetch_one(&mut *tx).await?;
     if !exists {
@@ -729,7 +893,7 @@ pub async fn update_instance_status(
         UPDATE suite_instances
            SET status = ?2,
                last_error = ?3
-         WHERE instance_id = ?1
+         WHERE instance_id = ?1 AND status != 'upgrading'
         "#,
     )
     .bind(instance_id)
@@ -747,6 +911,16 @@ pub async fn replace_instance_app_entries(
     entries: &[SuiteAppEntryRecord],
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    write_entries(&mut tx, instance_id, entries).await?;
+    tx.commit().await
+}
+
+/// 升级时入口与实例版本必须在同一事务中生效。
+pub(crate) async fn write_entries(
+    tx: &mut sqlx::SqliteConnection,
+    instance_id: &str,
+    entries: &[SuiteAppEntryRecord],
+) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM suite_app_entries WHERE suite_instance_id = ?1")
         .bind(instance_id)
         .execute(&mut *tx)
@@ -792,7 +966,6 @@ pub async fn replace_instance_app_entries(
         .await?;
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -823,8 +996,8 @@ pub async fn insert_install_task<'e>(
         r#"
         INSERT INTO suite_install_tasks (
             task_id, instance_id, suite_id, node_id, progress_percent, status,
-            current_step, current_image, is_finished, error, cancel_requested, package_id, version, checksum
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            current_step, current_image, is_finished, error, cancel_requested, package_id, version, checksum, auto_enable
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         "#,
     )
     .bind(&task.task_id)
@@ -838,7 +1011,7 @@ pub async fn insert_install_task<'e>(
     .bind(task.is_finished)
     .bind(&task.error)
     .bind(task.cancel_requested)
-    .bind(&task.package_id).bind(&task.version).bind(&task.checksum)
+    .bind(&task.package_id).bind(&task.version).bind(&task.checksum).bind(task.auto_enable)
     .execute(pool)
     .await?;
     Ok(())
@@ -889,7 +1062,7 @@ pub async fn mark_install_task_canceling(
             status = CASE WHEN is_finished = 0 THEN 'canceling' ELSE status END,
             current_step = CASE WHEN is_finished = 0 THEN 'canceling' ELSE current_step END,
             updated_at = (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        WHERE task_id = ?1
+        WHERE task_id = ?1 AND is_finished = 0 AND current_step != 'enabling'
         "#,
     )
     .bind(task_id)
@@ -1018,6 +1191,7 @@ mod install_task_tests {
 
     fn task(task_id: &str, suite_id: &str) -> SuiteInstallTaskRecord {
         SuiteInstallTaskRecord {
+            auto_enable: false,
             package_id: format!("package-{suite_id}"),
             version: "1.0.0".to_string(),
             checksum: "checksum".to_string(),
@@ -1253,7 +1427,7 @@ mod install_task_tests {
             .unwrap();
         }
 
-        let result = list_suites(&pool, Some("zh-CN"), Some("local"))
+        let result = list_catalog(&pool, Some("zh-CN"), Some("local"), false)
             .await
             .unwrap();
         assert_eq!(result.instances.len(), 1);

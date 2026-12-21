@@ -6,7 +6,6 @@ use crate::services::{
 use crate::state::AppState;
 use crate::state::DbPool;
 use sqlx::sqlite::SqlitePoolOptions;
-use std::path::Path;
 use tokio::sync::RwLock;
 use veydeck_contracts::types::DockerServiceStatus;
 
@@ -17,13 +16,7 @@ pub async fn setup_test_db() -> DbPool {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let migration_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    sqlx::migrate::Migrator::new(migration_path)
-        .await
-        .unwrap()
-        .run(&pool)
-        .await
-        .unwrap();
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     pool
 }
 

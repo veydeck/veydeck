@@ -10,6 +10,7 @@ import type {
 import { VeyButton, VeyCheckbox } from '@/components/ui'
 
 const props = defineProps<{
+  resolveNode: (id: string) => string
   deleteTarget: SuiteCatalogItem | null
   packageVersion?: string
   occupants: SuitePackageOccupant[]
@@ -55,8 +56,7 @@ watch(
       <div v-if="occupants.length" role="alert" data-ui="suite-delete-occupants">
         <p>{{ t('app.suiteCenter.packageInUse') }}</p>
         <div v-for="item in occupants" :key="`${item.instanceId}:${item.taskId}`">
-          {{ item.nodeId }} · {{ item.version }} · {{ item.instanceId }}
-          <span v-if="item.taskId"> · {{ item.taskId }}</span>
+          {{ resolveNode(item.nodeId) }} · {{ item.version }}
         </div>
       </div>
     </div>
@@ -80,6 +80,9 @@ watch(
   >
     <div class="danger-dialog" data-ui="suite-uninstall-confirmation">
       <p>{{ t('app.suiteCenter.uninstallConfirm', { name: uninstallSuite?.name }) }}</p>
+      <p v-if="uninstallInstance">
+        {{ resolveNode(uninstallInstance.nodeId) }} · {{ uninstallInstance.version }}
+      </p>
       <VeyCheckbox v-model="removeData" :disabled="busy">
         {{ t('app.suiteCenter.removeData') }}
       </VeyCheckbox>

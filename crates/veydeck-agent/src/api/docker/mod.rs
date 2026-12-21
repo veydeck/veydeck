@@ -318,6 +318,17 @@ pub fn docker_router() -> Router<Arc<AppState>> {
             "/suites/entry-https",
             get(|| async { ApiResponse::success_with_raw("Suite HTTPS", true).into_response() }),
         )
+        .route(
+            "/suites/backups",
+            get(suites::backups::list).post(suites::backups::create),
+        )
+        .route(
+            "/suites/backups/{id}/restore",
+            post(suites::backups::restore),
+        )
+        .route("/suites/health", get(suites::diagnostics::health))
+        .route("/suites/storage", get(suites::diagnostics::storage))
+        .route("/suites/upgrade-https", post(suites::upgrade::upgrade))
         .route("/suites/install-https", post(suites::install_suite))
         .route("/suites/install-progress", get(suites::install_progress))
         .route(

@@ -57,7 +57,7 @@ function stepLabel() {
         {{ t('common.retry') }}
       </VeyButton>
     </div>
-    <div v-if="!task.isFinished" class="install-task__actions">
+    <div v-if="!task.isFinished && task.currentStep !== 'enabling'" class="install-task__actions">
       <VeyButton
         size="small"
         type="secondary"

@@ -514,12 +514,19 @@ fn apply_operation_context(
     }
 }
 
-/// Docker 安装最长执行 1800 秒，额外预留结果返回时间。
+/// 节点归档和解包时间取决于数据量，列表仍使用普通请求超时。
+fn is_suite_backup_write(path: &str) -> bool {
+    path.ends_with("/agent/docker/suites/backups")
+        || (path.contains("/agent/docker/suites/backups/") && path.ends_with("/restore"))
+}
+
+/// Docker 安装和离线备份预留半小时及结果返回时间。
 fn long_running_request_timeout(path: &str) -> Duration {
-    if path
-        .split('?')
-        .next()
-        .is_some_and(|value| value.ends_with("/agent/docker/install"))
+    if is_suite_backup_write(path)
+        || path
+            .split('?')
+            .next()
+            .is_some_and(|value| value.ends_with("/agent/docker/install"))
     {
         Duration::from_secs(1_810)
     } else {
@@ -528,8 +535,10 @@ fn long_running_request_timeout(path: &str) -> Duration {
 }
 
 fn is_long_running_request(path: &str) -> bool {
-    path.contains("/agent/docker/install")
+    is_suite_backup_write(path)
+        || path.contains("/agent/docker/install")
         || path.contains("/agent/docker/suites/install")
+        || path.ends_with("/agent/docker/suites/upgrade-https")
         || (path.contains("/agent/docker/suite/") && path.ends_with("/enable-https"))
         || path.contains("/agent/docker/daemon/settings")
         || path.contains("/agent/docker/system/prune")

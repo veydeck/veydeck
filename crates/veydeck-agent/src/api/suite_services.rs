@@ -395,6 +395,31 @@ fn service_arguments(
     Ok(args)
 }
 
+/// 只列出由平台分配且归属文件与目录吻合的业务目录，卸载保留的数据仍可发现。
+pub(crate) async fn owned_directories() -> ApiResult<Vec<(String, String, PathBuf)>> {
+    let _guard = RESOURCE_LOCK.lock().await;
+    let root = data_root();
+    let mut dirs = match tokio::fs::read_dir(&root).await {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut result = vec![];
+    while let Some(entry) = dirs.next_entry().await? {
+        let path = entry.path();
+        if !entry.file_type().await?.is_dir() || check_resource_path(&path).await.is_err() {
+            continue;
+        }
+        if let Ok(Some(owner)) = read_owner(&path).await
+            && validate_owner(&owner).is_ok()
+            && resource_directory(&root, &owner.suite_id).is_ok_and(|expected| expected == path)
+        {
+            result.push((owner.project, owner.instance_id, path));
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

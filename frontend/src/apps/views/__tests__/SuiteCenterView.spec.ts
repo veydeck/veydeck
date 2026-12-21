@@ -16,15 +16,35 @@ const state = vi.hoisted(() => ({
   value: {} as Record<string, unknown>,
 }))
 
+vi.mock('@/stores/window-manager', () => ({
+  useWindowManagerStore: () => ({ openWindowWithPayload: vi.fn() }),
+}))
+vi.mock('@/api/modules/suites', () => ({
+  suitesApi: { preflight: async () => ({ success: true }) },
+}))
+vi.mock('@/api/modules/docker', () => ({
+  dockerApi: {
+    forNode: () => ({
+      suiteStorage: async () => ({ success: true, data: { items: [], partial: false } }),
+    }),
+  },
+}))
 vi.mock('@/apps/views/suite-center/useSuiteCenter', () => ({
   useSuiteCenter: () => state.value,
   validateSuitePackage: vi.fn(() => ({ valid: true })),
 }))
 
 const suite = (suiteId: string, category = 'other'): SuiteCatalogItem => ({
+  composeProjectName: 'veydeck-example',
+  recommendedPackageId: `package-${suiteId}`,
+  hasUpdate: false,
   versions: [
     {
       packageId: `package-${suiteId}`,
+      installable: true,
+      prerelease: false,
+      nodeIds: [],
+      sizeBytes: 20,
       version: '1.0.0',
       name: suiteId,
       summary: '',
@@ -60,6 +80,7 @@ const installed: SuiteInstanceSummary = {
 }
 
 const installingTask: SuiteInstallTaskResponse = {
+  autoEnable: true,
   packageId: 'package-scanner',
   version: '1.0.0',
   checksum: 'checksum',
@@ -79,6 +100,21 @@ const installingTask: SuiteInstallTaskResponse = {
 function setupState() {
   state.value = {
     activeOperations: ref({}),
+    health: ref({}),
+    upgrades: ref({}),
+    refreshHealth: vi.fn(),
+    checkingHealth: ref(false),
+    libraryMode: ref(false),
+    testChannel: ref(false),
+    downloadFor: vi.fn(),
+    onlineEnabled: ref(false),
+    syncing: ref(false),
+    syncError: ref(false),
+    refreshedAt: ref(null),
+    hiddenPrereleaseSuites: ref(0),
+    hiddenPrereleases: ref(0),
+    savingChannel: ref(false),
+    saveChannel: vi.fn().mockResolvedValue(true),
     cancelInstall: vi.fn(),
     catalog: ref([suite('scanner', 'tools'), suite('protocol')]),
     currentNodeId: ref('local'),
@@ -113,6 +149,17 @@ describe('SuiteCenterView', () => {
     setupState()
   })
 
+  it('导航和工具栏继承全局玻璃偏好，套件卡片保持实体背景', () => {
+    const wrapper = mountView()
+    const sidebar = wrapper.get('[data-slot=category-navigation]')
+    const toolbar = wrapper.get('[data-ui=suite-toolbar]')
+    expect(sidebar.element.tagName).toBe('ASIDE')
+    expect(sidebar.attributes('data-glass-profile')).toBe('surface')
+    expect(toolbar.attributes('data-glass-profile')).toBe('control')
+    expect(wrapper.get('[data-ui=suite-card]').attributes('data-glass-profile')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('分类按钮提供选中语义并筛选重复卡片', async () => {
     const wrapper = mountView()
     const toolsButton = wrapper
@@ -124,6 +171,41 @@ describe('SuiteCenterView', () => {
     expect(toolsButton?.attributes('aria-pressed')).toBe('true')
     expect(wrapper.find('[data-slot="scanner"]').exists()).toBe(true)
     expect(wrapper.find('[data-slot="protocol"]').exists()).toBe(false)
+  })
+
+  it('数据页保留分类，选择分类直接返回套件目录', async () => {
+    const wrapper = mountView()
+    expect(wrapper.find('[data-ui=suite-context]').exists()).toBe(false)
+    expect(wrapper.get('aside [data-ui=suite-channel]').attributes('title')).toContain(
+      '套件中心设置',
+    )
+    await wrapper.get('[data-ui=suite-data]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot=suite-storage-note]').exists()).toBe(true)
+    await wrapper.get('[data-ui=suite-category-list] [data-slot=tools]').trigger('click')
+    expect(wrapper.find('[data-slot=scanner]').exists()).toBe(true)
+    expect(wrapper.find('[data-slot=protocol]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('目录卡片只用指示灯提示更新，详情只显示名称和版本', async () => {
+    const item = suite('protocol')
+    item.hasUpdate = true
+    item.versions[0]!.name = item.name
+    state.value.catalog = ref([item])
+    const wrapper = mountView()
+    const card = wrapper.get('[data-ui=suite-card]')
+    expect(card.text()).not.toContain('protocol')
+    expect(card.text()).not.toContain('1.0.0')
+    expect(card.get('[data-ui=suite-update]').attributes('title')).toBe('有新版本可用')
+    await card.get('button').trigger('click')
+    const detail = wrapper.get('[data-slot=suite-detail-content]')
+    expect(detail.text()).not.toContain('protocol')
+    expect(detail.text()).toContain('协议实验室')
+    expect(detail.find('[data-ui=suite-tab-records]').exists()).toBe(false)
+    expect(detail.find('[data-ui=suite-intent]').exists()).toBe(false)
+    expect(detail.get('[data-ui=suite-version-summary]').text()).toContain('最新可安装 1.0.0')
+    wrapper.unmount()
   })
 
   it('名称、套件 ID 和摘要均可用于搜索', async () => {
@@ -170,6 +252,57 @@ describe('SuiteCenterView', () => {
     expect(wrapper.find('[data-ui="suite-refresh"]').attributes('disabled')).toBeDefined()
   })
 
+  it.each([
+    [true, 'success', false],
+    [false, 'success', true],
+    [true, 'failed', true],
+    [true, 'canceled', true],
+  ] as const)(
+    '自动启用 %s，任务结束为 %s 时详情可见性为 %s',
+    async (autoEnable, status, visible) => {
+      const tasks = ref<Record<string, SuiteInstallTaskResponse>>({})
+      state.value.tasksById = tasks
+      const wrapper = mountView()
+      const card = wrapper.get('[data-slot="scanner"]')
+      expect(card.get('[data-ui=suite-status]').classes()).toContain('vl-tag--light')
+      expect(card.text()).not.toMatch(/安装|管理/)
+      await card.get('button').trigger('click')
+      tasks.value = { [installingTask.taskId]: { ...installingTask, autoEnable } }
+      await nextTick()
+      tasks.value = {
+        [installingTask.taskId]: {
+          ...installingTask,
+          autoEnable,
+          status,
+          isFinished: true,
+          currentStep: status === 'failed' ? 'enable_failed' : 'completed',
+        },
+      }
+      await flushPromises()
+      expect(wrapper.find('[data-slot=suite-detail-content]').exists()).toBe(visible)
+      wrapper.unmount()
+    },
+  )
+
+  it('已结束的历史任务不会关闭重新打开的详情', async () => {
+    const wrapper = mountView()
+    await wrapper.get('[data-slot=scanner] button').trigger('click')
+    const tasks = state.value.tasksById as ReturnType<
+      typeof ref<Record<string, SuiteInstallTaskResponse>>
+    >
+    tasks.value = {
+      [installingTask.taskId]: {
+        ...installingTask,
+        isFinished: true,
+        status: 'success',
+        currentStep: 'completed',
+      },
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-slot=suite-detail-content]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('安装任务仅在应用内详情窗口展示进度', async () => {
     state.value.tasksById = ref({ [installingTask.taskId]: installingTask })
     const wrapper = mountView()
@@ -208,7 +341,7 @@ describe('SuiteCenterView', () => {
     wrapper.unmount()
   })
 
-  it('导入失败保留文件供重试，成功后恢复列表', async () => {
+  it('导入失败保留文件，重试成功后展示汇总并刷新目录', async () => {
     const importSuite = state.value.importSuite as ReturnType<typeof vi.fn>
     importSuite.mockResolvedValueOnce({ valid: false }).mockResolvedValueOnce({ valid: true })
     const wrapper = mountView()
@@ -224,12 +357,44 @@ describe('SuiteCenterView', () => {
     expect(wrapper.find('[data-ui="suite-import-view"]').exists()).toBe(true)
     expect(wrapper.find('[data-slot="selected-package"]').text()).toBe('security-tools.vsp')
 
-    await wrapper.find('[data-ui="suite-confirm-import"]').trigger('click')
+    await wrapper.find('[data-ui="suite-retry-import"]').trigger('click')
     await flushPromises()
     expect(importSuite).toHaveBeenCalledTimes(2)
     expect(importSuite).toHaveBeenLastCalledWith(file)
+    expect(wrapper.text()).toContain('导入成功')
+    expect(state.value.refreshSuites).toHaveBeenCalledTimes(2)
+    await wrapper.get('[data-ui="suite-import-header-back"]').trigger('click')
     expect(wrapper.find('[data-ui="suite-import-view"]').exists()).toBe(false)
     expect(wrapper.find('[data-ui="suite-toolbar"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('通道设置需要二次确认，节点离线仍可浏览版本库', async () => {
+    state.value.currentNodeUnavailable = ref(true)
+    const wrapper = mountView()
+    expect(wrapper.find('[data-ui="node-unavailable"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-ui="suite-card"]')).toHaveLength(2)
+    await wrapper.get('[data-ui="suite-channel"]').trigger('click')
+    await wrapper.get('[data-ui="suite-change-channel"]').trigger('click')
+    expect(state.value.saveChannel).not.toHaveBeenCalled()
+    await wrapper.get('[data-ui="suite-change-channel"]').trigger('click')
+    expect(state.value.saveChannel).toHaveBeenCalledWith(true)
+    await flushPromises()
+    await wrapper.get('[data-ui="suite-library"]').trigger('click')
+    expect((state.value.libraryMode as ReturnType<typeof ref<boolean>>).value).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('正式通道仅有预发布包时展示管理提示，不提供安装入口', async () => {
+    state.value.catalog = ref([])
+    state.value.phase = ref('empty')
+    state.value.hiddenPrereleaseSuites = ref(6)
+    state.value.hiddenPrereleases = ref(8)
+    const wrapper = mountView()
+    expect(wrapper.get('[data-ui="hidden-prereleases"]').text()).toContain(
+      '已隐藏 6 个套件的 8 个预发布版本',
+    )
+    expect(wrapper.find('[data-ui="suite-install-action"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

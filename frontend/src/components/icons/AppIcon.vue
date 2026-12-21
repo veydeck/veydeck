@@ -19,7 +19,12 @@ const props = withDefaults(
 
 const isImageIcon = computed(() => {
   const value = props.name.trim()
-  return value.startsWith('/') || value.startsWith('http://') || value.startsWith('https://')
+  return (
+    value.startsWith('data:image/png;base64,') ||
+    value.startsWith('/') ||
+    value.startsWith('http://') ||
+    value.startsWith('https://')
+  )
 })
 
 const fallbackImage = versionStaticAsset('/images/apps/fallback.png')

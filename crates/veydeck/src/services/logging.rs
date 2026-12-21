@@ -1510,6 +1510,9 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
             "suite_install_start",
             "suite_install_completed",
             "suite_enable",
+            "suite_upgrade",
+            "suite_channel_changed",
+            "suite_source_changed",
         ]
     ),
     events!(

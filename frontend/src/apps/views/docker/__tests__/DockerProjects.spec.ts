@@ -146,6 +146,16 @@ describe('DockerProjects deployment dialogs', () => {
     setupStore()
   })
 
+  it('响应同一个套件项目的重复定位请求', async () => {
+    const wrapper = mountView()
+    await wrapper.setProps({ projectRequest: { name: 'demo' } })
+    await wrapper.setProps({ projectRequest: { name: 'demo' } })
+    expect(state.docker.fetchComposeProjectDetail).toHaveBeenCalledTimes(2)
+    expect(state.docker.fetchComposeProjectDetail).toHaveBeenLastCalledWith('demo')
+    expect(state.docker.redeployComposeProject).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('在项目列表标明外部部署并只提供详情入口', async () => {
     const project: DockerProjectSummary = {
       name: 'homebox-test',

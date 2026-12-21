@@ -1,3 +1,9 @@
+import type {
+  SuiteBackup,
+  SuiteBackupResource,
+  SuiteHealth,
+  SuiteStorage,
+} from '@/api/interface/suites'
 import http from '@/api'
 import * as docker from '../interface/docker'
 import type { AxiosProgressEvent } from 'axios'
@@ -18,6 +24,30 @@ const buildDockerPath = (path: string, nodeId?: string) => {
 }
 
 const createScopedDockerApi = (nodeId?: string) => ({
+  suiteBackups: (resource: SuiteBackupResource) =>
+    http.get<SuiteBackup[]>(buildDockerPath('/agent/docker/suites/backups', nodeId), {
+      ...resource,
+    }),
+  backupSuite: (resource: SuiteBackupResource) =>
+    http.post<SuiteBackup>(buildDockerPath('/agent/docker/suites/backups', nodeId), resource, {
+      timeout: 1900000,
+    }),
+  restoreSuite: (resource: SuiteBackupResource, id: string) =>
+    http.post<void>(
+      buildDockerPath(
+        '/agent/docker/suites/backups/' + encodeURIComponent(id) + '/restore',
+        nodeId,
+      ),
+      resource,
+      { timeout: 1900000 },
+    ),
+  suiteHealth: () =>
+    http.get<SuiteHealth[]>(buildDockerPath('/agent/docker/suites/health', nodeId)),
+  suiteStorage: (measure: boolean) =>
+    http.get<{ items: SuiteStorage[]; partial: boolean }>(
+      buildDockerPath('/agent/docker/suites/storage', nodeId),
+      { measure },
+    ),
   fetchStatus: () => {
     return http.get<{ dockerAvailable?: boolean; dockerStatus?: string }>(
       buildDockerPath('/agent/docker/status', nodeId),

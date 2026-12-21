@@ -1,15 +1,15 @@
 import { createI18n } from 'vue-i18n'
 import { defineComponent, nextTick, ref } from 'vue'
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import en from '@/locales/en'
 import zh from '@/locales/zh'
 import SuiteImportWorkspace from '@/apps/views/suite-center/SuiteImportWorkspace.vue'
 
-function mountWorkspace(props: { busy?: boolean } = {}) {
+function mountWorkspace(upload = vi.fn().mockResolvedValue({ valid: true })) {
   return mount(SuiteImportWorkspace, {
     props: {
-      busy: props.busy ?? false,
+      upload,
     },
     global: {
       plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
@@ -40,13 +40,14 @@ describe('SuiteImportWorkspace', () => {
   })
 
   it('选择合法套件包后显示名称并允许提交', async () => {
-    const wrapper = mountWorkspace()
+    const upload = vi.fn().mockResolvedValue({ valid: true })
+    const wrapper = mountWorkspace(upload)
     const file = new File(['suite'], 'security-tools.vsp')
     await selectFile(wrapper, file)
 
     expect(wrapper.get('[data-slot="selected-package"]').text()).toBe('security-tools.vsp')
     await wrapper.get('[data-ui="suite-confirm-import"]').trigger('click')
-    expect(wrapper.emitted('submit')).toEqual([[file]])
+    expect(upload).toHaveBeenCalledWith(file)
     wrapper.unmount()
   })
 
@@ -58,12 +59,18 @@ describe('SuiteImportWorkspace', () => {
     const oversized = new File(['large'], 'security-tools.vsp')
     Object.defineProperty(oversized, 'size', { value: 50 * 1024 * 1024 + 1 })
     await selectFile(wrapper, oversized)
-    expect(wrapper.get('[role="alert"]').text()).toContain('50 MiB')
+    expect(wrapper.text()).toContain('50 MiB')
     wrapper.unmount()
   })
 
   it('上传期间禁用选择、返回和重复提交', async () => {
-    const wrapper = mountWorkspace({ busy: true })
+    const upload = vi.fn().mockImplementation(() => new Promise(() => {}))
+    const wrapper = mountWorkspace(upload)
+    for (const name of ['a', 'b', 'c'])
+      await selectFile(wrapper, new File(['suite'], name + '.vsp'))
+    await wrapper.get('[data-ui="suite-confirm-import"]').trigger('click')
+    expect(upload).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('等待导入')
 
     expect(wrapper.get('[data-ui="suite-file-select"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-ui="suite-import-header-back"]').attributes('disabled')).toBeDefined()
@@ -77,11 +84,11 @@ describe('SuiteImportWorkspace', () => {
       components: { SuiteImportWorkspace },
       setup() {
         const visible = ref(false)
-        return { visible }
+        return { visible, upload: vi.fn() }
       },
       template: `
         <button v-if="!visible" data-ui="suite-import" @click="visible = true">导入</button>
-        <SuiteImportWorkspace v-else :busy="false" @back="visible = false" />
+        <SuiteImportWorkspace v-else :upload="upload" @back="visible = false" />
       `,
     })
     const wrapper = mount(Harness, {
@@ -108,6 +115,28 @@ describe('SuiteImportWorkspace', () => {
 
     await wrapper.get('[data-ui="suite-import"]').trigger('click')
     expect(wrapper.get('[data-slot="selected-package"]').text()).toBe('尚未选择套件包')
+    wrapper.unmount()
+  })
+
+  it('混合批次逐项结算，跳过已存在包且只重试失败项', async () => {
+    const upload = vi
+      .fn()
+      .mockResolvedValueOnce({ valid: true })
+      .mockResolvedValueOnce({ valid: true, skipped: true })
+      .mockResolvedValueOnce({ valid: false })
+      .mockResolvedValueOnce({ valid: true })
+    const wrapper = mountWorkspace(upload)
+    const files = ['a.vsp', 'b.VSP', 'c.vsp', 'bad.zip'].map((name) => new File(['pkg'], name))
+    await wrapper.get('[data-slot="body"]').trigger('drop', { dataTransfer: { files } })
+    await wrapper.get('[data-ui="suite-confirm-import"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('成功 1 · 跳过 1 · 失败 2')
+    expect(wrapper.emitted('complete')).toHaveLength(1)
+    await wrapper.get('[data-ui="suite-retry-import"]').trigger('click')
+    await flushPromises()
+    expect(upload).toHaveBeenCalledTimes(4)
+    expect(upload).toHaveBeenLastCalledWith(files[2])
+    expect(wrapper.text()).toContain('成功 2 · 跳过 1 · 失败 1')
     wrapper.unmount()
   })
 })

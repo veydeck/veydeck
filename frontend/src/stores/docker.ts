@@ -632,11 +632,8 @@ export const useDockerStore = defineStore('docker', () => {
     return true
   }
 
-  /** 获取 Compose 项目列表，并阻止旧节点响应覆盖当前状态。 */
-  const fetchComposeProjects = async (
-    query: dockerType.DockerProjectListQuery = {},
-  ): Promise<boolean> => {
-    if (!dockerAvailable.value) return false
+  /** 首次访问项目时绑定节点，同一节点的列表、详情和配置请求互不清空。 */
+  function ensureProjectNode() {
     const nodeId = nodeStore.currentNodeId || 'local'
     if (projectNodeId !== nodeId) {
       composeProjects.value = []
@@ -662,6 +659,15 @@ export const useDockerStore = defineStore('docker', () => {
       projectDeploymentProgressError.value = null
       stopProjectOperationPolling()
     }
+    return nodeId
+  }
+
+  /** 获取 Compose 项目列表，并阻止旧节点响应覆盖当前状态。 */
+  const fetchComposeProjects = async (
+    query: dockerType.DockerProjectListQuery = {},
+  ): Promise<boolean> => {
+    if (!dockerAvailable.value) return false
+    const nodeId = ensureProjectNode()
     const sequence = ++projectListRequestSequence
     projectListLoading.value = true
     projectListError.value = null
@@ -691,7 +697,7 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 按需加载项目详情。 */
   const fetchComposeProjectDetail = async (name: string): Promise<boolean> => {
-    const nodeId = nodeStore.currentNodeId || 'local'
+    const nodeId = ensureProjectNode()
     const sequence = ++projectDetailRequestSequence
     projectDetailLoading.value = true
     projectDetailError.value = null
@@ -723,7 +729,7 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 加载用户项目配置。 */
   const fetchComposeProjectConfiguration = async (name: string): Promise<boolean> => {
-    const nodeId = nodeStore.currentNodeId || 'local'
+    const nodeId = ensureProjectNode()
     const sequence = ++projectConfigurationRequestSequence
     projectConfigurationLoading.value = true
     projectConfigurationError.value = null
@@ -1717,7 +1723,7 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 恢复当前节点仍在执行的创建或重新部署进度，不加载历史记录。 */
   const recoverActiveComposeDeployment = async (): Promise<boolean> => {
-    const nodeId = nodeStore.currentNodeId || 'local'
+    const nodeId = ensureProjectNode()
     const sequence = ++projectDeploymentRequestSequence
     const res = await dockerClient.value.fetchActiveComposeDeployment()
     if (

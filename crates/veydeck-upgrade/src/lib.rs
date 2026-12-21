@@ -5,6 +5,7 @@ pub mod artifact_names;
 pub mod checksum;
 pub mod signature;
 pub mod signing_key;
+pub mod suite;
 pub mod target_triple;
 
 pub use archive::extract_named_file_from_tar_gz;
