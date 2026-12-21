@@ -1,19 +1,19 @@
 //! 数据库：单库连接池初始化与迁移执行。
 
-use crate::config;
 use crate::state::DbPool;
 use anyhow::{Context, Result};
 use sqlx::migrate::MigrateError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::path::Path;
 use std::str::FromStr;
+use veydeck_contracts::paths;
 
 /// 初始化 `veydeck` 服务的单一数据库连接池。
 ///
 /// 当前 `veydeck` 服务采用单服务单库设计，所有核心业务、平台日志与通知历史
 /// 统一落在同一个 SQLite 文件中管理。
 pub async fn init_db_pool() -> Result<DbPool> {
-    let db_path = config::data_dir().join("veydeck.db");
+    let db_path = paths::db_dir().join(paths::MASTER_DB);
     create_pool(db_path.to_string_lossy().as_ref()).await
 }
 
@@ -111,19 +111,19 @@ mod tests {
     #[test]
     fn migration_failure_explains_removed_version() {
         let message = migration_failure_message(
-            Path::new("/var/lib/veydeck/veydeck.db"),
+            Path::new("/opt/veydeck/data/db/master.db"),
             &MigrateError::VersionMissing(10),
         );
 
         assert!(message.contains("removed migration version 10"));
         assert!(message.contains("Back up the database"));
-        assert!(message.contains("/var/lib/veydeck/veydeck.db"));
+        assert!(message.contains("/opt/veydeck/data/db/master.db"));
     }
 
     #[test]
     fn migration_failure_explains_changed_version() {
         let message = migration_failure_message(
-            Path::new("/var/lib/veydeck/veydeck.db"),
+            Path::new("/opt/veydeck/data/db/master.db"),
             &MigrateError::VersionMismatch(2),
         );
 

@@ -27,9 +27,6 @@ const MIN_COLS: u16 = 20;
 const MAX_COLS: u16 = 500;
 const MIN_ROWS: u16 = 5;
 const MAX_ROWS: u16 = 200;
-fn script_dir() -> PathBuf {
-    crate::config::data_dir().join("script-runs")
-}
 
 /// PTY 驱动器事件；输出字节不会写入数据库。
 pub enum ScriptTerminalEvent {
@@ -305,7 +302,7 @@ async fn driver(
 }
 
 fn write_script(run_id: &str, content: &str) -> io::Result<PathBuf> {
-    let dir = script_dir();
+    let dir = crate::config::script_run_dir();
     if !dir.exists() {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -334,7 +331,7 @@ impl Drop for TempScript {
 
 /// Agent 启动时清理上次进程遗留的脚本终端临时文件。
 pub fn cleanup_stale_files() {
-    let Ok(entries) = std::fs::read_dir(script_dir()) else {
+    let Ok(entries) = std::fs::read_dir(crate::config::script_run_dir()) else {
         return;
     };
     for entry in entries.flatten() {
@@ -380,7 +377,7 @@ mod tests {
         let (session, mut events) = start(Arc::clone(&state), &request.run_id, 80, 24)
             .await
             .unwrap();
-        let path = script_dir().join(format!("{}.sh", request.run_id));
+        let path = crate::config::script_run_dir().join(format!("{}.sh", request.run_id));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         session.input(b"Alice\n".to_vec()).await.unwrap();

@@ -1,7 +1,7 @@
 //! 运行日志 API：供 Veydeck 主控按节点读取 Agent 轮转日志。
 
 use crate::services::runtime_logs;
-use crate::types::{ApiResponse, ApiResult};
+use crate::types::{ApiError, ApiResponse, ApiResult};
 use axum::{
     Json, Router,
     response::{IntoResponse, Response},
@@ -26,6 +26,9 @@ pub async fn runtime_log_files() -> ApiResult<Response> {
 
 /// 查询当前 Agent 的运行日志文件内容。
 pub async fn query_runtime_logs(Json(payload): Json<RuntimeLogQuery>) -> ApiResult<Response> {
+    if payload.service != "agent" {
+        return Err(ApiError::BadRequest("expected Agent log service".into()));
+    }
     let result = runtime_logs::query_runtime_logs(payload).await?;
     Ok(ApiResponse::success_with_raw("Agent runtime logs loaded", Some(result)).into_response())
 }

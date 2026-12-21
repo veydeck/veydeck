@@ -856,15 +856,12 @@ async fn management_roots(pool: &DbPool) -> Result<Vec<ManagementRoot>, ApiError
             });
         }
     }
-    roots.push(ManagementRoot {
-        path: config::data_dir(),
-        kind: FileManagementKind::System,
-        owner_name: Some("Veydeck".to_string()),
-        manage_via: "system",
-    });
-    if let Some(parent) = config::config_path().parent() {
+    let system_dirs = [config::db_dir(), config::script_run_dir()]
+        .into_iter()
+        .chain(config::config_path().parent().map(Path::to_owned));
+    for path in system_dirs {
         roots.push(ManagementRoot {
-            path: parent.to_path_buf(),
+            path,
             kind: FileManagementKind::System,
             owner_name: Some("Veydeck".to_string()),
             manage_via: "system",

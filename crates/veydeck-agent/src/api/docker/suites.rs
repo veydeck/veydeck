@@ -1147,7 +1147,7 @@ async fn write_suite_runtime_descriptor(
         CommandTransport::Uds => SuiteRuntimeEndpoint::Unix {
             socket_path: format!(
                 "/run/veydeck-agent-socket/{}",
-                veydeck_contracts::types::agent_socket_path()
+                veydeck_contracts::paths::agent_socket_path()
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| ApiError::Internal("invalid socket filename".into()))?
@@ -1201,7 +1201,7 @@ async fn write_suite_runtime_override(
         .get("services")
         .and_then(serde_yaml::Value::as_mapping)
         .ok_or_else(|| ApiError::BadRequest("suite compose services are missing".into()))?;
-    let socket = veydeck_contracts::types::agent_socket_path();
+    let socket = veydeck_contracts::paths::agent_socket_path();
     let socket_dir = socket
         .parent()
         .ok_or_else(|| ApiError::Internal("socket directory is missing".into()))?;

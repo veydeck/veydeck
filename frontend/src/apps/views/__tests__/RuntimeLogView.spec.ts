@@ -74,7 +74,7 @@ describe('RuntimeLogView', () => {
             service: 'master',
             fileId: 'master-current',
             fileVersion: '1',
-            fileName: 'veydeck.log',
+            fileName: 'master.log',
             sizeBytes: 1024,
           },
         ],

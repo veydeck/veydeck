@@ -474,10 +474,10 @@ else
 fi
 
 VEYDECK_CONFIG_DIR="${VEYDECK_HOME}/config"
-VEYDECK_DB_DIR="${VEYDECK_HOME}/database"
+VEYDECK_DB_DIR="${VEYDECK_HOME}/data/db"
 VEYDECK_LOG_DIR="${VEYDECK_HOME}/logs"
 VEYDECK_RUN_DIR="${VEYDECK_HOME}/run"
-VEYDECK_AGENT_SOCKET="${VEYDECK_RUN_DIR}/agent/agent.sock"
+VEYDECK_AGENT_SOCKET="${VEYDECK_RUN_DIR}/socket/agent/agent.sock"
 
 if [[ "$installed" == "true" ]]; then
   load_existing_runtime_config
@@ -498,7 +498,7 @@ elif [[ "$installed" != "true" || "$VEYDECK_PUBLIC_HOST_FROM_ARG" == "true" ]]; 
   fail "default callback host cannot be empty"
 fi
 PRESERVE_EXISTING_SECURITY="false"
-if [[ -s "${VEYDECK_DB_DIR}/veydeck.db" ]]; then
+if [[ -s "${VEYDECK_DB_DIR}/master.db" ]]; then
   PRESERVE_EXISTING_SECURITY="true"
 fi
 

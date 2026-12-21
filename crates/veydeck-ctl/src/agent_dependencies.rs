@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub fn ensure_clear(context: &Context) -> Result<()> {
     let mut directories = BTreeSet::new();
     let mut dependencies = BTreeSet::new();
-    let database = context.db_dir.join("agent.db");
+    let database = context.db_dir.join(veydeck_contracts::paths::AGENT_DB);
     if database.try_exists()? {
         let connection = rusqlite::Connection::open_with_flags(
             &database,

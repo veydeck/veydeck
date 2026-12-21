@@ -6,6 +6,7 @@
 
 ### Changed
 
+- **破坏性变更**：数据库默认存放在 `data/db/master.db` 和 `data/db/agent.db`，日志直接写入 `logs/master.log` 和 `logs/agent.log`。本地 Agent 的通信路径为 `run/socket/agent/agent.sock`，使用本地通信的套件需重新生成挂载配置并重建相关容器。旧目录不会自动迁移，覆盖安装前请停服备份并按新路径准备数据库。
 - Master 和 Agent 的运行日志统一为单行纯文本，支持按模块、级别和关键词筛选。每个服务的当前日志达到 10 MiB 后轮转，保留最近 5 个归档。升级前的 JSON 日志仍保留在磁盘上，运行日志应用仅展示新格式文件。
 - **破坏性变更**：套件 Web 入口只支持 HTTPS。升级前请停用旧 HTTP 套件，迁移到提供 HTTPS 的新版套件，并同步更新节点 Agent。未迁移的入口无法打开。
 - **破坏性变更**：系统监控调整了 Agent 数据库结构，升级此 Alpha 版本时需要重新初始化 Agent 数据库。

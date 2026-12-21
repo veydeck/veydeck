@@ -23,43 +23,27 @@ type ApiResult<T> = Result<T, ApiError>;
 const MAX_LIMIT: u32 = 300;
 const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const BUFFER_SIZE: usize = 64 * 1024;
-const DEFAULT_PRODUCTION_HOME: &str = "/opt/veydeck";
 
-pub fn runtime_log_root() -> PathBuf {
-    std::env::var_os("VEYDECK_LOG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("VEYDECK_DATA_DIR").map(|value| PathBuf::from(value).join("logs"))
-        })
-        .unwrap_or_else(default_log_root)
-}
-
-pub fn service_log_dir(service: &str) -> ApiResult<PathBuf> {
+/// 服务名只允许映射到固定文件，不能参与路径拼接。
+fn log_name(service: &str) -> ApiResult<&'static str> {
     match service {
-        "master" => Ok(runtime_log_root().join("veydeck")),
-        "agent" => Ok(runtime_log_root().join("agent")),
+        "master" => Ok("master.log"),
+        "agent" => Ok("agent.log"),
         _ => Err(ApiError::BadRequest(
-            "unsupported runtime log service".to_string(),
+            "unsupported runtime log service".into(),
         )),
     }
 }
 
-/// 读写端仅允许访问当前文件与固定数量的编号归档。
+/// 共享日志目录下每个服务独立写入和轮转。
 pub(crate) fn active_log_path(service: &str) -> ApiResult<PathBuf> {
-    let dir = service_log_dir(service)?;
-    Ok(dir.join(if service == "master" {
-        "veydeck.log"
-    } else {
-        "agent.log"
-    }))
+    Ok(veydeck_contracts::paths::log_dir().join(log_name(service)?))
 }
 
-/// 文件名必须与服务一致，防止目录内其他文件被当作运行日志展示。
+/// 文件名必须与服务一致，排除其他服务、非日志文件及超限归档。
 fn log_name_allowed(service: &str, name: &str) -> bool {
-    let base = if service == "master" {
-        "veydeck.log"
-    } else {
-        "agent.log"
+    let Ok(base) = log_name(service) else {
+        return false;
     };
     name == base
         || name
@@ -76,8 +60,14 @@ fn log_name_allowed(service: &str, name: &str) -> bool {
 /// 文件枚举允许与后台归档并发，已移动的文件等待下次刷新。
 pub async fn list_runtime_log_files(service_filter: Option<&str>) -> ApiResult<RuntimeLogFileList> {
     let service = service_filter.unwrap_or("master");
-    let dir = service_log_dir(service)?;
-    let mut entries = match tokio::fs::read_dir(&dir).await {
+    log_name(service)?;
+    let dir = veydeck_contracts::paths::log_dir();
+    list_service_files(service, &dir).await
+}
+
+/// 从共享目录筛选指定服务的普通文件，跳过符号链接和不相关的名称。
+async fn list_service_files(service: &str, dir: &Path) -> ApiResult<RuntimeLogFileList> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RuntimeLogFileList {
@@ -90,18 +80,18 @@ pub async fn list_runtime_log_files(service_filter: Option<&str>) -> ApiResult<R
     };
     let mut files = Vec::new();
     while let Some(entry) = entries.next_entry().await.map_err(ApiError::Io)? {
+        let Some(file_name) = entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        if !log_name_allowed(service, &file_name) {
+            continue;
+        }
         let metadata = match entry.metadata().await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(ApiError::Io(e)),
         };
         if !metadata.is_file() {
-            continue;
-        }
-        let Some(file_name) = entry.file_name().to_str().map(ToString::to_string) else {
-            continue;
-        };
-        if !log_name_allowed(service, &file_name) {
             continue;
         }
         let version = file_identity(service, &file_name, &metadata);
@@ -251,7 +241,7 @@ fn resolve_log_file(service: &str, file_name: &str) -> ApiResult<PathBuf> {
             "invalid runtime log file name".to_string(),
         ));
     }
-    Ok(service_log_dir(service)?.join(name))
+    Ok(veydeck_contracts::paths::log_dir().join(name))
 }
 fn file_identity(service: &str, file_name: &str, metadata: &std::fs::Metadata) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -375,21 +365,6 @@ fn local_node_id(service: &str) -> Option<String> {
 fn local_node_name(service: &str) -> Option<String> {
     (service == "agent").then(|| "Local Node".to_string())
 }
-fn default_log_root() -> PathBuf {
-    if let Some(home) = std::env::var_os("VEYDECK_HOME") {
-        return PathBuf::from(home).join("logs");
-    }
-    if cfg!(debug_assertions) {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let root = cwd
-            .ancestors()
-            .find(|p| p.join("crates").is_dir() && p.join("frontend").is_dir())
-            .unwrap_or(&cwd);
-        return root.join(".veydeck/logs");
-    }
-    PathBuf::from(DEFAULT_PRODUCTION_HOME).join("logs")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +412,38 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn shared_directory_filters_by_service_and_archive_number() {
+        let dir = std::env::temp_dir().join(format!(
+            "veydeck-log-list-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        for name in [
+            "master.log",
+            "agent.log",
+            "master.log.1",
+            "master.log.6",
+            "other.log",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("agent.log", dir.join("master.log.2")).unwrap();
+        let master = list_service_files("master", &dir).await.unwrap();
+        assert_eq!(master.files.len(), 2);
+        assert!(
+            master
+                .files
+                .iter()
+                .all(|f| matches!(f.file_name.as_str(), "master.log" | "master.log.1"))
+        );
+        let agent = list_service_files("agent", &dir).await.unwrap();
+        assert_eq!(agent.files.len(), 1);
+        assert_eq!(agent.files[0].file_name, "agent.log");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_traversal() {
         assert!(resolve_log_file("master", "../secret").is_err());
@@ -469,8 +476,16 @@ mod tests {
             "2026-12-01 00:00:00 WARN  [runtime] Request failed (token=hidden)",
         );
         assert_eq!(redacted.message, "[sensitive content redacted]");
-        assert!(log_name_allowed("master", "veydeck.log.5"));
-        assert!(!log_name_allowed("master", "veydeck.log.6"));
-        assert!(!log_name_allowed("agent", "veydeck.log"));
+        assert!(log_name_allowed("master", "master.log.5"));
+        assert!(!log_name_allowed("master", "master.log.6"));
+        assert!(!log_name_allowed("agent", "master.log"));
+        assert!(!log_name_allowed("master", "agent.log.1"));
+        assert!(!log_name_allowed("other", "agent.log"));
+        assert!(!log_name_allowed("master", "master.log.2026-12-21"));
+        assert!(resolve_log_file("master", "agent.log").is_err());
+        assert_eq!(
+            active_log_path("master").unwrap().parent(),
+            active_log_path("agent").unwrap().parent()
+        );
     }
 }

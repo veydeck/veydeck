@@ -256,25 +256,9 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
-/// 返回数据库数据目录路径。
-pub fn data_dir() -> PathBuf {
-    if let Some(value) = env::var_os("VEYDECK_DB_DIR") {
-        return PathBuf::from(value);
-    }
-    if cfg!(debug_assertions) {
-        dev_base_dir().join("database")
-    } else {
-        production_home().join("database")
-    }
-}
-
-/// 返回 PCAP 抓包文件存放目录路径。
+/// 抓包文件与 SQLite 数据库并列存放，数据库目录覆盖不影响抓包。
 pub fn pcap_dir() -> PathBuf {
-    if cfg!(debug_assertions) {
-        dev_base_dir().join("data").join("pcaps")
-    } else {
-        production_home().join("data").join("pcaps")
-    }
+    veydeck_contracts::paths::data_dir().join("pcaps")
 }
 
 /// 返回证书文件存放目录路径。

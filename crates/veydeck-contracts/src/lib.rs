@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod logging;
 pub mod monitoring;
 pub mod notification;
+pub mod paths;
 pub mod process;
 pub mod runtime_docker;
 pub mod runtime_logs;

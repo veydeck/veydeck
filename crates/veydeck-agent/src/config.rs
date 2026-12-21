@@ -189,39 +189,33 @@ fn local_controller_url_from_json(raw: &str) -> anyhow::Result<String> {
     Ok(format!("https://{callback_host}:{}", config.port))
 }
 
-/// 返回数据库数据目录路径。
-pub fn data_dir() -> PathBuf {
-    let path = if let Some(value) = env::var_os("VEYDECK_DB_DIR") {
-        PathBuf::from(value)
-    } else if use_production_layout() {
-        production_home().join("database")
-    } else {
-        dev_base_dir().join("database")
-    };
-    to_absolute_path(path)
+/// 供目录保护使用的绝对数据库路径，不覆盖套件与网站目录。
+pub fn db_dir() -> PathBuf {
+    to_absolute_path(veydeck_contracts::paths::db_dir())
 }
 
-/// 返回网站业务数据专用根目录，与 Compose 部署目录隔离。
+/// 临时脚本独立于挂载给套件的 Socket 目录，使用绝对路径执行。
+pub fn script_run_dir() -> PathBuf {
+    to_absolute_path(veydeck_contracts::paths::run_dir().join("script"))
+}
+
+/// 网站业务数据根目录与 Compose 部署目录隔离。
 pub fn suite_resource_root_dir() -> PathBuf {
-    to_absolute_path(if use_production_layout() {
-        production_home().join("data/www")
-    } else {
-        dev_base_dir().join("data/www")
-    })
+    to_absolute_path(veydeck_contracts::paths::data_dir().join("www"))
 }
 
-/// 返回套件部署根目录，可通过 Agent 的 suiteRootDir 配置覆盖。
+/// 套件部署目录允许通过 suiteRootDir 单独指定。
 pub fn suite_root_dir() -> PathBuf {
-    let path = if let Some(path) = get().suite_root_dir.as_ref() {
-        PathBuf::from(path)
-    } else if use_production_layout() {
-        production_home().join("data/suite")
-    } else {
-        dev_base_dir().join("data/suite")
-    };
-    to_absolute_path(path)
+    to_absolute_path(
+        get()
+            .suite_root_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| veydeck_contracts::paths::data_dir().join("suite")),
+    )
 }
 
+/// 将相对覆盖路径转为宿主机上的绝对路径。
 fn to_absolute_path(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
@@ -310,9 +304,14 @@ mod tests {
     #[test]
     fn dev_paths_use_expected_suffixes() {
         let suite_dir = suite_root_dir();
-        let data_dir_path = data_dir();
+        let db_dir_path = db_dir();
         assert!(suite_dir.ends_with("data/suite"));
-        assert!(data_dir_path.ends_with("database"));
+        assert!(db_dir_path.ends_with("data/db"));
+        let run = to_absolute_path(veydeck_contracts::paths::run_dir());
+        let socket = to_absolute_path(veydeck_contracts::paths::agent_socket_path());
+        assert_eq!(script_run_dir(), run.join("script"));
+        assert_eq!(socket, run.join("socket/agent/agent.sock"));
+        assert!(!script_run_dir().starts_with(socket.parent().unwrap()));
     }
 
     #[test]

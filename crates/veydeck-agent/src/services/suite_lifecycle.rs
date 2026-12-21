@@ -16,7 +16,7 @@ static PROJECT_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>
 /// 与卸载工具互斥；卸载期间立即拒绝新套件变更。
 pub fn change_guard() -> ApiResult<File> {
     veydeck_contracts::agent_lifecycle::acquire(
-        &veydeck_contracts::types::agent_lifecycle_lock_path(),
+        &veydeck_contracts::paths::agent_lifecycle_lock_path(),
         false,
     )
     .map_err(|error| ApiError::Internal(error.to_string()))
@@ -100,7 +100,7 @@ async fn listener_ready(state: &AppState) -> ApiResult<bool> {
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let client = match runtime.command_transport {
         CommandTransport::Uds => {
-            reqwest::Client::builder().unix_socket(veydeck_contracts::types::agent_socket_path())
+            reqwest::Client::builder().unix_socket(veydeck_contracts::paths::agent_socket_path())
         }
         CommandTransport::Https => {
             // TLS 监听必须验证客户端证书，使用平台既有身份与 CA。

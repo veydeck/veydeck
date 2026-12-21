@@ -679,7 +679,7 @@ pub async fn uninstall_node(
 
         let cleanup_command = if is_system_dir {
             format!(
-                "{sudo}rm -rf {install_base}/agent {install_base}/config {install_base}/database {install_base}/logs {install_base}/log {install_base}/run; \
+                "{sudo}rm -rf {install_base}/agent {install_base}/config {install_base}/data/db {install_base}/logs {install_base}/log {install_base}/run; \
                 {sudo}rmdir {install_base} >/dev/null 2>&1 || true",
                 sudo = sudo_prefix(use_sudo),
                 install_base = shell_escape(&install_base)
@@ -705,7 +705,7 @@ pub async fn uninstall_node(
 
         let install_residual_check = if is_system_dir {
             format!(
-                "[ -e {base}/agent ] || [ -e {base}/config ] || [ -e {base}/database ] || [ -e {base}/logs ] || [ -e {base}/log ] || [ -e {base}/run ]",
+                "[ -e {base}/agent ] || [ -e {base}/config ] || [ -e {base}/data/db ] || [ -e {base}/logs ] || [ -e {base}/log ] || [ -e {base}/run ]",
                 base = shell_escape(&install_base)
             )
         } else {
@@ -947,7 +947,7 @@ pub async fn deploy_node_with(
                     }
                 }
                 let agent_base = install_dir_clone.trim_end_matches('/').to_string();
-                let data_dir = format!("{agent_base}/database");
+                let db_dir = format!("{agent_base}/{}", veydeck_contracts::paths::DB_SUBDIR);
                 let log_dir = format!("{agent_base}/logs");
                 let run_dir = format!("{agent_base}/run");
                 let config_dir = format!("{agent_base}/config");
@@ -956,7 +956,7 @@ pub async fn deploy_node_with(
                     &format!(
                         "{}mkdir -p {} {} {} {} /usr/local/bin",
                         sudo_prefix(use_sudo),
-                        data_dir,
+                        db_dir,
                         log_dir,
                         run_dir,
                         config_dir

@@ -258,7 +258,7 @@ mod lifecycle_tests {
         assert_eq!(
             mounts[1]["source"],
             json!(
-                veydeck_contracts::types::agent_socket_path()
+                veydeck_contracts::paths::agent_socket_path()
                     .parent()
                     .unwrap()
             )
@@ -409,7 +409,7 @@ mod docker_lifecycle_tests {
         .unwrap();
         let state = Arc::new(crate::test_support::setup_test_state().await);
         ensure_suite_network(&state).await.unwrap();
-        let socket = veydeck_contracts::types::agent_socket_path();
+        let socket = veydeck_contracts::paths::agent_socket_path();
         tokio::fs::create_dir_all(socket.parent().unwrap())
             .await
             .unwrap();

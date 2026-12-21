@@ -1,12 +1,12 @@
 //! 数据库：连接池初始化与迁移执行。
 
-use crate::config;
 use crate::state::DbPool;
 use anyhow::{Context, Result};
 use sqlx::migrate::MigrateError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::path::Path;
 use std::str::FromStr;
+use veydeck_contracts::paths;
 
 /// 建立并初始化 `agent` 服务的数据库连接池。
 ///
@@ -19,7 +19,7 @@ use std::str::FromStr;
 /// # 返回
 /// 一个初始化完成并已运行迁移的 `DbPool` (`sqlx::Pool<Sqlite>`)。
 pub async fn establish_connection() -> Result<DbPool> {
-    let db_path = config::data_dir().join("agent.db");
+    let db_path = paths::db_dir().join(paths::AGENT_DB);
 
     if let Some(parent) = Path::new(&db_path).parent() {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -101,19 +101,19 @@ mod tests {
     #[test]
     fn migration_failure_explains_removed_version() {
         let message = migration_failure_message(
-            Path::new("/var/lib/veydeck/agent.db"),
+            Path::new("/opt/veydeck/data/db/agent.db"),
             &MigrateError::VersionMissing(10),
         );
 
         assert!(message.contains("removed migration version 10"));
         assert!(message.contains("Back up the database"));
-        assert!(message.contains("/var/lib/veydeck/agent.db"));
+        assert!(message.contains("/opt/veydeck/data/db/agent.db"));
     }
 
     #[test]
     fn migration_failure_explains_changed_version() {
         let message = migration_failure_message(
-            Path::new("/var/lib/veydeck/agent.db"),
+            Path::new("/opt/veydeck/data/db/agent.db"),
             &MigrateError::VersionMismatch(2),
         );
 

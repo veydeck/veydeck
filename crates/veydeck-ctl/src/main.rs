@@ -439,10 +439,7 @@ impl Context {
             .map(PathBuf::from)
             .unwrap_or_else(|_| veydeck_home.join("config"));
 
-        let db_dir = std::env::var("VEYDECK_DB_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| veydeck_home.join("database"));
-
+        let db_dir = veydeck_contracts::paths::db_dir_under(&veydeck_home);
         let log_dir = std::env::var("VEYDECK_LOG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| veydeck_home.join("logs"));
@@ -451,9 +448,7 @@ impl Context {
             .map(PathBuf::from)
             .unwrap_or_else(|_| veydeck_home.join("run"));
 
-        let agent_socket = std::env::var("VEYDECK_AGENT_SOCKET")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| run_dir.join("agent/agent.sock"));
+        let agent_socket = veydeck_contracts::paths::agent_socket_path_under(&run_dir);
 
         Ok(Self {
             veydeck_home,
@@ -696,7 +691,7 @@ impl Context {
                 .unwrap_or_else(|| normalize_listen_host(&config.host));
         }
 
-        let database_path = self.db_dir.join("veydeck.db");
+        let database_path = self.db_dir.join(veydeck_contracts::paths::MASTER_DB);
         let db_exists = if self.use_sudo {
             let status = self.run_command_silent("test", &["-f", &database_path.to_string_lossy()]);
             status.map(|s| s.success()).unwrap_or(false)
@@ -838,9 +833,10 @@ impl Context {
             self.remove_file_if_exists(&self.config_dir.join("node.role").to_string_lossy())?;
             self.remove_file_if_exists(&self.veydeck_home.join("agent").to_string_lossy())?;
 
-            self.remove_file_if_exists(&self.db_dir.join("agent.db").to_string_lossy())?;
-            self.remove_file_if_exists(&self.db_dir.join("agent.db-shm").to_string_lossy())?;
-            self.remove_file_if_exists(&self.db_dir.join("agent.db-wal").to_string_lossy())?;
+            for suffix in ["", "-shm", "-wal"] {
+                let file = format!("{}{suffix}", veydeck_contracts::paths::AGENT_DB);
+                self.remove_file_if_exists(&self.db_dir.join(file).to_string_lossy())?;
+            }
         } else {
             self.remove_file_if_exists(&self.config_dir.join("veydeck.toml").to_string_lossy())?;
         }
@@ -855,7 +851,7 @@ impl Context {
             return Ok(());
         }
 
-        let database_path = self.db_dir.join("veydeck.db");
+        let database_path = self.db_dir.join(veydeck_contracts::paths::MASTER_DB);
         let database_exists = database_path.try_exists().map_err(|error| {
             anyhow::anyhow!(
                 "cannot verify managed nodes from {}: {}",
@@ -902,7 +898,7 @@ impl Context {
 
     /// 打开主控数据库。
     fn open_database(&self) -> Result<rusqlite::Connection> {
-        let database_path = self.db_dir.join("veydeck.db");
+        let database_path = self.db_dir.join(veydeck_contracts::paths::MASTER_DB);
         rusqlite::Connection::open(&database_path).map_err(|e| {
             anyhow::anyhow!("Cannot access database {}: {}", database_path.display(), e)
         })

@@ -20,7 +20,7 @@ use std::time::Duration;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::{net::UnixListener, signal, sync::watch};
 use veydeck_api::response::ApiResponse;
-use veydeck_contracts::types::agent_socket_path;
+use veydeck_contracts::paths::agent_socket_path;
 use veydeck_security::certs::AGENT_CA_CERT_PEM;
 use veydeck_security::client::build_tls_client;
 
