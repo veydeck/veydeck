@@ -446,7 +446,7 @@ const en = {
       logs: 'Logs',
       sourceConflict: 'Local and official packages differ',
       conflictHint:
-        'SHA-256 differs for the same version. Installation and upgrade are blocked for this version. Check its source and usage in the local library.',
+        'SHA-256 differs for the same version. Installation and upgrade are blocked for this version. Check its source and usage in Local suites.',
       localDigest: 'Local SHA-256',
       officialDigest: 'Official SHA-256',
       source: 'Official source · GitHub',
@@ -466,7 +466,7 @@ const en = {
       upgradeError: 'Upgrade incomplete. Check the instance or resume the upgrade.',
       resume: 'Resume upgrade',
 
-      library: 'Local library',
+      library: 'Local suites',
       channel: 'Test channel',
       channelSettings: 'Suite Center settings',
       stable: 'Stable channel',
@@ -477,8 +477,10 @@ const en = {
       leaveHint:
         'All nodes will be restricted to stable releases. Installed instances and imported packages will be retained.',
       channelError: 'Could not save channel settings.',
-      hidden:
-        'Hidden prereleases: {count} across {suites} suites. Join the test channel in Suite Center settings to view and install them.',
+      testChannelSuites:
+        '{suites} suite available in the test channel | {suites} suites available in the test channel',
+      testChannelHint:
+        'No suites are available in the stable channel yet. Join the test channel to try prerelease suites.',
       prerelease: 'Prerelease',
       updateAvailable: 'Update available',
       latest: 'Latest compatible {version}',
@@ -490,10 +492,10 @@ const en = {
       check: 'Checking node and Docker…',
       ready: 'Node, Docker and suite HTTPS checks passed',
       checkError: 'Check failed. Verify Agent and Docker availability.',
-      offlineHint:
-        'Node offline. Instance status may be stale. Library management remains available.',
-      batchHint:
-        'Drop or select multiple .vsp files, up to 50 MiB each. Imports are shared by all nodes.',
+      offlineHint: 'Node offline. Instance status may be stale. You can still manage local suites.',
+      dropPackages: 'Drop or select .vsp packages',
+      pendingImports: '{count} pending',
+      batchHint: 'Up to 50 MiB per file. Imported packages are available to all nodes.',
       queue: 'Waiting',
       uploading: 'Importing',
       done: 'Imported',
@@ -533,7 +535,6 @@ const en = {
       statusFilterLabel: 'Filter suites by status',
       importTitle: 'Import Suite Package',
       selectPackage: 'Choose Package',
-      noPackageSelected: 'No suite package selected',
       importFormatHint: 'Supports .vsp',
       cancelInstall: 'Cancel Install',
       enable: 'Enable',

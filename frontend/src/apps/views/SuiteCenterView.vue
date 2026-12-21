@@ -25,6 +25,7 @@ import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
 import { suiteRuntimeStatus } from './suite-center/suiteHealth'
 import SuiteCard from './suite-center/SuiteCard.vue'
+import SuiteChannelNotice from './suite-center/SuiteChannelNotice.vue'
 import SuiteDangerDialogs from './suite-center/SuiteDangerDialogs.vue'
 import SuiteDetailDialog from './suite-center/SuiteDetailDialog.vue'
 import SuiteImportWorkspace from './suite-center/SuiteImportWorkspace.vue'
@@ -62,7 +63,6 @@ const {
   testChannel,
   libraryMode,
   hiddenPrereleaseSuites,
-  hiddenPrereleases,
   savingChannel,
   saveChannel,
   cancelInstall,
@@ -91,6 +91,8 @@ const activeCategory = ref<SuiteCategory>('all')
 const statusFilter = ref<SuiteStatusFilter>('all')
 const searchQuery = ref('')
 const selectedSuiteId = ref('')
+const importing = ref(false)
+const navigationLocked = computed(() => importing.value || refreshing.value)
 const viewMode = ref<'list' | 'import' | 'storage'>('list')
 const deleteTarget = ref<SuiteCatalogItem | null>(null)
 const deletePackageId = ref<string>()
@@ -140,16 +142,19 @@ const suiteCards = computed<SuiteCardModel[]>(() =>
 )
 
 /** 已安装实例以实际项目为准，卸载保留的数据使用目录清单中的关联。 */
-const storageNames = computed(() => {
-  const names = new Map(catalog.value.map((item) => [item.composeProjectName, item.name]))
+const storageCatalog = computed(() => {
+  const names = new Map<string, string>()
+  const icons = new Map<string, string>()
   for (const { suite, instance } of suiteCards.value) {
-    if (instance)
-      names.set(
-        instance.composeProjectName,
-        suite.versions.find((item) => item.packageId === instance.packageId)?.name || suite.name,
-      )
+    const installed =
+      instance && suite.versions.find((item) => item.packageId === instance.packageId)
+    for (const project of new Set([suite.composeProjectName, instance?.composeProjectName])) {
+      if (!project) continue
+      names.set(project, installed?.name || suite.name)
+      icons.set(project, installed?.icon || suite.icon)
+    }
   }
-  return names
+  return { names, icons }
 })
 
 const selectedCard = computed(
@@ -178,6 +183,11 @@ const statusOptions = computed(() =>
         value === 'update' ? t('app.suiteCenter.update') : t(`app.suiteCenter.filters.${value}`),
     }),
   ),
+)
+
+/** 只在正式通道的目录展示去重后的套件数，避免切换视图时沿用上次结果。 */
+const showChannelNotice = computed(
+  () => !libraryMode.value && !testChannel.value && hiddenPrereleaseSuites.value > 0,
 )
 
 const filteredCards = computed(() => {
@@ -279,7 +289,7 @@ watch(
 function openStorage() {
   closeDetail()
   viewMode.value = 'storage'
-  // 数据页的分类始终指向套件目录，即使从本地版本库进入。
+  // 数据页的分类始终指向套件目录，即使从本地套件进入。
   if (libraryMode.value) {
     libraryMode.value = false
     catalog.value = []
@@ -287,9 +297,9 @@ function openStorage() {
   }
 }
 
-/** 从数据页直接进入指定分类，清除上一次目录中的搜索条件。 */
+/** 从数据或导入页直接进入指定分类，清除上一次目录中的搜索条件。 */
 function selectCategory(key: SuiteCategory) {
-  if (viewMode.value === 'storage') switchLibrary(false)
+  if (viewMode.value !== 'list') switchLibrary(false)
   activeCategory.value = key
 }
 
@@ -313,7 +323,7 @@ function closeImport() {
 
 /** 切换视图时重新请求对应目录，普通列表不复用未筛选的管理数据。 */
 function switchLibrary(enabled: boolean) {
-  if (viewMode.value === 'import' || refreshing.value) return
+  if (navigationLocked.value) return
   closeDetail()
   viewMode.value = 'list'
   activeCategory.value = 'all'
@@ -328,6 +338,7 @@ function switchLibrary(enabled: boolean) {
 
 /** 每次打开设置都必须重新确认通道影响范围。 */
 function openSettings() {
+  if (viewMode.value === 'import') closeImport()
   confirmChannel.value = false
   settingsOpen.value = true
 }
@@ -399,7 +410,7 @@ watch(currentNodeId, () => {
             :data-ui="mode ? 'suite-library' : 'suite-catalog'"
             :aria-pressed="viewMode !== 'storage' && libraryMode === mode"
             :class="{ 'is-active': viewMode !== 'storage' && libraryMode === mode }"
-            :disabled="viewMode === 'import' || refreshing"
+            :disabled="navigationLocked"
             @click="switchLibrary(mode)"
           >
             {{ t(mode ? 'app.suiteCenter.library' : 'app.suiteCenter.catalog') }}
@@ -410,7 +421,7 @@ watch(currentNodeId, () => {
             data-ui="suite-data"
             :class="{ 'is-active': viewMode === 'storage' }"
             :aria-pressed="viewMode === 'storage'"
-            :disabled="viewMode === 'import' || refreshing"
+            :disabled="navigationLocked"
             @click="openStorage"
           >
             {{ t('app.suiteCenter.data') }}
@@ -427,7 +438,7 @@ watch(currentNodeId, () => {
             class="suite-category"
             :class="{ 'is-active': viewMode !== 'storage' && activeCategory === category.key }"
             :aria-pressed="viewMode !== 'storage' && activeCategory === category.key"
-            :disabled="viewMode === 'import' || refreshing"
+            :disabled="navigationLocked"
             :data-slot="category.key"
             @click="selectCategory(category.key)"
           >
@@ -442,7 +453,7 @@ watch(currentNodeId, () => {
         :aria-label="settingsLabel"
         :title="settingsLabel"
         data-ui="suite-channel"
-        :disabled="viewMode === 'import'"
+        :disabled="importing"
         @click="openSettings"
       >
         <VeyIcon name="settings" :size="18" decorative />
@@ -507,14 +518,6 @@ watch(currentNodeId, () => {
         >
           {{ t('app.suiteCenter.syncError') }}
         </div>
-        <div v-if="hiddenPrereleases && !libraryMode" class="notice" data-ui="hidden-prereleases">
-          {{
-            t('app.suiteCenter.hidden', {
-              suites: hiddenPrereleaseSuites,
-              count: hiddenPrereleases,
-            })
-          }}
-        </div>
         <div
           class="suite-results"
           data-slot="suite-results"
@@ -533,12 +536,12 @@ watch(currentNodeId, () => {
             <VeyButton type="secondary" @click="refreshSuites()">{{ t('common.retry') }}</VeyButton>
           </div>
           <div v-else-if="phase === 'empty'" class="suite-state" data-ui="suite-empty-catalog">
-            <VeyEmpty
-              :description="
-                hiddenPrereleases ? t('app.suiteCenter.noVersion') : t('app.suiteCenter.empty')
-              "
-              icon="package"
+            <SuiteChannelNotice
+              v-if="showChannelNotice"
+              :suites="hiddenPrereleaseSuites"
+              @settings="openSettings"
             />
+            <VeyEmpty v-else :description="t('app.suiteCenter.empty')" icon="package" />
           </div>
           <div
             v-else-if="filteredCards.length === 0"
@@ -547,31 +550,40 @@ watch(currentNodeId, () => {
           >
             <VeyEmpty :description="t('app.suiteCenter.emptyFilter')" icon="search" />
           </div>
-          <div v-else class="suite-grid">
-            <SuiteCard
-              v-for="card in filteredCards"
-              :key="card.suite.suiteId"
-              :suite="card.suite"
-              :library="libraryMode"
-              :failure="card.failure"
-              :instance="card.instance"
-              :status-label="statusLabel(card.status)"
-              :status-type="statusType(card.status)"
-              @select="selectedSuiteId = card.suite.suiteId"
+          <template v-else>
+            <SuiteChannelNotice
+              v-if="showChannelNotice"
+              compact
+              :suites="hiddenPrereleaseSuites"
+              @settings="openSettings"
             />
-          </div>
+            <div class="suite-grid">
+              <SuiteCard
+                v-for="card in filteredCards"
+                :key="card.suite.suiteId"
+                :suite="card.suite"
+                :library="libraryMode"
+                :failure="card.failure"
+                :instance="card.instance"
+                :status-label="statusLabel(card.status)"
+                :status-type="statusType(card.status)"
+                @select="selectedSuiteId = card.suite.suiteId"
+              />
+            </div>
+          </template>
         </div>
       </template>
 
       <SuiteStoragePanel
         v-else-if="viewMode === 'storage'"
-        :names="storageNames"
+        v-bind="storageCatalog"
         :node-id="currentNodeId"
         :node-name="nodeName(currentNodeId)"
         :offline="currentNodeUnavailable"
       />
       <SuiteImportWorkspace
         v-else
+        v-model:busy="importing"
         :upload="importSuite"
         @back="closeImport"
         @complete="refreshSuites({ showLoading: false })"

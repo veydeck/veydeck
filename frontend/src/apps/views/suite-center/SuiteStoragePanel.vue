@@ -1,8 +1,11 @@
 <script setup lang="ts">
 /** 读取当前节点实际分配的目录和卷，用户请求时才统计占用。 */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyTag } from '@/components/ui'
+import { VeyButton, VeyEmpty, VeyGlassSurface, VeyTag } from '@/components/ui'
+import VeyIcon from '@/components/icons/VeyIcon.vue'
+import AppIcon from '@/components/icons/AppIcon.vue'
+import { useToastStore } from '@/stores/toast'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import { dockerApi } from '@/api/modules/docker'
 import type {
@@ -18,14 +21,19 @@ const props = defineProps<{
   nodeName: string
   offline: boolean
   names?: Map<string, string>
+  icons?: Map<string, string>
   project?: string
   instance?: SuiteInstanceSummary
 }>()
 const { t } = useI18n()
 const windows = useWindowManagerStore()
-const items = ref<SuiteStorage[]>([])
-const busy = ref(false)
-const measured = ref(false)
+const toast = useToastStore()
+const items = ref<(SuiteStorage & { measured: boolean })[]>([])
+const request = ref<'refresh' | 'measure' | null>(null)
+const busy = computed(() => request.value !== null)
+const delayed = ref(false)
+const loaded = ref(false)
+let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 const error = ref(false)
 const partial = ref(false)
 const retainedOnly = ref(false)
@@ -45,7 +53,9 @@ const volumeNames = computed(() => {
 function resourceName(project: string, volume: string | null) {
   const kind = volume ? t('app.suiteCenter.volume') : t('app.suiteCenter.directory')
   const multiple = (volumeNames.value.get(project)?.size ?? 0) > 1
-  return [props.names?.get(project), kind, multiple ? volume : null].filter(Boolean).join(' · ')
+  return [props.names?.get(project) || project, kind, multiple ? volume : null]
+    .filter(Boolean)
+    .join(' · ')
 }
 const writing = ref(false)
 const failed = ref(false)
@@ -118,43 +128,80 @@ watch(
 )
 /** 同步刷新目录归属与备份记录。 */
 function refresh() {
+  if (busy.value) return
   void load()
   void readBackups()
 }
 let sequence = 0
-/** 节点切换立即清理旧路径，容量计算失败时保留已读取的归属。 */
+/** 同一上下文保留快照，只有最新请求可以更新列表和结束反馈。 */
 async function load(measure = false) {
   const current = ++sequence
-  busy.value = false
-  error.value = false
-  if (!measure) {
-    items.value = []
-    partial.value = false
-    measured.value = false
-  }
-  if (props.offline) return
-  busy.value = true
+  clearTimeout(feedbackTimer)
+  delayed.value = false
+  request.value = measure ? 'measure' : 'refresh'
+  feedbackTimer = setTimeout(() => {
+    delayed.value = true
+  }, 300)
   try {
     const result = await dockerApi.forNode(props.nodeId).suiteStorage(measure)
     if (current !== sequence) return
     if (!result.success || !result.data) throw new Error(result.message)
-    items.value = result.data.items.filter((i) => !props.project || i.project === props.project)
-    measured.value = measure
+    const next = result.data.items.filter((i) => !props.project || i.project === props.project)
+    // 普通刷新不计算容量，同一路径保留上次统计值，新资源仍显示未统计。
+    const previous = new Map(items.value.map((item) => [resourceKey(item), item]))
+    items.value = next.map((item) => {
+      const cached = measure ? undefined : previous.get(resourceKey(item))
+      return {
+        ...item,
+        bytes: item.bytes ?? cached?.bytes ?? null,
+        measured: measure || !!cached?.measured,
+      }
+    })
+    loaded.value = true
+    error.value = false
     partial.value = result.data.partial
   } catch {
-    if (current === sequence) error.value = true
+    if (current !== sequence) return
+    if (loaded.value) toast.error(t('app.suiteCenter.readError'))
+    else error.value = true
   } finally {
-    if (current === sequence) busy.value = false
+    if (current === sequence) {
+      clearTimeout(feedbackTimer)
+      delayed.value = false
+      request.value = null
+    }
   }
 }
+/** 节点内以项目、卷和路径标识数据，避免复用其他资源的统计值。 */
+function resourceKey(item: SuiteStorage) {
+  return JSON.stringify([item.project, item.volume, item.path])
+}
+onBeforeUnmount(() => {
+  sequence++
+  clearTimeout(feedbackTimer)
+})
 watch(
-  () => [props.nodeId, props.offline, props.project],
+  [() => props.nodeId, () => props.offline, () => props.project],
   () => {
+    sequence++
+    clearTimeout(feedbackTimer)
+    request.value = null
+    delayed.value = loaded.value = error.value = partial.value = false
+    items.value = []
     retainedOnly.value = false
-    void load()
+    if (!props.offline) void load()
   },
   { immediate: true },
 )
+/** 复制实际资源路径，剪贴板不可用时保留可手动选择的路径文本。 */
+async function copyPath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path)
+    toast.success(t('fileProperties.copied'))
+  } catch {
+    toast.error(t('app.fileManager.copyPathUnsupported'))
+  }
+}
 /** 文件管理器固定在产生目录快照的节点。 */
 function browse(path: string) {
   if (props.offline || !path.startsWith('/')) return
@@ -168,73 +215,135 @@ function browse(path: string) {
 
 <template>
   <section class="storage" data-ui="suite-storage" :aria-busy="busy">
-    <header>
-      <strong>{{ t('app.suiteCenter.data') }}</strong>
-      <VeyButton
-        v-if="!project"
-        size="small"
-        :type="retainedOnly ? 'primary' : 'secondary'"
-        :aria-pressed="retainedOnly"
-        data-ui="suite-retained"
-        @click="retainedOnly = !retainedOnly"
-        >{{ t('app.suiteCenter.retained') }}</VeyButton
-      >
-      <VeyButton size="small" :disabled="offline || busy" @click="refresh">{{
-        t('common.refresh')
-      }}</VeyButton>
-      <VeyButton
-        size="small"
-        :disabled="offline || busy || !items.length"
-        data-ui="suite-measure"
-        @click="load(true)"
-        >{{ t('app.suiteCenter.measure') }}</VeyButton
-      >
-    </header>
-    <div class="storage-list" data-slot="suite-storage-list">
+    <VeyGlassSurface
+      as="header"
+      profile="control"
+      class="workspace-toolbar"
+      data-ui="suite-storage-toolbar"
+    >
+      <h2>{{ t('app.suiteCenter.data') }}</h2>
+      <div class="workspace-actions">
+        <VeyButton
+          v-if="!project"
+          :type="retainedOnly ? 'primary' : 'secondary'"
+          :aria-pressed="retainedOnly"
+          data-ui="suite-retained"
+          @click="retainedOnly = !retainedOnly"
+          >{{ t('app.suiteCenter.retained') }}</VeyButton
+        >
+        <VeyButton
+          type="secondary"
+          :disabled="offline || delayed"
+          :aria-disabled="offline || busy"
+          :aria-busy="delayed && request === 'refresh'"
+          data-ui="suite-storage-refresh"
+          @click="refresh"
+          ><VeyIcon class="request-icon" name="refresh" :size="15" decorative />{{
+            t('common.refresh')
+          }}</VeyButton
+        >
+        <VeyButton
+          :disabled="offline || delayed || !items.length"
+          :aria-disabled="offline || busy || !items.length"
+          :aria-busy="delayed && request === 'measure'"
+          data-ui="suite-measure"
+          @click="!busy && load(true)"
+          ><VeyIcon
+            class="request-icon"
+            :name="delayed && request === 'measure' ? 'refresh' : 'chart'"
+            :size="16"
+            decorative
+          />{{ t('app.suiteCenter.measure') }}</VeyButton
+        >
+      </div>
+    </VeyGlassSurface>
+    <div class="workspace-list" data-slot="suite-storage-list">
       <div role="status" v-if="offline">{{ t('app.suiteCenter.nodeUnavailable') }}</div>
       <div role="alert" v-else-if="error || partial">
         {{ t(error ? 'app.suiteCenter.readError' : 'app.suiteCenter.partialData') }}
       </div>
-      <div role="status" v-if="busy">{{ t('app.suiteCenter.reading') }}</div>
-      <div v-else-if="!error && !partial && !offline && !visible.length">
-        {{ t('app.suiteCenter.noData') }}
+      <div
+        v-if="!loaded && delayed"
+        class="storage-placeholder"
+        role="status"
+        :aria-label="t('app.suiteCenter.reading')"
+      >
+        <div v-for="n in 3" :key="n" class="workspace-item" />
       </div>
+      <VeyEmpty
+        v-if="loaded && !partial && !visible.length"
+        icon="database"
+        :description="t('app.suiteCenter.noData')"
+      />
       <small v-if="instance && items.length">{{ t('app.suiteCenter.backupNote') }}</small>
       <div v-if="failed || backupError" role="alert">{{ t('app.suiteCenter.backupError') }}</div>
       <div v-if="writing" role="status">{{ t('app.suiteCenter.backupBusy') }}</div>
-      <article v-for="item in visible" :key="item.project + item.path" data-ui="suite-storage-item">
-        <div class="identity">
-          <strong>{{ resourceName(item.project, item.volume) }}</strong>
-          <code>{{ item.path }}</code>
+      <article
+        v-for="item in visible"
+        :key="resourceKey(item)"
+        class="workspace-item"
+        data-ui="suite-storage-item"
+      >
+        <AppIcon v-if="icons?.get(item.project)" :name="icons.get(item.project)!" :size="40" />
+        <span v-else class="workspace-icon"
+          ><VeyIcon :name="item.volume ? 'database' : 'folder'" :size="22" decorative
+        /></span>
+        <div class="workspace-identity">
+          <div class="resource-title">
+            <strong>{{ resourceName(item.project, item.volume) }}</strong>
+            <VeyTag v-if="item.retained" type="warning" effect="light">{{
+              t('app.suiteCenter.retained')
+            }}</VeyTag>
+          </div>
+          <div class="resource-path">
+            <code>{{ item.path }}</code>
+            <button
+              type="button"
+              class="copy-path"
+              data-ui="suite-copy-path"
+              :title="t('app.fileManager.copyPath')"
+              :aria-label="t('app.fileManager.copyPath') + ' ' + item.path"
+              @click="copyPath(item.path)"
+            >
+              <VeyIcon name="copy" :size="15" decorative />
+            </button>
+          </div>
         </div>
-        <VeyTag v-if="item.retained" type="warning" effect="plain">{{
-          t('app.suiteCenter.retained')
-        }}</VeyTag>
-        <span>{{
-          item.bytes !== null
-            ? formatBytes(item.bytes)
-            : t(measured ? 'app.suiteCenter.sizeUnknown' : 'app.suiteCenter.notMeasured')
-        }}</span>
-        <VeyButton
-          v-if="instance"
-          data-ui="suite-backup"
-          size="small"
-          :disabled="!stopped || writing || offline"
-          @click="changeData(item.volume)"
-          >{{ t('app.suiteCenter.backup') }}</VeyButton
-        >
-        <VeyButton
-          size="small"
-          :disabled="offline || !item.path.startsWith('/')"
-          data-ui="suite-browse"
-          @click="browse(item.path)"
-          >{{ t('app.suiteCenter.browse') }}</VeyButton
-        >
+        <div class="workspace-actions">
+          <span
+            class="storage-size"
+            :class="{ measured: item.bytes !== null }"
+            data-slot="storage-size"
+            >{{
+              item.bytes !== null
+                ? formatBytes(item.bytes)
+                : t(item.measured ? 'app.suiteCenter.sizeUnknown' : 'app.suiteCenter.notMeasured')
+            }}</span
+          >
+          <VeyButton
+            v-if="instance"
+            data-ui="suite-backup"
+            size="small"
+            :disabled="!stopped || writing || offline"
+            @click="changeData(item.volume)"
+            >{{ t('app.suiteCenter.backup') }}</VeyButton
+          >
+          <VeyButton
+            size="small"
+            :disabled="offline || !item.path.startsWith('/')"
+            type="secondary"
+            data-ui="suite-browse"
+            @click="browse(item.path)"
+            ><VeyIcon name="folder" :size="15" decorative />{{
+              t('app.suiteCenter.browse')
+            }}</VeyButton
+          >
+        </div>
       </article>
       <strong v-if="backups.length">{{ t('app.suiteCenter.localBackups') }}</strong>
       <template v-for="row in backups" :key="row.id">
-        <article data-ui="suite-snapshot">
-          <div class="identity">
+        <article class="workspace-item" data-ui="suite-snapshot">
+          <div class="workspace-identity">
             <strong
               >{{ resourceName(row.resource.project, row.resource.volume) }} ·
               {{ row.resource.version }}</strong
@@ -266,54 +375,87 @@ function browse(path: string) {
         </div>
       </template>
     </div>
-    <small data-slot="suite-storage-note">{{ t('app.suiteCenter.dataNote') }}</small>
+    <div class="storage-note" data-slot="suite-storage-note">
+      <VeyIcon name="info" :size="16" decorative />
+      <span>{{ t('app.suiteCenter.dataNote') }}</span>
+    </div>
   </section>
 </template>
+<style scoped src="./suiteWorkspace.css"></style>
 <style scoped>
-.storage {
-  display: flex;
-  flex-direction: column;
-  gap: var(--vdl-space-4);
-  padding: var(--vdl-space-4);
-  flex: 1;
-  min-height: 0;
-  font: var(--vdl-font-body-sm);
+@media (prefers-reduced-motion: no-preference) {
+  button[aria-busy='true'] .request-icon {
+    animation: rotate-request 1s linear infinite;
+  }
 }
-.storage-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--vdl-space-4);
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
+@keyframes rotate-request {
+  to {
+    transform: rotate(1turn);
+  }
 }
-.storage-list > * {
-  flex-shrink: 0;
-}
-header,
-article {
-  display: flex;
+.storage-placeholder {
+  display: grid;
   gap: var(--vdl-space-3);
+}
+.storage-placeholder .workspace-item {
+  min-height: 4.75rem;
+  opacity: 0.55;
+}
+.resource-title,
+.resource-path,
+.storage-note {
+  display: flex;
   align-items: center;
+  gap: var(--vdl-space-2);
+}
+.resource-title {
   flex-wrap: wrap;
 }
-header strong {
-  margin-right: auto;
-}
-article {
-  border-bottom: 1px solid var(--vdl-border-subtle);
-  padding-bottom: var(--vdl-space-3);
-}
-.identity {
-  flex: 1 1 14rem;
+.resource-path {
   min-width: 0;
-  display: grid;
   gap: var(--vdl-space-1);
-  overflow-wrap: anywhere;
 }
-.identity span,
-small,
-code {
+.resource-path code {
+  min-width: 0;
+  font-size: var(--vdl-font-caption);
+  user-select: text;
+}
+.copy-path {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: none;
+  border-radius: var(--vdl-radius-sm);
+  background: transparent;
   color: var(--vdl-text-secondary);
+  cursor: pointer;
+}
+.copy-path:is(:hover, :focus-visible) {
+  color: var(--vdl-primary);
+  background: var(--vdl-bg-active);
+}
+.storage-size {
+  margin-inline-end: var(--vdl-space-2);
+  font-variant-numeric: tabular-nums;
+  color: var(--vdl-text-secondary);
+}
+.storage-size.measured {
+  font-size: var(--vdl-font-body);
+  font-weight: 600;
+  color: var(--vdl-text-primary);
+}
+.storage-note {
+  margin: 0 var(--vdl-space-3) var(--vdl-space-3);
+  padding: var(--vdl-space-3) var(--vdl-space-4);
+  background: var(--vdl-bg-active);
+  color: var(--vdl-text-secondary);
+  border-radius: var(--vdl-radius-md);
+  line-height: 1.5;
+}
+.storage-note > :last-child {
+  flex: 1;
 }
 </style>

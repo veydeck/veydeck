@@ -1,0 +1,101 @@
+/* 套件数据与导入工作台共享布局。列表独立滚动，工具栏和操作区保持可见。 */
+.storage,
+.import-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  font-size: var(--vdl-font-body-sm);
+  color: var(--vdl-text-primary);
+}
+
+.workspace-toolbar,
+.workspace-item,
+.workspace-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--vdl-space-3);
+}
+
+.workspace-toolbar {
+  margin: var(--vdl-space-3) var(--vdl-space-3) 0;
+  padding: var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
+}
+
+.workspace-toolbar h2 {
+  margin: 0;
+  font-size: var(--vdl-font-subtitle);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.workspace-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--vdl-space-3);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--vdl-space-3);
+}
+
+.workspace-list > * {
+  flex-shrink: 0;
+}
+
+.workspace-item {
+  padding: var(--vdl-space-3) var(--vdl-space-4);
+  background: var(--vdl-bg-card);
+  border: 1px solid var(--vdl-border-default);
+  border-radius: var(--vdl-radius-lg);
+}
+
+.workspace-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  aspect-ratio: 1;
+  border-radius: var(--vdl-radius-md);
+  color: var(--vdl-primary);
+  background: var(--vdl-bg-active);
+}
+
+.workspace-identity {
+  display: grid;
+  gap: var(--vdl-space-1);
+  flex: 1 1 min(14rem, 65%);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  color: var(--vdl-text-secondary);
+}
+
+.workspace-identity strong {
+  color: var(--vdl-text-primary);
+  font-size: var(--vdl-font-body);
+  font-weight: 600;
+}
+
+.workspace-actions {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+  gap: var(--vdl-space-2);
+}
+
+.workspace-list [role='alert'] {
+  color: var(--vdl-danger);
+}
+
+.workspace-toolbar :deep(.vl-button-content),
+.workspace-actions :deep(.vl-button-content) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vdl-space-2);
+}
+.import-workspace .workspace-item {
+  padding-block: var(--vdl-space-2);
+}

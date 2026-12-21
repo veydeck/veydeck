@@ -88,7 +88,6 @@ export function useSuiteCenter() {
   const downloads = ref<Record<string, AbortController>>({})
   const testChannel = ref(false)
   const hiddenPrereleaseSuites = ref(0)
-  const hiddenPrereleases = ref(0)
   const savingChannel = ref(false)
   const catalog = ref<SuiteCatalogItem[]>([])
   const deleteOccupants = ref<SuitePackageOccupant[]>([])
@@ -160,7 +159,7 @@ export function useSuiteCenter() {
     health.value = {}
   }
 
-  /** 每次目录刷新后独立获取节点快照，诊断失败不能阻断本地版本库。 */
+  /** 每次目录刷新后独立获取节点快照，诊断失败不能阻断本地套件。 */
   async function refreshHealth() {
     if (disposed) return
     clearTimeout(healthTimer)
@@ -232,7 +231,6 @@ export function useSuiteCenter() {
       if (!libraryMode.value) refreshedAt.value = response.data.refreshedAt ?? null
       testChannel.value = response.data.testChannel
       hiddenPrereleaseSuites.value = response.data.hiddenPrereleaseSuites
-      hiddenPrereleases.value = response.data.hiddenPrereleases
       catalog.value = response.data.catalog
       for (const task of Object.values(tasksById.value)) {
         if (!task.isFinished && task.nodeId === targetNodeId) registerInstallOperation(task)
@@ -728,7 +726,6 @@ export function useSuiteCenter() {
     libraryMode,
     testChannel,
     hiddenPrereleaseSuites,
-    hiddenPrereleases,
     saveChannel,
     savingChannel,
     catalog,

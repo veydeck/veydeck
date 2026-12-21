@@ -114,7 +114,9 @@ describe('SuiteImportWorkspace', () => {
     expect(document.activeElement).toBe(wrapper.get('[data-ui="suite-import"]').element)
 
     await wrapper.get('[data-ui="suite-import"]').trigger('click')
-    expect(wrapper.get('[data-slot="selected-package"]').text()).toBe('尚未选择套件包')
+    expect(wrapper.find('[data-slot="selected-package"]').exists()).toBe(false)
+    expect(wrapper.find('[data-slot="import-actions"]').exists()).toBe(false)
+    expect(wrapper.get('[data-ui="suite-file-select"]').text()).toBe('选择套件包')
     wrapper.unmount()
   })
 

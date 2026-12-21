@@ -341,6 +341,52 @@ describe('SuiteCenterView', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    '[data-ui=suite-library]',
+    '[data-ui=suite-catalog]',
+    '[data-ui=suite-data]',
+    '[data-slot=tools]',
+  ])('在本地套件选择文件后点击 %s 放弃导入', async (target) => {
+    state.value.libraryMode = ref(true)
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=suite-import]').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('#suite-package-file')
+    Object.defineProperty(input.element, 'files', {
+      value: [new File(['a'], 'a.vsp'), new File(['b'], 'b.vsp')],
+    })
+    await input.trigger('change')
+    expect(wrapper.findAll('[data-ui=suite-import-row]')).toHaveLength(2)
+    await wrapper.get(target).trigger('click')
+    expect(wrapper.find('[data-ui=suite-import-view]').exists()).toBe(false)
+    expect(state.value.importSuite).not.toHaveBeenCalled()
+    await wrapper.get('[data-ui=suite-library]').trigger('click')
+    await wrapper.get('[data-ui=suite-import]').trigger('click')
+    expect(wrapper.findAll('[data-ui=suite-import-row]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('仅在上传期间锁定菜单', async () => {
+    let finish!: () => void
+    const upload = state.value.importSuite as ReturnType<typeof vi.fn>
+    upload.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ valid: true })
+      }),
+    )
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=suite-import]').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('#suite-package-file')
+    Object.defineProperty(input.element, 'files', { value: [new File(['a'], 'a.vsp')] })
+    await input.trigger('change')
+    await wrapper.get('[data-ui=suite-confirm-import]').trigger('click')
+    expect(wrapper.get('[data-ui=suite-library]').attributes('disabled')).toBeDefined()
+    finish()
+    await flushPromises()
+    await wrapper.get('[data-ui=suite-library]').trigger('click')
+    expect(wrapper.find('[data-ui=suite-import-view]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('导入失败保留文件，重试成功后展示汇总并刷新目录', async () => {
     const importSuite = state.value.importSuite as ReturnType<typeof vi.fn>
     importSuite.mockResolvedValueOnce({ valid: false }).mockResolvedValueOnce({ valid: true })
@@ -385,16 +431,41 @@ describe('SuiteCenterView', () => {
     wrapper.unmount()
   })
 
-  it('正式通道仅有预发布包时展示管理提示，不提供安装入口', async () => {
+  it('空目录只展示去重后的测试套件数，打开设置不自动加入通道', async () => {
     state.value.catalog = ref([])
     state.value.phase = ref('empty')
     state.value.hiddenPrereleaseSuites = ref(6)
-    state.value.hiddenPrereleases = ref(8)
+    state.value.hiddenPrereleases = ref(30)
     const wrapper = mountView()
-    expect(wrapper.get('[data-ui="hidden-prereleases"]').text()).toContain(
-      '已隐藏 6 个套件的 8 个预发布版本',
+    const notice = wrapper.get('[data-ui="hidden-prereleases"]')
+    expect(notice.attributes('data-slot')).toBe('empty')
+    expect(notice.text()).toContain('测试通道有 6 个套件可用')
+    expect(notice.text()).not.toContain('30')
+    expect(wrapper.findAll('[data-ui="hidden-prereleases"]')).toHaveLength(1)
+    expect(wrapper.find('[data-ui="suite-empty-catalog"] .vl-empty-description').exists()).toBe(
+      false,
     )
     expect(wrapper.find('[data-ui="suite-install-action"]').exists()).toBe(false)
+    await notice.get('[data-ui="suite-notice-settings"]').trigger('click')
+    expect(wrapper.get('[data-ui="suite-change-channel"]').text()).toContain('加入测试通道')
+    expect(state.value.saveChannel).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('有可见套件时提示紧凑显示，筛选无结果和本地套件不展示通道引导', async () => {
+    state.value.hiddenPrereleaseSuites = ref(3)
+    const wrapper = mountView()
+    const notice = wrapper.get('[data-ui="hidden-prereleases"]')
+    expect(notice.attributes('data-slot')).toBe('compact')
+    expect(notice.text()).toContain('测试通道有 3 个套件可用')
+    expect(notice.text()).not.toContain('暂无可用套件')
+    const input = wrapper.get('[data-slot="suite-search"] input')
+    await input.setValue('missing-suite')
+    expect(wrapper.find('[data-ui="suite-empty-filter"]').exists()).toBe(true)
+    expect(wrapper.find('[data-ui="hidden-prereleases"]').exists()).toBe(false)
+    await input.setValue('')
+    await wrapper.get('[data-ui="suite-library"]').trigger('click')
+    expect(wrapper.find('[data-ui="hidden-prereleases"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

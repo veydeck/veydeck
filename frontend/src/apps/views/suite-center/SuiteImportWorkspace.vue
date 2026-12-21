@@ -2,7 +2,8 @@
 /** 多文件导入工作台，单包独立请求，批次结束只刷新一次目录。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyTag } from '@/components/ui'
+import { VeyButton, VeyGlassSurface, VeyTag } from '@/components/ui'
+import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { validateSuitePackage } from './useSuiteCenter'
 
 interface ImportRow {
@@ -20,11 +21,21 @@ const { t } = useI18n()
 const titleElement = ref<HTMLElement>()
 const fileInput = ref<HTMLInputElement>()
 const rows = ref<ImportRow[]>([])
-const busy = ref(false)
+const busy = defineModel<boolean>('busy', { default: false })
 const dragging = ref(false)
 let nextId = 0
 let closed = false
-const pending = computed(() => rows.value.some((row) => row.status === 'queue'))
+const pending = computed(() => rows.value.filter((row) => row.status === 'queue').length)
+const finished = computed(
+  () => rows.value.filter((row) => row.status !== 'queue' && row.status !== 'uploading').length,
+)
+const statusColors = {
+  queue: 'default',
+  uploading: 'primary',
+  failed: 'danger',
+  done: 'success',
+  skipped: 'warning',
+} as const
 const retryable = computed(() => rows.value.some((row) => row.status === 'failed' && !row.invalid))
 const summary = computed(() =>
   t('app.suiteCenter.summary', {
@@ -37,10 +48,14 @@ const summary = computed(() =>
 onMounted(() => titleElement.value?.focus({ preventScroll: true }))
 onBeforeUnmount(() => {
   closed = true
+})
+/** 仅显式返回时恢复导入按钮焦点，侧栏导航保留用户选中的焦点。 */
+function goBack() {
+  emit('back')
   void nextTick(() =>
     document.querySelector<HTMLElement>('[data-ui="suite-import"]')?.focus({ preventScroll: true }),
   )
-})
+}
 /** 保留不同文件的独立校验结果，同名包由服务端按版本与摘要判断。 */
 function append(files?: FileList | null) {
   dragging.value = false
@@ -91,25 +106,41 @@ async function submit(retry = false) {
 </script>
 <template>
   <section class="import-workspace" data-ui="suite-import-view">
-    <header>
+    <VeyGlassSurface
+      as="header"
+      profile="control"
+      class="workspace-toolbar"
+      data-ui="suite-import-toolbar"
+    >
       <VeyButton
         type="secondary"
         :disabled="busy"
         data-ui="suite-import-header-back"
-        @click="emit('back')"
-        >{{ t('common.back') }}</VeyButton
+        @click="goBack"
+        ><VeyIcon name="arrow-left" :size="16" decorative />{{ t('common.back') }}</VeyButton
       >
       <h2 ref="titleElement" tabindex="-1">{{ t('app.suiteCenter.importTitle') }}</h2>
-    </header>
+    </VeyGlassSurface>
     <div
-      class="body"
+      class="workspace-list"
       data-slot="body"
       @dragover.prevent="dragging = !busy"
       @dragleave.self="dragging = false"
       @drop.prevent="append($event.dataTransfer?.files)"
     >
-      <div class="picker" :class="{ dragging }" data-slot="package-picker">
-        <span>{{ t('app.suiteCenter.batchHint') }}</span>
+      <VeyGlassSurface
+        profile="control"
+        class="picker"
+        :class="{ dragging, standalone: !rows.length }"
+        data-slot="package-picker"
+      >
+        <span class="workspace-icon"
+          ><VeyIcon name="upload" :size="rows.length ? 24 : 32" decorative
+        /></span>
+        <div class="workspace-identity">
+          <strong>{{ t('app.suiteCenter.dropPackages') }}</strong>
+          <span>{{ t('app.suiteCenter.batchHint') }}</span>
+        </div>
         <input
           id="suite-package-file"
           ref="fileInput"
@@ -122,7 +153,7 @@ async function submit(retry = false) {
           @change="append(fileInput?.files)"
         />
         <VeyButton
-          type="secondary"
+          :type="rows.length ? 'secondary' : 'primary'"
           :disabled="busy"
           data-ui="suite-file-select"
           @click="fileInput?.click()"
@@ -130,33 +161,47 @@ async function submit(retry = false) {
             t(rows.length ? 'app.suiteCenter.importAnother' : 'app.suiteCenter.selectPackage')
           }}</VeyButton
         >
-      </div>
-      <div v-if="!rows.length" class="empty" data-slot="selected-package">
-        {{ t('app.suiteCenter.noPackageSelected') }}
-      </div>
-      <div v-for="row in rows" :key="row.id" class="row" data-ui="suite-import-row">
-        <div class="name">
+      </VeyGlassSurface>
+      <div
+        v-for="row in rows"
+        :key="row.id"
+        class="workspace-item"
+        data-ui="suite-import-row"
+        :data-status="row.status"
+      >
+        <span class="workspace-icon"><VeyIcon name="package" :size="21" decorative /></span>
+        <div class="workspace-identity">
           <strong data-slot="selected-package">{{ row.file.name }}</strong>
-          <small :role="row.status === 'failed' ? 'alert' : undefined"
-            >{{ (row.file.size / 1024).toFixed(1) }} KiB {{ row.message }}</small
+          <span>{{ (row.file.size / 1024).toFixed(1) }} KiB</span>
+          <span v-if="row.message" :role="row.status === 'failed' ? 'alert' : undefined">{{
+            row.message
+          }}</span>
+        </div>
+        <div class="workspace-actions">
+          <VeyTag effect="light" :type="statusColors[row.status]">{{
+            t('app.suiteCenter.' + row.status)
+          }}</VeyTag>
+          <VeyButton
+            v-if="row.status === 'queue' || row.status === 'failed'"
+            size="small"
+            type="secondary"
+            @click="rows = rows.filter((item) => item.id !== row.id)"
+            >{{ t('app.suiteCenter.remove') }}</VeyButton
           >
         </div>
-        <VeyTag
-          effect="plain"
-          :type="row.status === 'failed' ? 'danger' : row.status === 'done' ? 'success' : 'default'"
-          >{{ t('app.suiteCenter.' + row.status) }}</VeyTag
-        >
-        <VeyButton
-          v-if="row.status === 'queue' || row.status === 'failed'"
-          size="small"
-          type="secondary"
-          @click="rows = rows.filter((item) => item.id !== row.id)"
-          >{{ t('app.suiteCenter.remove') }}</VeyButton
-        >
       </div>
     </div>
-    <footer>
-      <span aria-live="polite">{{ summary }}</span>
+    <footer v-if="rows.length" data-slot="import-actions">
+      <div class="summary" aria-live="polite">
+        <strong>{{ t('app.suiteCenter.pendingImports', { count: pending }) }}</strong>
+        <span v-if="finished || busy">{{ summary }}</span>
+        <progress
+          v-if="busy"
+          :value="finished"
+          :max="rows.length"
+          :aria-label="t('app.suiteCenter.uploading')"
+        />
+      </div>
       <VeyButton
         v-if="busy && pending"
         type="secondary"
@@ -181,62 +226,74 @@ async function submit(retry = false) {
     </footer>
   </section>
 </template>
+<style scoped src="./suiteWorkspace.css"></style>
 <style scoped>
-.import-workspace {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  background: var(--vdl-bg-panel);
-  font: var(--vdl-font-body-sm);
-}
-header,
-footer,
-.row,
 .picker {
   display: flex;
   align-items: center;
   gap: var(--vdl-space-3);
-  padding: var(--vdl-space-4);
-  border-bottom: 1px solid var(--vdl-border-subtle);
-}
-h2 {
-  font: var(--vdl-font-title);
-  margin: 0;
-}
-.body {
-  overflow: auto;
-  flex: 1;
-  padding: var(--vdl-space-4);
-}
-.picker {
-  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: var(--vdl-space-5);
   border: 1px dashed var(--vdl-border-strong);
   border-radius: var(--vdl-radius-lg);
-  background: var(--vdl-bg-canvas);
 }
-.dragging {
+.picker .workspace-icon {
+  width: 3rem;
+}
+.picker.dragging {
   border-color: var(--vdl-primary);
   background: var(--vdl-bg-active);
 }
-.name,
-footer span {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-small {
-  display: block;
-  margin-top: var(--vdl-space-1);
-  color: var(--vdl-text-secondary);
-}
-.empty {
+.picker.standalone {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  width: min(100%, 30rem);
+  box-sizing: border-box;
+  margin: auto;
+  padding: clamp(1.5rem, 5%, 3rem) var(--vdl-space-5);
+  gap: var(--vdl-space-5);
+  border-radius: var(--vdl-radius-lg);
+  border-style: solid;
   text-align: center;
-  color: var(--vdl-text-secondary);
-  padding: var(--vdl-space-5);
+}
+.standalone .workspace-icon {
+  width: 4rem;
+  border-radius: var(--vdl-radius-lg);
+}
+.standalone .workspace-identity {
+  flex: none;
+  gap: var(--vdl-space-2);
+}
+.standalone strong {
+  font-size: var(--vdl-font-title);
+}
+[data-status='failed'] {
+  border-color: var(--vdl-danger);
 }
 footer {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
+  gap: var(--vdl-space-3);
+  padding: var(--vdl-space-3) var(--vdl-space-4);
+  background: var(--vdl-bg-card);
   border-top: 1px solid var(--vdl-border-subtle);
+}
+.summary {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--vdl-space-2) var(--vdl-space-4);
+  color: var(--vdl-text-secondary);
+}
+.summary strong {
+  color: var(--vdl-primary);
+  font-size: var(--vdl-font-body);
+}
+progress {
+  width: min(100%, 10rem);
+  height: var(--vdl-space-2);
+  accent-color: var(--vdl-primary);
 }
 </style>

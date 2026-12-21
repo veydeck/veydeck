@@ -1,4 +1,5 @@
 /** 套件诊断和数据路径必须跟随实际实例和节点。 */
+import { createPinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { describe, expect, it, vi } from 'vitest'
@@ -47,7 +48,9 @@ const snapshot: SuiteHealth = {
     { id: 'container-1', name: 'demo-web', service: 'web', state: 'running', health: 'healthy' },
   ],
 }
-const global = { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] }
+const global = {
+  plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh } })],
+}
 
 describe('套件运行诊断', () => {
   it('识别未检测、缺失服务、探针异常、无探针和停用状态', () => {
@@ -129,6 +132,54 @@ describe('套件运行诊断', () => {
     expect(wrapper.find('[data-ui=suite-container]').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('统计和刷新原位更新，失败保留上次容量，切换节点丢弃迟到结果', async () => {
+    const result = (path: string, bytes: number | null) => ({
+      success: true,
+      data: {
+        partial: false,
+        items: [{ project: 'demo', path, volume: 'data', retained: true, bytes }],
+      },
+    })
+    let finish!: (value: ReturnType<typeof result>) => void
+    const defer = () =>
+      mocks.storage.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+    mocks.storage.mockResolvedValueOnce(result('/a', null))
+    const wrapper = mount(SuiteStoragePanel, {
+      props: { nodeId: 'one', nodeName: 'one', offline: false },
+      global,
+    })
+    await flushPromises()
+    const card = wrapper.get('[data-ui=suite-storage-item]').element
+    for (const action of ['suite-measure', 'suite-storage-refresh']) {
+      defer()
+      await wrapper.get('[data-ui=' + action + ']').trigger('click')
+      expect(wrapper.text()).not.toContain('正在读取节点数据')
+      expect(wrapper.get('[data-ui=suite-storage-item]').element).toBe(card)
+      finish(result('/a', action === 'suite-measure' ? 1024 : null))
+      await flushPromises()
+      expect(wrapper.get('[data-ui=suite-storage-item]').element).toBe(card)
+      expect(wrapper.text()).toContain('1.0 KB')
+    }
+    mocks.storage.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.get('[data-ui=suite-storage-refresh]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('1.0 KB')
+    defer()
+    await wrapper.get('[data-ui=suite-measure]').trigger('click')
+    mocks.storage.mockResolvedValueOnce(result('/b', null))
+    await wrapper.setProps({ nodeId: 'two' })
+    finish(result('/a', 2048))
+    await flushPromises()
+    expect(wrapper.text()).toContain('/b')
+    expect(wrapper.text()).not.toContain('/a')
+    expect(wrapper.text()).not.toContain('KB')
+    wrapper.unmount()
+  })
   it('只在请求时统计占用，保留数据可独立筛选，切换离线节点后清空旧路径', async () => {
     mocks.storage.mockImplementation((_id: string, measure: boolean) => ({
       success: true,
@@ -163,6 +214,11 @@ describe('套件运行诊断', () => {
     expect(wrapper.text()).toContain('1.0 KB')
     expect(wrapper.text()).toContain('容量未知')
     await wrapper.get('[data-ui=suite-retained]').trigger('click')
+    expect(wrapper.text()).toContain('old · 业务目录')
+    const copy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+    await wrapper.get('[data-ui=suite-copy-path]').trigger('click')
+    expect(copy).toHaveBeenCalledWith('/data/b')
+    copy.mockRestore()
     expect(wrapper.findAll('[data-ui=suite-storage-item]')).toHaveLength(1)
     await wrapper.get('[data-ui=suite-browse]').trigger('click')
     expect(mocks.open).toHaveBeenCalledWith(
