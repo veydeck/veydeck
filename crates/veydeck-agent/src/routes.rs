@@ -14,7 +14,6 @@ use crate::services::{
 };
 use crate::state::AppState;
 use anyhow::Result;
-use axum::extract::connect_info::ConnectInfo;
 use axum::{
     Router,
     body::Body,
@@ -24,12 +23,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
-use tracing::info_span;
 use veydeck_contracts::api::ErrorCode;
 
 /// 仅允许 Controller principal 访问的管理路由。
@@ -83,7 +79,7 @@ pub async fn create_router() -> Result<(
     // 建立数据库连接池。
     let pool = db::establish_connection().await?;
     let pool_for_shutdown = pool.clone();
-    tracing::info!("Database connection pool established successfully.");
+    tracing::info!("Database connected");
     let process_manager = Arc::new(crate::services::process_manager::ProcessManagerRuntime::new());
     let controller_runtime =
         Arc::new(crate::services::controller_runtime::ControllerRuntime::new());
@@ -142,27 +138,6 @@ pub async fn create_router() -> Result<(
     let router = Router::new()
         .nest("/api/v1/agent", state_routes)
         .layer(cors)
-        .layer(axum::middleware::from_fn(
-            veydeck_api::logging::http_log_middleware,
-        ))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
-                // 尝试从 request 的 extensions 中获取 ConnectInfo
-                let client_ip = request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| addr.to_string())
-                    .unwrap_or_else(|| "unix_socket".to_string());
-
-                info_span!(
-                    env!("CARGO_CRATE_NAME"),
-                    client_ip,
-                    method = ?request.method(),
-                    path = ?request.uri().path(),
-                    some_other_field = tracing::field::Empty,
-                )
-            }),
-        )
         .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(
             10 * 1024 * 1024 * 1024, /* 10GB */

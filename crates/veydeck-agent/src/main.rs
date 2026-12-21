@@ -19,8 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::{net::UnixListener, signal, sync::watch};
-use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
-use tracing_subscriber::{fmt::time::ChronoLocal, layer::SubscriberExt, util::SubscriberInitExt};
 use veydeck_api::response::ApiResponse;
 use veydeck_contracts::types::agent_socket_path;
 use veydeck_security::certs::AGENT_CA_CERT_PEM;
@@ -39,7 +37,6 @@ pub mod state;
 mod test_support;
 pub mod types;
 
-const DEFAULT_PRODUCTION_HOME: &str = "/opt/veydeck";
 const RUNTIME_RETRY_INITIAL_DELAY_SECONDS: u64 = 3;
 const RUNTIME_RETRY_MAX_DELAY_SECONDS: u64 = 20;
 const RUNTIME_RETRY_JITTER_SECONDS: u64 = 3;
@@ -74,37 +71,37 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     let _args = Cli::parse();
 
     load_env();
-    let _log_guard = init_logging();
+    let _log_guard = veydeck_api::logging::init("agent");
     config::init();
-    if let Err(err) = default_provider().install_default() {
-        tracing::error!("Failed to install rustls crypto provider: {:?}", err);
-        std::process::exit(1);
+    if default_provider().install_default().is_err() {
+        tracing::error!("Failed to install TLS provider");
+        return std::process::ExitCode::FAILURE;
     }
 
     let (app, pools_for_shutdown, controller_runtime, app_state) = match create_router().await {
         Ok(app) => app,
         Err(err) => {
-            tracing::error!("Veydeck Agent startup failed: {err:#}");
-            std::process::exit(1);
+            tracing::error!(error = %err, "Agent startup failed");
+            return std::process::ExitCode::FAILURE;
         }
     };
 
     let mut identity = match load_or_init_identity(&pools_for_shutdown, config::get()).await {
         Ok(identity) => identity,
         Err(err) => {
-            tracing::error!("Failed to load agent identity: {}", err);
-            std::process::exit(1);
+            tracing::error!(error = %err, "Failed to load Agent identity");
+            return std::process::ExitCode::FAILURE;
         }
     };
 
     let use_uds = identity.mode == AgentMode::Local;
 
     if identity.mode == AgentMode::Remote && identity.agent_ip.is_none() {
-        tracing::warn!("agent_identity.agent_ip is empty; TLS SAN may not match remote address.");
+        tracing::warn!("Agent address missing, TLS identity may not match");
     }
 
     let (runtime_stop_tx, runtime_stop_rx) = watch::channel(false);
@@ -113,8 +110,8 @@ async fn main() {
     if use_uds {
         let socket_path = agent_socket_path();
         if let Err(err) = services::suite_lifecycle::prepare_socket(&socket_path).await {
-            tracing::error!(path = %socket_path.display(), error = %err, "Agent socket path is unavailable");
-            std::process::exit(1);
+            tracing::error!(error = %err, "Agent socket path is unavailable");
+            return std::process::ExitCode::FAILURE;
         }
 
         // 创建目录（如果不存在）
@@ -129,28 +126,18 @@ async fn main() {
             Ok(l) => l,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::AddrInUse {
-                    tracing::error!(
-                        "Failed to bind Unix socket at {}: Address already in use. Please check if another instance of veydeck-agent is running.",
-                        socket_path.display()
-                    );
+                    tracing::error!("Failed to bind Agent socket: address already in use");
                 } else {
-                    tracing::error!(
-                        "Failed to bind Unix socket at {}: {}",
-                        socket_path.display(),
-                        err
-                    );
+                    tracing::error!(error = %err, "Failed to bind Agent socket");
                 }
-                std::process::exit(1);
+                return std::process::ExitCode::FAILURE;
             }
         };
 
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
             .expect("Failed to set socket file permissions");
 
-        tracing::info!(
-            "Starting Agent server at {:?}",
-            listener.local_addr().unwrap()
-        );
+        tracing::info!("Agent local listener ready");
         let suite_handle =
             services::suite_lifecycle::spawn(Arc::clone(&app_state), runtime_stop_tx.subscribe());
         let runtime_handle = tokio::spawn(run_runtime_supervisor(
@@ -165,23 +152,21 @@ async fn main() {
             .with_graceful_shutdown(async move {
                 shutdown_signal().await;
                 let _ = runtime_stop_tx_for_signal.send(true);
-                tracing::info!(
-                    "veydeck-agent local listener received shutdown signal. Terminating..."
-                );
+                tracing::info!("Agent local listener shutting down");
             })
             .await
             .unwrap();
         let _ = suite_handle.await;
         wait_for_runtime_supervisor(runtime_handle).await;
-        tracing::info!("Attempting to close agent database connection pool...");
+
         pools_for_shutdown.close().await;
-        tracing::info!("Agent database connection pool closed successfully.");
+        tracing::info!("Agent database connection pool closed");
         if tokio::fs::metadata(&socket_path).await.is_ok()
             && let Err(err) = tokio::fs::remove_file(&socket_path).await
         {
-            tracing::warn!(error = %err, "failed to remove Agent UDS socket during shutdown");
+            tracing::warn!(error = %err, "Failed to remove Agent UDS socket during shutdown");
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     let listen_addr: SocketAddr = identity
@@ -193,8 +178,8 @@ async fn main() {
     let tls_config = match build_tls_config(&mut identity, &pools_for_shutdown).await {
         Ok(config) => config,
         Err(err) => {
-            tracing::error!("Failed to build TLS config: {}", err);
-            std::process::exit(1);
+            tracing::error!(error = %err, "Failed to configure TLS");
+            return std::process::ExitCode::FAILURE;
         }
     };
     let runtime_handle = tokio::spawn(run_runtime_supervisor(
@@ -207,7 +192,7 @@ async fn main() {
 
     let suite_handle =
         services::suite_lifecycle::spawn(Arc::clone(&app_state), runtime_stop_tx.subscribe());
-    tracing::info!("Starting Agent TLS server at {:?}", listen_addr);
+    tracing::info!(port = listen_addr.port(), "Starting Agent TLS listener");
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     let runtime_stop_tx_for_signal = runtime_stop_tx.clone();
@@ -215,8 +200,7 @@ async fn main() {
         shutdown_signal().await;
         tracing::info!(
             active_connections = shutdown_handle.connection_count(),
-            graceful_timeout_seconds = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
-            "veydeck-agent remote listener received shutdown signal. Stopping runtime resources..."
+            "Agent TLS listener shutting down"
         );
         let _ = runtime_stop_tx_for_signal.send(true);
         shutdown_handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
@@ -238,32 +222,29 @@ async fn main() {
         .await
     {
         if err.kind() == std::io::ErrorKind::AddrInUse {
-            tracing::error!(
-                "Failed to start Agent server: Address {} is already in use. Please check if another instance of veydeck-agent is running or choose a different port.",
-                listen_addr
-            );
+            tracing::error!("Failed to start Agent: address already in use");
         } else {
-            tracing::error!("Failed to bind to {}: {}", listen_addr, err);
+            tracing::error!(error = %err, "Failed to bind Agent listener");
         }
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
 
     let _ = runtime_stop_tx.send(true);
     let _ = suite_handle.await;
     wait_for_runtime_supervisor(runtime_handle).await;
 
-    tracing::info!("Attempting to close agent database connection pool...");
     pools_for_shutdown.close().await;
-    tracing::info!("Agent database connection pool closed successfully.");
+    tracing::info!("Agent database connection pool closed");
+    std::process::ExitCode::SUCCESS
 }
 
 /// 等待 supervisor 完成注销和本地会话清理。
 async fn wait_for_runtime_supervisor(handle: tokio::task::JoinHandle<()>) {
     match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, handle).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::warn!(error = %err, "runtime supervisor task failed"),
+        Ok(Err(err)) => tracing::warn!(error = %err, "Runtime supervisor task failed"),
         Err(_) => {
-            tracing::warn!("runtime supervisor did not finish graceful deregistration in time")
+            tracing::warn!("Runtime supervisor did not finish graceful deregistration in time")
         }
     }
 }
@@ -441,6 +422,7 @@ async fn run_runtime_supervisor(
     mut stop_rx: watch::Receiver<bool>,
     controller_runtime: Arc<services::controller_runtime::ControllerRuntime>,
 ) {
+    let mut connection = veydeck_api::logging::FailureState::default();
     let mut retry_delay_seconds = RUNTIME_RETRY_INITIAL_DELAY_SECONDS;
     loop {
         if *stop_rx.borrow() {
@@ -449,6 +431,11 @@ async fn run_runtime_supervisor(
 
         match establish_runtime_session(&pool).await {
             Ok(session) => {
+                if let Some(downtime) = connection.recovered() {
+                    tracing::info!(%downtime, "Runtime session restored");
+                } else {
+                    tracing::info!("Runtime session established");
+                }
                 retry_delay_seconds = RUNTIME_RETRY_INITIAL_DELAY_SECONDS;
                 controller_runtime
                     .set_session(&session.veydeck_url, &session.agent_id, &session.session_id)
@@ -456,14 +443,18 @@ async fn run_runtime_supervisor(
                 let result = maintain_runtime_session(&pool, &mut stop_rx, session).await;
                 controller_runtime.clear_session().await;
                 if let Err(err) = result {
-                    tracing::warn!("Runtime session dropped: {}", err);
+                    if connection.failed(&err) {
+                        tracing::warn!(error = %err, "Runtime session dropped");
+                    }
                     let _ = clear_runtime_session(&pool).await;
                 } else {
                     return;
                 }
             }
             Err(err) => {
-                tracing::warn!("Runtime session bootstrap failed: {}", err);
+                if connection.failed(&err) {
+                    tracing::warn!(error = %err, "Runtime session registration failed");
+                }
             }
         }
 
@@ -799,7 +790,7 @@ async fn pull_and_sync_tasks(
             tracing::warn!(
                 task_id = %remote.task_id,
                 %error,
-                "failed to align scheduled task from Master snapshot"
+                "Failed to align scheduled task from Master snapshot"
             );
         }
     }
@@ -808,7 +799,7 @@ async fn pull_and_sync_tasks(
         if let Err(error) =
             models::scheduled_tasks::delete_task_for_reconciliation(pool, &task_id).await
         {
-            tracing::warn!(%task_id, %error, "failed to clean up obsolete scheduled task");
+            tracing::warn!(%task_id, %error, "Failed to clean up obsolete scheduled task");
         }
     }
 
@@ -828,10 +819,17 @@ async fn maintain_runtime_session(
     // `interval` 首次 tick 会立即返回，先消费掉，避免重连后马上连续发送 heartbeat。
     ticker.tick().await;
 
+    let mut sync_health = veydeck_api::logging::FailureState::default();
+    let mut audit_health = veydeck_api::logging::FailureState::default();
+    let mut script_health = veydeck_api::logging::FailureState::default();
+    let mut task_health = veydeck_api::logging::FailureState::default();
     // 首次上线/重连时立即发起一次主动拉取对齐
-    if let Err(err) = pull_and_sync_tasks(pool, &client, &session).await {
-        tracing::warn!("Initial pull-based sync failed: {:?}", err);
-    }
+    veydeck_api::observe_job!(
+        sync_health,
+        pull_and_sync_tasks(pool, &client, &session).await,
+        "Task synchronization failed",
+        "Task synchronization restored"
+    );
 
     let mut pull_sync_ticker = tokio::time::interval(std::time::Duration::from_secs(300));
     pull_sync_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -860,30 +858,57 @@ async fn maintain_runtime_session(
                             let payload = response.json::<ApiResponse<veydeck_contracts::logging::AgentOperationEventAck>>().await?;
                             let accepted = payload.data.map(|value| value.accepted_event_ids).unwrap_or_default();
                             services::operation_outbox::acknowledge(pool, &accepted).await?;
+                            if let Some(downtime) = audit_health.recovered() {
+                                tracing::info!(%downtime, "Operation audit delivery restored");
+                            }
                         }
                         Ok(response) => {
                             services::operation_outbox::mark_failed(pool, &event_ids).await?;
-                            tracing::warn!(status=%response.status(), "operation audit report rejected; durable retry retained");
+                            if audit_health.failed(response.status()) {
+                                tracing::warn!(
+                                    status = response.status().as_u16(),
+                                    "Operation audit report rejected; durable retry retained"
+                                );
+                            }
                         }
                         Err(error) => {
                             services::operation_outbox::mark_failed(pool, &event_ids).await?;
-                            tracing::warn!(%error, "operation audit report failed; durable retry retained");
+                            if audit_health.failed(&error) {
+                                tracing::warn!(
+                                    %error,
+                                    "Operation audit report failed; durable retry retained"
+                                );
+                            }
                         }
                     }
                 }
             }
             _ = pull_sync_ticker.tick() => {
-                if let Err(err) = pull_and_sync_tasks(pool, &client, &session).await {
-                    tracing::warn!("Scheduled pull-based sync failed: {:?}", err);
-                }
+                veydeck_api::observe_job!(
+                    sync_health,
+                    pull_and_sync_tasks(pool, &client, &session).await,
+                    "Task synchronization failed",
+                    "Task synchronization restored"
+                );
             }
             _ = task_report_ticker.tick() => {
                 for item in models::scheduled_tasks::list_outbox(pool, 20).await? {
                     match report_task_run_to_controller(&client, &session, item.report).await {
-                        Ok(()) => models::scheduled_tasks::acknowledge_outbox(pool, &item.run_id).await?,
+                        Ok(()) => {
+                            models::scheduled_tasks::acknowledge_outbox(pool, &item.run_id).await?;
+                            if let Some(downtime) = task_health.recovered() {
+                                tracing::info!(%downtime, "Scheduled task reporting restored");
+                            }
+                        }
                         Err(error) => {
                             models::scheduled_tasks::mark_outbox_attempt(pool, &item.run_id).await?;
-                            tracing::warn!(%error, run_id = %item.run_id, "failed to report scheduled task run; durable retry retained");
+                            if task_health.failed(&error) {
+                                tracing::warn!(
+                                    %error,
+                                    run_id = %item.run_id,
+                                    "Failed to report scheduled task run; durable retry retained"
+                                );
+                            }
                             break;
                         }
                     }
@@ -894,10 +919,20 @@ async fn maintain_runtime_session(
                 if !reports.is_empty() {
                     let run_ids = reports.iter().map(|report| report.run_id.clone()).collect::<Vec<_>>();
                     match report_script_runs_to_controller(&client, &session, reports).await {
-                        Ok(()) => models::script_runs::acknowledge(pool, &run_ids).await?,
+                        Ok(()) => {
+                            models::script_runs::acknowledge(pool, &run_ids).await?;
+                            if let Some(downtime) = script_health.recovered() {
+                                tracing::info!(%downtime, "Script reporting restored");
+                            }
+                        }
                         Err(error) => {
                             models::script_runs::mark_attempt(pool, &run_ids).await?;
-                            tracing::warn!(%error, "failed to report script runs; durable retry retained");
+                            if script_health.failed(&error) {
+                                tracing::warn!(
+                                    %error,
+                                    "Failed to report script runs; durable retry retained"
+                                );
+                            }
                         }
                     }
                 }
@@ -1066,97 +1101,6 @@ fn build_runtime_node(identity: &crate::models::identity::AgentIdentity) -> Runt
     }
 }
 
-/// 为应用程序设置日志记录基础设施。
-fn init_logging() -> Option<WorkerGuard> {
-    let file_writer = init_file_log_writer("agent");
-
-    let registry = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                // axum logs rejections from built-in extractors with the `axum::rejection`
-                // target, at `TRACE` level. `axum::rejection=trace` enables showing those events
-                format!(
-                    "{}=info,tower_http=info,axum::rejection=trace",
-                    env!("CARGO_CRATE_NAME")
-                )
-                .into()
-            }),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_timer(ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string())),
-        );
-
-    if let Some((writer, guard)) = file_writer {
-        registry
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_writer(writer)
-                    .with_timer(ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.3f%:z".to_string())),
-            )
-            .init();
-        Some(guard)
-    } else {
-        registry.init();
-        None
-    }
-}
-
-fn runtime_log_dir(service: &str) -> std::path::PathBuf {
-    std::env::var_os("VEYDECK_LOG_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("VEYDECK_DATA_DIR")
-                .map(|value| std::path::PathBuf::from(value).join("logs"))
-        })
-        .unwrap_or_else(default_log_root)
-        .join(service)
-}
-
-fn default_log_root() -> std::path::PathBuf {
-    if std::env::var_os("VEYDECK_HOME").is_some() {
-        return production_home().join("logs");
-    }
-    if cfg!(debug_assertions) {
-        workspace_dev_dir().join("logs")
-    } else {
-        production_home().join("logs")
-    }
-}
-
-fn production_home() -> std::path::PathBuf {
-    std::env::var_os("VEYDECK_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_PRODUCTION_HOME))
-}
-
-fn workspace_dev_dir() -> std::path::PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    for ancestor in cwd.ancestors() {
-        if ancestor.join("crates").is_dir() && ancestor.join("frontend").is_dir() {
-            return ancestor.join(".veydeck");
-        }
-    }
-    std::path::PathBuf::from(".veydeck")
-}
-
-fn init_file_log_writer(service: &str) -> Option<(NonBlocking, WorkerGuard)> {
-    let dir = runtime_log_dir(service);
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(
-            log_dir = %dir.display(),
-            error = %err,
-            "Failed to create runtime log directory; file logging disabled"
-        );
-        return None;
-    }
-
-    Some(tracing_appender::non_blocking(
-        tracing_appender::rolling::daily(dir, format!("{service}.log")),
-    ))
-}
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -1179,8 +1123,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-
-    tracing::info!("Received termination signal shutting down");
 }
 
 async fn build_tls_config(

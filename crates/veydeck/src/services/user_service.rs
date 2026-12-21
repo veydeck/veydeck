@@ -8,7 +8,6 @@ use bcrypt::{DEFAULT_COST, hash};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, info};
 
 const BOOTSTRAP_SECURITY_FILE: &str = "bootstrap-security.json";
 
@@ -69,11 +68,7 @@ async fn initialize_admin_if_not_exists(
                     err
                 )
             })?;
-            info!(
-                "Existing admin user and security settings preserved; bootstrap security file removed."
-            );
-        } else {
-            debug!("Admin user already exists. Skipping bootstrap security initialization.");
+            tracing::info!("Existing security settings retained, bootstrap file removed");
         }
         return Ok(());
     }
@@ -81,9 +76,7 @@ async fn initialize_admin_if_not_exists(
     if !bootstrap_path.exists() {
         if allow_dev_default {
             initialize_admin_from_values(veydeck_db, "admin", "admin", "", false).await?;
-            info!(
-                "Initialized development default admin user admin/admin with safe entry disabled."
-            );
+            tracing::info!("Development administrator initialized with entry protection disabled");
             return Ok(());
         }
         return Err(anyhow::anyhow!(
@@ -113,10 +106,7 @@ async fn initialize_admin_if_not_exists(
     .await?;
 
     match fs::remove_file(bootstrap_path) {
-        Ok(()) => info!(
-            "Bootstrap security file consumed and removed: {}",
-            bootstrap_path.display()
-        ),
+        Ok(()) => tracing::info!("Bootstrap configuration consumed and removed"),
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "admin initialized but failed to remove bootstrap security file {}: {}",
@@ -126,7 +116,7 @@ async fn initialize_admin_if_not_exists(
         }
     }
 
-    info!("Successfully initialized bootstrap admin user.");
+    tracing::info!("Administrator initialized");
     Ok(())
 }
 
@@ -139,8 +129,7 @@ async fn initialize_admin_from_values(
 ) -> Result<()> {
     let password_hash = match hash_password(password) {
         Ok(hash) => hash,
-        Err(e) => {
-            error!("Failed to hash admin password: {}", e);
+        Err(_) => {
             return Err(anyhow::anyhow!("Failed to hash admin password"));
         }
     };
@@ -157,7 +146,7 @@ async fn initialize_admin_from_values(
     .await;
 
     if let Err(e) = result {
-        error!("Failed to insert bootstrap admin user into DB: {}", e);
+        tracing::error!("Failed to create administrator");
         return Err(anyhow::anyhow!("Failed to insert admin user: {}", e));
     }
 

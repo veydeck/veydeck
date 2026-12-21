@@ -184,7 +184,9 @@ pub(crate) async fn reconcile_projects(
         .await;
         match result {
             Ok(()) => {
-                retries.remove(&project);
+                if retries.remove(&project).is_some() {
+                    tracing::info!(project, "Suite reconciliation restored");
+                }
             }
             Err(error) => {
                 let delay = retries
@@ -193,7 +195,12 @@ pub(crate) async fn reconcile_projects(
                 let message = error.to_string();
                 // 仅首次失败或错误变化时打印，后续状态通过数据库可查。
                 if !retries.contains_key(&project) || previous.as_deref() != Some(&message) {
-                    tracing::warn!(project, error = %message, retry_seconds = delay, "Suite reconciliation failed");
+                    tracing::warn!(
+                        project,
+                        error = %message,
+                        retry_seconds = delay,
+                        "Suite reconciliation failed"
+                    );
                 }
                 retries.insert(
                     project,

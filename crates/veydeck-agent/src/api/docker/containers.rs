@@ -23,12 +23,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::{error, info, warn};
 use veydeck_contracts::api::ErrorCode;
 
 /// 获取所有 Docker 容器（包括已停止的）的摘要信息列表。
 pub async fn list_containers(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting all docker containers");
     let docker = state.docker_client().await?;
 
     let options = query_parameters::ListContainersOptionsBuilder::new()
@@ -53,7 +51,6 @@ pub async fn list_containers(State(state): State<Arc<AppState>>) -> ApiResult<Re
 ///
 /// 通过标签 `com.docker.compose.project` 进行过滤。
 pub async fn list_project_containers(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting docker compose project containers");
     let docker = state.docker_client().await?;
 
     let mut filters = HashMap::new();
@@ -81,7 +78,6 @@ pub async fn create_container(
     context: DockerOperationContext,
     Json(payload): Json<docker::DockerContainerCreateRequest>,
 ) -> ApiResult<Response> {
-    info!("Requesting container create: {}", payload.name);
     let container_name = payload.name.trim().to_string();
     let image_name = payload.image_ref.trim().to_string();
     let result: ApiResult<Response> = async {
@@ -167,7 +163,7 @@ pub async fn create_container(
                 )
                 .await
             {
-                warn!(
+                tracing::warn!(
                     container_id = %created.id,
                     error = %rollback_error,
                     "Failed to roll back container after automatic start failure"
@@ -202,7 +198,6 @@ pub async fn inspect_container(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!("Requesting container inspect: {}", id);
     let docker = state.docker_client().await?;
     let detail = docker
         .inspect_container(&id, None::<query_parameters::InspectContainerOptions>)
@@ -216,7 +211,6 @@ pub async fn top_container(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!("Requesting container top: {}", id);
     let docker = state.docker_client().await?;
     let options = query_parameters::TopOptionsBuilder::default()
         .ps_args("aux")
@@ -251,7 +245,6 @@ pub async fn rename_container(
     Path(id): Path<String>,
     Json(payload): Json<docker::ContainerRenameRequest>,
 ) -> ApiResult<Response> {
-    info!("Requesting container rename: {} -> {}", id, payload.name);
     let new_name = payload.name.clone();
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
@@ -399,7 +392,6 @@ pub async fn exec_container(
     Path(id): Path<String>,
     Json(payload): Json<docker::ContainerExecRequest>,
 ) -> ApiResult<Response> {
-    info!("Requesting container exec: {}", id);
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
         let exec = docker
@@ -515,10 +507,7 @@ async fn fetch_container_logs(
     let mut lines = Vec::new();
     while let Some(item) = log_stream.next().await {
         let log = item.map_err(|error| {
-            error!(
-                "Failed to fetch container log for {}: {}",
-                container_id, error
-            );
+            tracing::warn!(error = %error, "Failed to fetch container logs");
             ApiError::from(error)
         })?;
         if let Some(line) = format_log_output(log) {

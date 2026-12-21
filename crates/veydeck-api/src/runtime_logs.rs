@@ -1,4 +1,4 @@
-// Master 运行日志服务：受控文件枚举、轮转安全游标与有界反向扫描。
+//! 运行日志服务：受控文件枚举、轮转安全游标与有界反向扫描。
 
 use std::{
     hash::{Hash, Hasher},
@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::Value;
+use crate::logging::{ARCHIVES, safe_message};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use veydeck_contracts::{
     api::ErrorCode,
@@ -44,6 +44,36 @@ pub fn service_log_dir(service: &str) -> ApiResult<PathBuf> {
     }
 }
 
+/// 读写端仅允许访问当前文件与固定数量的编号归档。
+pub(crate) fn active_log_path(service: &str) -> ApiResult<PathBuf> {
+    let dir = service_log_dir(service)?;
+    Ok(dir.join(if service == "master" {
+        "veydeck.log"
+    } else {
+        "agent.log"
+    }))
+}
+
+/// 文件名必须与服务一致，防止目录内其他文件被当作运行日志展示。
+fn log_name_allowed(service: &str, name: &str) -> bool {
+    let base = if service == "master" {
+        "veydeck.log"
+    } else {
+        "agent.log"
+    };
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('.'))
+            .is_some_and(|suffix| {
+                suffix.len() == 1
+                    && suffix
+                        .parse::<usize>()
+                        .is_ok_and(|n| (1..=ARCHIVES).contains(&n))
+            })
+}
+
+/// 文件枚举允许与后台归档并发，已移动的文件等待下次刷新。
 pub async fn list_runtime_log_files(service_filter: Option<&str>) -> ApiResult<RuntimeLogFileList> {
     let service = service_filter.unwrap_or("master");
     let dir = service_log_dir(service)?;
@@ -60,13 +90,20 @@ pub async fn list_runtime_log_files(service_filter: Option<&str>) -> ApiResult<R
     };
     let mut files = Vec::new();
     while let Some(entry) = entries.next_entry().await.map_err(ApiError::Io)? {
-        let metadata = entry.metadata().await.map_err(ApiError::Io)?;
+        let metadata = match entry.metadata().await {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(ApiError::Io(e)),
+        };
         if !metadata.is_file() {
             continue;
         }
         let Some(file_name) = entry.file_name().to_str().map(ToString::to_string) else {
             continue;
         };
+        if !log_name_allowed(service, &file_name) {
+            continue;
+        }
         let version = file_identity(service, &file_name, &metadata);
         files.push(RuntimeLogFile {
             service: service.to_string(),
@@ -117,10 +154,26 @@ pub async fn query_runtime_logs(query: RuntimeLogQuery) -> ApiResult<RuntimeLogQ
         ));
     }
     let path = resolve_log_file(&query.service, &query.file_name)?;
-    let mut file = tokio::fs::File::open(&path).await.map_err(ApiError::Io)?;
+    query_file(query, path).await
+}
+
+/// 游标与打开后的文件身份绑定，轮转后同名文件不能继续使用旧游标。
+async fn query_file(query: RuntimeLogQuery, path: PathBuf) -> ApiResult<RuntimeLogQueryResult> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                stale_cursor()
+            } else {
+                ApiError::Io(e)
+            }
+        })?;
     let metadata = file.metadata().await.map_err(ApiError::Io)?;
     let version = file_identity(&query.service, &query.file_name, &metadata);
-    if query.file_id != version {
+    if !metadata.is_file() || query.file_id != version {
         return Err(stale_cursor());
     }
     let file_len = metadata.len();
@@ -167,7 +220,7 @@ pub async fn query_runtime_logs(query: RuntimeLogQuery) -> ApiResult<RuntimeLogQ
                 continue;
             }
             let line = parse_runtime_log_line(line_offset, &raw);
-            if matches_query(&line, &raw, &query) {
+            if matches_query(&line, &query) {
                 lines.push(line);
                 if lines.len() == query.limit as usize {
                     cursor = line_offset;
@@ -176,14 +229,9 @@ pub async fn query_runtime_logs(query: RuntimeLogQuery) -> ApiResult<RuntimeLogQ
             }
         }
     }
-    if cursor == 0 && !leftover.is_empty() && lines.len() < query.limit as usize {
-        let raw = String::from_utf8_lossy(&leftover).trim().to_string();
-        if !raw.is_empty() {
-            let line = parse_runtime_log_line(0, &raw);
-            if matches_query(&line, &raw, &query) {
-                lines.push(line);
-            }
-        }
+    // 扫描预算恰好落在行内时，将未处理的行尾交给下一页，避免半行被误判。
+    if scanned >= MAX_SCAN_BYTES && cursor > 0 && lines.len() < query.limit as usize {
+        cursor += leftover.len().min(4096) as u64;
     }
     let scan_truncated =
         scanned >= MAX_SCAN_BYTES && cursor > 0 && lines.len() < query.limit as usize;
@@ -198,7 +246,7 @@ pub async fn query_runtime_logs(query: RuntimeLogQuery) -> ApiResult<RuntimeLogQ
 
 fn resolve_log_file(service: &str, file_name: &str) -> ApiResult<PathBuf> {
     let name = Path::new(file_name);
-    if name.components().count() != 1 || file_name.starts_with('.') {
+    if name.components().count() != 1 || !log_name_allowed(service, file_name) {
         return Err(ApiError::BadRequest(
             "invalid runtime log file name".to_string(),
         ));
@@ -236,29 +284,47 @@ fn stale_cursor() -> ApiError {
     )
 }
 
+/// 严格解析服务本地时间与模块前缀。异常行不回传未经审查的原始内容。
 fn parse_runtime_log_line(offset: u64, raw: &str) -> RuntimeLogLine {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return RuntimeLogLine {
-            offset,
-            timestamp: None,
-            level: None,
-            target: None,
-            source: None,
-            message: redact(raw),
-            parse_error: true,
-        };
-    };
-    RuntimeLogLine {
+    let mut line = RuntimeLogLine {
         offset,
-        timestamp: json_string(&value, "timestamp"),
-        level: json_string(&value, "level"),
-        target: json_string(&value, "target"),
-        source: nested_string(&value, "client_ip").and_then(|v| normalize_client_ip(&v)),
-        message: redact(&nested_string(&value, "message").unwrap_or_default()),
-        parse_error: false,
+        timestamp: None,
+        level: None,
+        target: None,
+        source: None,
+        message: "[invalid log record]".into(),
+        parse_error: true,
+    };
+    let Some((timestamp, rest)) = raw.split_at_checked(19) else {
+        return line;
+    };
+    let Some((level, body)) = rest.strip_prefix(' ').and_then(|s| s.split_once(" [")) else {
+        return line;
+    };
+    let Some((module, message)) = body.split_once("] ") else {
+        return line;
+    };
+    let level = level.trim_end();
+    if !matches!(level, "INFO" | "DEBUG" | "WARN" | "ERROR")
+        || module.is_empty()
+        || !module
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+        || message.is_empty()
+        || raw.len() > 4096
+        || raw.chars().any(char::is_control)
+        || chrono::NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S").is_err()
+    {
+        return line;
     }
+    line.timestamp = Some(timestamp.into());
+    line.level = Some(level.into());
+    line.target = Some(module.into());
+    line.message = safe_message(message).into();
+    line.parse_error = false;
+    line
 }
-fn matches_query(line: &RuntimeLogLine, raw: &str, query: &RuntimeLogQuery) -> bool {
+fn matches_query(line: &RuntimeLogLine, query: &RuntimeLogQuery) -> bool {
     if let Some(level) = query
         .level
         .as_deref()
@@ -285,55 +351,19 @@ fn matches_query(line: &RuntimeLogLine, raw: &str, query: &RuntimeLogQuery) -> b
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        && !raw.contains(keyword)
-        && !line.message.contains(keyword)
+        && ![
+            line.timestamp.as_deref(),
+            line.level.as_deref(),
+            line.target.as_deref(),
+            Some(line.message.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.contains(keyword))
     {
         return false;
     }
     true
-}
-fn redact(value: &str) -> String {
-    if ["authorization", "password", "token", "secret", "cookie"]
-        .iter()
-        .any(|key| value.to_ascii_lowercase().contains(key))
-    {
-        "[sensitive content redacted]".to_string()
-    } else {
-        value.chars().take(4096).collect()
-    }
-}
-fn json_string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-}
-fn nested_string(value: &Value, key: &str) -> Option<String> {
-    json_string(value, key)
-        .or_else(|| value.get("fields").and_then(|v| json_string(v, key)))
-        .or_else(|| value.get("span").and_then(|v| json_string(v, key)))
-        .or_else(|| {
-            value
-                .get("spans")
-                .and_then(Value::as_array)
-                .and_then(|items| items.iter().rev().find_map(|v| json_string(v, key)))
-        })
-}
-fn normalize_client_ip(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(
-            value
-                .split(',')
-                .next()
-                .unwrap_or(value)
-                .chars()
-                .take(64)
-                .collect(),
-        )
-    }
 }
 fn format_system_time(value: SystemTime) -> Option<String> {
     let value: chrono::DateTime<chrono::Utc> = value.into();
@@ -346,12 +376,67 @@ fn local_node_name(service: &str) -> Option<String> {
     (service == "agent").then(|| "Local Node".to_string())
 }
 fn default_log_root() -> PathBuf {
+    if let Some(home) = std::env::var_os("VEYDECK_HOME") {
+        return PathBuf::from(home).join("logs");
+    }
+    if cfg!(debug_assertions) {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let root = cwd
+            .ancestors()
+            .find(|p| p.join("crates").is_dir() && p.join("frontend").is_dir())
+            .unwrap_or(&cwd);
+        return root.join(".veydeck/logs");
+    }
     PathBuf::from(DEFAULT_PRODUCTION_HOME).join("logs")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 文件追加不影响较早页，轮转后必须重新选择文件。
+    #[tokio::test]
+    async fn filters_and_pages_until_file_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "veydeck-query-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.log");
+        let mut body =
+            String::from("2026-01-01 10:00:00 WARN  [docker] Operation failed (count=1)\n");
+        body.push_str(&"2026-01-01 10:01:00 INFO  [docker] Operation restored\n".repeat(1500));
+        body.push_str("2026-01-01 10:02:00 WARN  [docker] Operation failed (count=2)\n2026-01-01 10:03:00 WARN  [app] Operation failed\n");
+        std::fs::write(&path, &body).unwrap();
+        let mut query = RuntimeLogQuery {
+            service: "agent".into(),
+            node_id: None,
+            file_id: file_identity("agent", "agent.log", &path.metadata().unwrap()),
+            file_name: "agent.log".into(),
+            level: Some("warn".into()),
+            target: Some("docker".into()),
+            keyword: Some("failed".into()),
+            limit: 1,
+            cursor: None,
+        };
+        let first = query_file(query.clone(), path.clone()).await.unwrap();
+        assert_eq!(first.lines[0].message, "Operation failed (count=2)");
+        query.cursor = first.next_cursor;
+        std::fs::write(
+            &path,
+            format!("{body}2026-01-01 10:04:00 WARN  [docker] Operation failed\n"),
+        )
+        .unwrap();
+        let second = query_file(query.clone(), path.clone()).await.unwrap();
+        assert_eq!(second.lines[0].message, "Operation failed (count=1)");
+        assert!(!second.has_more);
+        std::fs::rename(&path, dir.join("agent.log.1")).unwrap();
+        std::fs::write(&path, body).unwrap();
+        let err = query_file(query, path).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::RuntimeLogCursorStale);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_traversal() {
         assert!(resolve_log_file("master", "../secret").is_err());
@@ -362,10 +447,30 @@ mod tests {
         assert_eq!(decode_cursor("new:10", "new").unwrap(), 10);
     }
     #[test]
-    fn redacts_sensitive_lines() {
-        assert_eq!(
-            redact("Authorization: bearer x"),
-            "[sensitive content redacted]"
+    fn parses_text_only_and_rejects_unknown_files() {
+        for input in [
+            "Authorization: bearer x",
+            r#"{"level":"INFO","message":"raw"}"#,
+            "2026-12-01 00:00:00 INFO  [app] invalid\nline",
+        ] {
+            let line = parse_runtime_log_line(0, input);
+            assert!(line.parse_error);
+            assert!(!line.message.contains(input));
+        }
+        let line = parse_runtime_log_line(
+            9,
+            "2026-12-01 00:00:00 WARN  [docker] Service unavailable (status=503)",
         );
+        assert_eq!(line.level.as_deref(), Some("WARN"));
+        assert_eq!(line.target.as_deref(), Some("docker"));
+        assert_eq!(line.message, "Service unavailable (status=503)");
+        let redacted = parse_runtime_log_line(
+            0,
+            "2026-12-01 00:00:00 WARN  [runtime] Request failed (token=hidden)",
+        );
+        assert_eq!(redacted.message, "[sensitive content redacted]");
+        assert!(log_name_allowed("master", "veydeck.log.5"));
+        assert!(!log_name_allowed("master", "veydeck.log.6"));
+        assert!(!log_name_allowed("agent", "veydeck.log"));
     }
 }

@@ -48,12 +48,11 @@ async fn create_pool(path: &str) -> Result<DbPool> {
         .await
         .with_context(|| format!("Failed to open Veydeck database at '{path}'."))?;
 
-    tracing::info!("Running database migrations for {}...", path);
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
         .map_err(|error| anyhow::anyhow!(migration_failure_message(Path::new(path), &error)))?;
-    tracing::info!("Database migrations for {} completed.", path);
+    tracing::info!("Database migrations completed");
 
     Ok(pool)
 }

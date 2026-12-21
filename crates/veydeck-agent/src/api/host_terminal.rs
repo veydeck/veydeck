@@ -17,7 +17,6 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use std::{future::pending, sync::Arc};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
 use veydeck_contracts::{
     api::{ApiResponse as ContractApiResponse, ErrorCode},
     terminal::{
@@ -135,10 +134,7 @@ async fn handle_socket(
     let mut session: Option<HostTerminalSession> = None;
     let mut events: Option<mpsc::Receiver<HostTerminalEvent>> = None;
     let mut closing = false;
-    info!(
-        actor = %context.actor_name,
-        client_ip = %context.client_ip,
-        trace_id = %context.trace_id,
+    tracing::debug!(
         node_id = %context.node_id,
         "Host terminal WebSocket authorized"
     );
@@ -224,7 +220,7 @@ async fn handle_socket(
                 }
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Err(error)) => {
-                    warn!(error = %error, "Host terminal WebSocket receive failed");
+                    tracing::debug!(error = %error, "Host terminal WebSocket receive failed");
                     break;
                 }
                 _ => {}
@@ -255,9 +251,7 @@ async fn handle_socket(
     }
     drop(outbound_tx);
     let _ = send_task.await;
-    info!(
-        actor = %context.actor_name,
-        trace_id = %context.trace_id,
+    tracing::debug!(
         node_id = %context.node_id,
         "Host terminal WebSocket closed"
     );

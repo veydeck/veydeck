@@ -21,12 +21,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::info;
 use veydeck_contracts::api::ErrorCode;
 
 /// 返回 Docker 网络摘要；该接口只调用一次 Docker list API。
 pub async fn list_networks(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting network list");
     let docker = state.docker_client().await?;
     let mut networks = docker
         .list_networks(Some(query_parameters::ListNetworksOptions::default()))
@@ -50,7 +48,7 @@ pub async fn create_network(
     Json(payload): Json<docker::DockerNetworkCreateRequest>,
 ) -> ApiResult<Response> {
     let network_name = payload.name.trim().to_string();
-    info!(network = %network_name, "Requesting network create");
+
     let result: ApiResult<Response> = async {
         let request = build_create_request(payload)?;
         let docker = state.docker_client().await?;
@@ -79,7 +77,6 @@ pub async fn inspect_network(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!(network = %id, "Requesting network inspect");
     let docker = state.docker_client().await?;
     let network = docker
         .inspect_network(
@@ -99,7 +96,6 @@ pub async fn remove_network(
     context: DockerOperationContext,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!(network = %id, "Requesting network remove");
     let mut network_name = id.clone();
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
@@ -131,7 +127,7 @@ pub async fn connect_network(
     Json(payload): Json<docker::NetworkConnectRequest>,
 ) -> ApiResult<Response> {
     let container_id = payload.container.trim().to_string();
-    info!(network = %id, container = %container_id, "Requesting network connect");
+
     let mut network_name = id.clone();
     let mut container_name = container_id.clone();
     let result: ApiResult<Response> = async {
@@ -187,7 +183,7 @@ pub async fn disconnect_network(
 ) -> ApiResult<Response> {
     let container_id = payload.container.trim().to_string();
     let force = payload.force;
-    info!(network = %id, container = %container_id, force, "Requesting network disconnect");
+
     let mut network_name = id.clone();
     let mut container_name = container_id.clone();
     let result: ApiResult<Response> = async {

@@ -79,8 +79,7 @@ const loadConfig = async () => {
       publicHost: configResponse.data.publicHost || '',
     }
     loadedSnapshot.value = JSON.stringify(form.value)
-  } catch (error) {
-    console.error('Failed to load Veydeck network config', error)
+  } catch {
     toastStore.error(t('app.settings.network.loadFailed'))
   } finally {
     loading.value = false
@@ -107,8 +106,7 @@ const saveConfig = async () => {
     loadedSnapshot.value = JSON.stringify(form.value)
     toastStore.success(t('app.settings.network.saveSuccess'))
     window.setTimeout(() => window.location.replace(response.data!.nextUrl), 400)
-  } catch (error) {
-    console.error('Failed to save Veydeck network config', error)
+  } catch {
     toastStore.error(t('app.settings.network.saveFailed'))
   } finally {
     saving.value = false

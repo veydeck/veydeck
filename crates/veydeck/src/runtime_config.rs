@@ -87,22 +87,16 @@ pub fn load_or_default() -> ListenConfig {
             if is_not_found {
                 let default_cfg = ListenConfig::default();
                 if let Err(save_err) = save(&default_cfg) {
-                    tracing::info!(
-                        "Runtime listen config not found, failed to auto-save default config: {save_err}"
-                    );
+                    tracing::warn!(error = %save_err, "Failed to save default listener configuration");
                 } else {
-                    tracing::info!(
-                        "Runtime listen config not found, auto-saved default config successfully"
-                    );
+                    tracing::info!("Default listener configuration saved");
                 }
                 default_cfg
             } else {
-                tracing::warn!(
-                    "Failed to load runtime listen config, config might be corrupted or encrypted, resetting to defaults: {err}"
-                );
+                tracing::warn!(error = %err, "Listener configuration unavailable, restoring defaults");
                 let default_cfg = ListenConfig::default();
                 if let Err(save_err) = save(&default_cfg) {
-                    tracing::error!("Failed to reset corrupted config: {save_err}");
+                    tracing::error!(error = %save_err, "Failed to restore default configuration");
                 }
                 default_cfg
             }

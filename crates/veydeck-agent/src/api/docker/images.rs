@@ -34,7 +34,6 @@ use std::time::Duration;
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio_util::codec::{BytesCodec, FramedRead};
-use tracing::info;
 use uuid::Uuid;
 
 static IMAGE_PULL_TASKS: LazyLock<Mutex<HashMap<String, ImagePullTask>>> =
@@ -102,8 +101,7 @@ impl Drop for TemporaryImageUpload {
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::error!(
-                path = %self.path.display(),
+            tracing::warn!(
                 %error,
                 "Failed to remove Docker image upload temporary file"
             );
@@ -326,7 +324,6 @@ pub struct ExportQuery {
 /// 此函数通过调用 `bollard` 的 `list_images` 方法与 Docker 守护进程通信，
 /// 并将获取到的镜像列表作为 `ApiResponse` 返回。
 pub async fn list_images(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting docker images");
     let docker = state.docker_client().await?;
     let mut images: Vec<ImageSummary> = docker
         .list_images(Some(query_parameters::ListImagesOptions::default()))
@@ -387,7 +384,6 @@ pub async fn remove_image(
     context: DockerOperationContext,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!(image_id = %id, "Requesting Docker image removal");
     let mut image_name = id.clone();
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
@@ -1403,7 +1399,6 @@ fn image_import_error(detail: impl Into<String>) -> ApiError {
 }
 
 async fn load_image_inner(state: Arc<AppState>, mut multipart: Multipart) -> ApiResult<Response> {
-    info!("Starting docker image load");
     let mut upload: Option<TemporaryImageUpload> = None;
     let mut uploaded_bytes = 0_u64;
     while let Some(mut field) = multipart.next_field().await.map_err(AgentError::from)? {

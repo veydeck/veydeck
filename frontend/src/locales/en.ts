@@ -1686,7 +1686,7 @@ const en = {
       node: 'Node',
       file: 'Log file',
       level: 'Level',
-      target: 'Target',
+      target: 'Module',
       keyword: 'Keyword',
       query: 'Query',
       refreshFailed: 'Refresh failed; current logs were kept',

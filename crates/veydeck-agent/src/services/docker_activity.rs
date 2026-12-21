@@ -97,7 +97,11 @@ pub async fn record(pool: &DbPool, activity: NewDockerActivity) {
         error_summary: activity.error_message.map(|value| sanitize_error(&value)),
     };
     if let Err(error) = crate::services::operation_outbox::enqueue(pool, &event).await {
-        tracing::error!(%error, event_id=%event.event_id, "Docker operation audit could not be queued");
+        tracing::error!(
+            %error,
+            event_id = %event.event_id,
+            "Docker operation audit could not be queued"
+        );
     }
 }
 

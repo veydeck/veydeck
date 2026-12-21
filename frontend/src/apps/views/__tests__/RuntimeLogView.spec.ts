@@ -55,8 +55,8 @@ describe('RuntimeLogView', () => {
   })
 
   it('保持日志单行布局并仅为被截断的字段启用完整内容气泡', async () => {
-    const target = 'veydeck_agent::api::docker::containers'
-    const message = '这是一条宽度不足时必须保持单行并省略显示的长日志消息'
+    const target = 'docker'
+    const message = 'Image download completed (size=512MiB, duration=2m30s)'
     vi.mocked(nodesApi.list).mockResolvedValue({
       success: true,
       code: 200,
@@ -88,7 +88,7 @@ describe('RuntimeLogView', () => {
         lines: [
           {
             offset: 1,
-            timestamp: '2026-08-04T03:02:01',
+            timestamp: '2026-08-04 03:02:01',
             level: 'INFO',
             target,
             message,

@@ -753,8 +753,8 @@ const startEdit = async (node: NodeSummary) => {
               }
             }
           }
-        } catch (err) {
-          console.error('Failed to load node detail for editing:', err)
+        } catch {
+          // 沿用列表中的节点信息。
         }
       })(),
       (async () => {
@@ -763,8 +763,8 @@ const startEdit = async (node: NodeSummary) => {
           if (editTarget.value?.id === node.id && res.success && res.data) {
             editForm.veydeckUrl = res.data.veydeckUrl || ''
           }
-        } catch (err) {
-          console.error('Failed to load remote node veydeckUrl:', err)
+        } catch {
+          // 保留当前表单中的连接地址。
         }
       })(),
     ])
@@ -1189,8 +1189,7 @@ const openUpgradeDialog = async () => {
       releases.value = res.data.filter((r) => r.nodeSyncEligible)
       upgradeForm.targetVersion = releases.value[0]?.version ?? ''
     }
-  } catch (err) {
-    console.error('Failed to load releases', err)
+  } catch {
     toastStore.error(t('app.nodes.upgradeDialog.noReleases'))
   }
 }
@@ -1227,8 +1226,7 @@ const submitUpgradePlan = async () => {
 
     toastStore.success(t('app.nodes.upgradeDialog.startPlanSuccess') || '升级任务已成功启动')
     router.push({ path: '/upgrade-progress', query: { planId: startResponse.data.plan.planId } })
-  } catch (err) {
-    console.error('Failed to submit upgrade plan', err)
+  } catch {
     toastStore.error(t('app.nodes.upgradeDialog.startPlanFailed'))
   } finally {
     upgradeSubmitting.value = false

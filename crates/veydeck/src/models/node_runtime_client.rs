@@ -11,7 +11,6 @@ use axum::{
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::error::Error;
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use veydeck_contracts::api::{ApiResponse as ContractApiResponse, ErrorCode};
@@ -172,7 +171,7 @@ impl NodeRuntimeClient {
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = self.build_uri(path);
         let resp = self.authorize(self.client.get(url)).send().await?;
-        decode_json_response("GET", path, resp).await
+        decode_json_response(resp).await
     }
 
     /// 发起 POST 请求并解析 JSON 响应。
@@ -187,7 +186,7 @@ impl NodeRuntimeClient {
             request = request.timeout(long_running_request_timeout(path));
         }
         let resp = request.send().await?;
-        decode_json_response("POST", path, resp).await
+        decode_json_response(resp).await
     }
 
     /// 携带可信操作者上下文发起 POST 请求。
@@ -211,7 +210,7 @@ impl NodeRuntimeClient {
             request = request.timeout(long_running_request_timeout(path));
         }
         let response = request.send().await?;
-        decode_json_response("POST", path, response).await
+        decode_json_response(response).await
     }
 
     /// 为后台任务请求注入可信系统操作上下文。
@@ -247,7 +246,7 @@ impl NodeRuntimeClient {
             request = request.timeout(long_running_request_timeout(path));
         }
         let response = request.send().await?;
-        decode_json_response("POST", path, response).await
+        decode_json_response(response).await
     }
 
     /// 携带可信系统操作上下文发起 DELETE 请求。
@@ -262,7 +261,7 @@ impl NodeRuntimeClient {
             .with_system_operation_context(self.client.delete(url), source, trace_id)
             .send()
             .await?;
-        decode_json_response("DELETE", path, response).await
+        decode_json_response(response).await
     }
 
     /// 发起 PUT 请求并解析 JSON 响应。
@@ -277,14 +276,14 @@ impl NodeRuntimeClient {
             .json(payload)
             .send()
             .await?;
-        decode_json_response("PUT", path, resp).await
+        decode_json_response(resp).await
     }
 
     /// 发起 DELETE 请求并解析 JSON 响应。
     pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = self.build_uri(path);
         let resp = self.authorize(self.client.delete(url)).send().await?;
-        decode_json_response("DELETE", path, resp).await
+        decode_json_response(resp).await
     }
 
     /// 读取领域接口并保留 Agent 返回的 HTTP 状态与稳定错误码。
@@ -430,20 +429,14 @@ impl NodeRuntimeClient {
             Ok(resp) => resp,
             Err(err) => {
                 if uri_path.contains("/https/proxy/") {
-                    tracing::warn!(
+                    tracing::debug!(
                         timeout = err.is_timeout(),
                         connect = err.is_connect(),
-                        "节点套件代理连接失败"
+                        "Suite proxy connection failed"
                     );
                     return Err(AgentClientError::Other("节点套件 HTTPS 代理不可用".into()).into());
                 }
-                let source = err.source().map(|value| value.to_string());
-                tracing::error!(
-                    "Request node runtime error: status: {:?} >>> {:?} source={:?}",
-                    err.status(),
-                    err,
-                    source
-                );
+                tracing::debug!(error = %err, "Node request failed");
                 if err.is_connect() {
                     return Err(AgentClientError::Refused.into());
                 } else if err.is_timeout() {
@@ -568,33 +561,18 @@ fn is_suite_progress_stream(path: &str) -> bool {
             .is_some_and(|value| value.ends_with("/progress"))
 }
 
-async fn decode_json_response<T: DeserializeOwned>(
-    method: &'static str,
-    path: &str,
-    resp: reqwest::Response,
-) -> anyhow::Result<T> {
+async fn decode_json_response<T: DeserializeOwned>(resp: reqwest::Response) -> anyhow::Result<T> {
     let status = resp.status();
     let body = resp.text().await?;
-    decode_json_body(method, path, status, &body)
+    decode_json_body(status, &body)
 }
 
-fn decode_json_body<T: DeserializeOwned>(
-    method: &'static str,
-    path: &str,
-    status: StatusCode,
-    body: &str,
-) -> anyhow::Result<T> {
+fn decode_json_body<T: DeserializeOwned>(status: StatusCode, body: &str) -> anyhow::Result<T> {
     if let Ok(error_response) = serde_json::from_str::<RuntimeErrorResponse>(body)
         && !error_response.success
     {
         let detail = runtime_error_detail(&error_response);
-        tracing::warn!(
-            method,
-            path,
-            status = status.as_u16(),
-            response_body = %preview_body(body),
-            "node runtime returned api error response"
-        );
+        tracing::debug!(status = status.as_u16(), "Node request rejected");
         return Err(RuntimeApiError {
             status: status.as_u16(),
             error_code: error_response
@@ -618,14 +596,7 @@ fn decode_json_body<T: DeserializeOwned>(
         Ok(data) => Ok(data),
         Err(err) => {
             let preview = preview_body(body);
-            tracing::error!(
-                method,
-                path,
-                status = status.as_u16(),
-                error = %err,
-                response_body = %preview,
-                "failed to decode node runtime json response"
-            );
+            tracing::warn!(status = status.as_u16(), error = %err, "Invalid node response");
             Err(anyhow::anyhow!(
                 "error decoding response body: {err}; status={}; body={preview}",
                 status.as_u16()
@@ -796,8 +767,6 @@ mod tests {
     #[test]
     fn value_response_does_not_hide_runtime_api_error() {
         let result = decode_json_body::<Value>(
-            "POST",
-            "/api/v1/agent/docker/image-pull-tasks",
             StatusCode::FORBIDDEN,
             r#"{"success":false,"code":403,"message":"access forbidden","errorCode":"AUTH_FORBIDDEN"}"#,
         );
@@ -810,8 +779,6 @@ mod tests {
     #[test]
     fn suite_resource_error_preserves_code_and_public_message() {
         let error = decode_json_body::<Value>(
-            "POST",
-            "/api/v1/agent/docker/suites/install",
             StatusCode::CONFLICT,
             r#"{"success":false,"code":409,"message":"Select adoption and install again.","errorCode":"SUITE_RETAINED_DATA_REQUIRES_ADOPTION"}"#,
         ).unwrap_err();

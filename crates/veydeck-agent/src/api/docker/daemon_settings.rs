@@ -394,7 +394,7 @@ async fn remove_file_if_exists(path: &Path) {
     if let Err(err) = tokio::fs::remove_file(path).await
         && err.kind() != ErrorKind::NotFound
     {
-        tracing::warn!(path = %path.display(), error = %err, "failed to remove staged daemon config");
+        tracing::warn!(error = %err, "Failed to remove staged daemon config");
     }
 }
 

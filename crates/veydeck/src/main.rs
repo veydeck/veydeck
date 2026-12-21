@@ -5,11 +5,9 @@ use clap::{Parser, Subcommand};
 use rustls::crypto::ring::default_provider;
 use shadow_rs::{formatcp, shadow};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::signal;
-use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
-use tracing_subscriber::{fmt::time::ChronoLocal, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub mod acceptor;
 pub mod api;
@@ -40,7 +38,6 @@ target: {}"#,
     build::RUST_VERSION,
     build::BUILD_TARGET
 );
-const DEFAULT_PRODUCTION_HOME: &str = "/opt/veydeck";
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Parser, Debug)]
@@ -75,18 +72,17 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
     services::upgrades::initialize_controller_process_identity();
     load_env();
-    let _log_guard = init_logging();
+    let _log_guard = veydeck_api::logging::init("master");
     config::init();
-    if let Err(err) = default_provider().install_default() {
-        tracing::error!("Failed to install rustls crypto provider: {:?}", err);
-        std::process::exit(1);
+    if default_provider().install_default().is_err() {
+        tracing::error!("Failed to install TLS provider");
+        return std::process::ExitCode::FAILURE;
     }
 
     let args = Cli::parse();
-    tracing::debug!("Successfully parsed command-line arguments: {:?}", args);
 
     let (listen_host, listen_port, runtime_listen) = match args.command {
         Commands::InitRuntimeConfig {
@@ -96,9 +92,9 @@ async fn main() {
         } => {
             let public_host = match normalize_public_host(public_host.as_deref()) {
                 Ok(value) => value,
-                Err(err) => {
-                    tracing::error!("{err}");
-                    std::process::exit(1);
+                Err(_) => {
+                    tracing::error!("Invalid public host");
+                    return std::process::ExitCode::FAILURE;
                 }
             };
             let cfg = runtime_config::ListenConfig {
@@ -107,15 +103,11 @@ async fn main() {
                 public_host,
             };
             if let Err(err) = runtime_config::save(&cfg) {
-                tracing::error!("Failed to initialize runtime listen config: {err}");
-                std::process::exit(1);
+                tracing::error!(error = %err, "Failed to save listener configuration");
+                return std::process::ExitCode::FAILURE;
             }
-            tracing::info!(
-                "Runtime listen config initialized successfully at {}:{}",
-                cfg.host,
-                cfg.port
-            );
-            return;
+            tracing::info!(port = cfg.port, "Listener configured");
+            return std::process::ExitCode::SUCCESS;
         }
         Commands::Start { http_port, host } => {
             let runtime_listen = runtime_config::load_or_default();
@@ -138,13 +130,11 @@ async fn main() {
             if let Some(io_error) = root_cause.downcast_ref::<io::Error>()
                 && io_error.kind() == io::ErrorKind::PermissionDenied
             {
-                tracing::error!(
-                    "Docker API call failed because the process does not have Docker permissions"
-                );
-                std::process::exit(1);
+                tracing::error!("Startup failed: permission denied");
+                return std::process::ExitCode::FAILURE;
             }
-            tracing::error!("Veydeck startup failed: {err:#}");
-            std::process::exit(1);
+            tracing::error!(error = %err, "Veydeck startup failed");
+            return std::process::ExitCode::FAILURE;
         }
     };
 
@@ -155,34 +145,26 @@ async fn main() {
     let key_path = certs_dir.join("server.key");
 
     let (cert_pem, key_pem) = if cert_path.exists() && key_path.exists() {
-        tracing::info!("Loading existing TLS certificate from {:?}", certs_dir);
+        tracing::debug!("Loading TLS certificate");
         let cert_pem = std::fs::read(&cert_path).expect("Failed to read server certificate");
         let key_pem = std::fs::read(&key_path).expect("Failed to read server private key");
         (cert_pem, key_pem)
     } else {
-        tracing::info!("Generating new TLS certificate in {:?}", certs_dir);
+        tracing::debug!("Generating TLS certificate");
         let issued = veydeck_security::certs::issue_server_cert("veydeck-controller", &sans)
             .expect("Failed to issue TLS certificate for controller");
 
         if let Err(err) = std::fs::create_dir_all(&certs_dir) {
-            tracing::error!("Failed to create certs directory {:?}: {}", certs_dir, err);
-            std::process::exit(1);
+            tracing::error!(error = %err, "Failed to create certificate directory");
+            return std::process::ExitCode::FAILURE;
         }
         if let Err(err) = std::fs::write(&cert_path, &issued.cert_pem) {
-            tracing::error!(
-                "Failed to write server certificate to {:?}: {}",
-                cert_path,
-                err
-            );
-            std::process::exit(1);
+            tracing::error!(error = %err, "Failed to save TLS certificate");
+            return std::process::ExitCode::FAILURE;
         }
         if let Err(err) = std::fs::write(&key_path, &issued.key_pem) {
-            tracing::error!(
-                "Failed to write server private key to {:?}: {}",
-                key_path,
-                err
-            );
-            std::process::exit(1);
+            tracing::error!(error = %err, "Failed to save TLS private key");
+            return std::process::ExitCode::FAILURE;
         }
         (issued.cert_pem, issued.key_pem)
     };
@@ -198,33 +180,32 @@ async fn main() {
         .next()
         .expect("No socket addresses resolved");
 
-    tracing::info!("Starting HTTPS/HTTP redirect server at {}", addr);
-    log_access_urls("https", listen_port);
-
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
         tracing::info!(
             active_connections = shutdown_handle.connection_count(),
-            graceful_timeout_seconds = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
-            "Controller server received shutdown signal. Stopping server..."
+            "Server shutting down"
         );
         shutdown_handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
     });
 
     let listener = match std::net::TcpListener::bind(addr) {
-        Ok(l) => l,
+        Ok(l) => {
+            tracing::info!(port = listen_port, "HTTPS listener ready");
+            l
+        }
         Err(err) => {
             if err.kind() == std::io::ErrorKind::AddrInUse {
                 tracing::error!(
-                    "Failed to start controller server: Address {} is already in use. Please check if another instance of veydeck is running or choose a different port.",
-                    addr
+                    port = listen_port,
+                    "Failed to start server: address already in use"
                 );
             } else {
-                tracing::error!("Failed to bind to {}: {}", addr, err);
+                tracing::error!(port = listen_port, error = %err, "Failed to bind server");
             }
-            std::process::exit(1);
+            return std::process::ExitCode::FAILURE;
         }
     };
 
@@ -238,14 +219,17 @@ async fn main() {
         .http2()
         .initial_stream_window_size(8 * 1024 * 1024)
         .initial_connection_window_size(16 * 1024 * 1024);
-    server
+    if let Err(error) = server
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
-        .unwrap();
+    {
+        tracing::error!(%error, "Server stopped unexpectedly");
+        return std::process::ExitCode::FAILURE;
+    }
 
-    tracing::info!("Attempting to close database connection pool...");
     db_for_shutdown.close().await;
-    tracing::info!("Database connection pool closed successfully.");
+    tracing::info!("Database connection pool closed");
+    std::process::ExitCode::SUCCESS
 }
 
 fn load_env() {
@@ -258,40 +242,6 @@ fn load_env() {
         }
     }
     let _ = dotenvy::dotenv();
-}
-
-/// 打印本机可直接访问的地址，便于在日志中点击打开。
-fn log_access_urls(scheme: &str, port: u16) {
-    tracing::info!("Access URL: {}://127.0.0.1:{}", scheme, port);
-    if let Some(lan_ip) = detect_lan_ipv4() {
-        tracing::info!("Access URL: {}://{}:{}", scheme, lan_ip, port);
-    }
-}
-
-/// 探测当前主网卡 IPv4 地址，用于打印局域网访问地址。
-fn detect_lan_ipv4() -> Option<Ipv4Addr> {
-    let candidates = [
-        (Ipv4Addr::new(223, 5, 5, 5), 53),
-        (Ipv4Addr::new(8, 8, 8, 8), 80),
-    ];
-
-    for (target_ip, target_port) in candidates {
-        let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        if socket.connect((target_ip, target_port)).is_err() {
-            continue;
-        }
-        if let Ok(addr) = socket.local_addr()
-            && let IpAddr::V4(ip) = addr.ip()
-            && !ip.is_loopback()
-        {
-            return Some(ip);
-        }
-    }
-
-    None
 }
 
 /// 规范化默认访问主机，避免首次安装阶段写入 URL、端口或路径。
@@ -352,94 +302,6 @@ fn detect_hostname() -> Option<String> {
         })
 }
 
-/// 为应用程序设置日志记录基础设施。
-fn init_logging() -> Option<WorkerGuard> {
-    let file_writer = init_file_log_writer("veydeck");
-
-    let registry = tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                // axum logs rejections from built-in extractors with the `axum::rejection`
-                // target, at `TRACE` level. `axum::rejection=trace` enables showing those events
-                format!(
-                    "{}=info,tower_http=info,axum::rejection=trace",
-                    env!("CARGO_CRATE_NAME")
-                )
-                .into()
-            }),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_timer(ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string())),
-        );
-
-    if let Some((writer, guard)) = file_writer {
-        registry
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .json()
-                    .with_writer(writer)
-                    .with_timer(ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.3f%:z".to_string())),
-            )
-            .init();
-        Some(guard)
-    } else {
-        registry.init();
-        None
-    }
-}
-
-fn runtime_log_dir(service: &str) -> std::path::PathBuf {
-    std::env::var_os("VEYDECK_LOG_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("VEYDECK_DATA_DIR")
-                .map(|value| std::path::PathBuf::from(value).join("logs"))
-        })
-        .unwrap_or_else(default_log_root)
-        .join(service)
-}
-
-fn default_log_root() -> std::path::PathBuf {
-    if cfg!(debug_assertions) {
-        workspace_dev_dir().join("logs")
-    } else {
-        production_home().join("logs")
-    }
-}
-
-fn production_home() -> std::path::PathBuf {
-    std::env::var_os("VEYDECK_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_PRODUCTION_HOME))
-}
-
-fn workspace_dev_dir() -> std::path::PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    for ancestor in cwd.ancestors() {
-        if ancestor.join("crates").is_dir() && ancestor.join("frontend").is_dir() {
-            return ancestor.join(".veydeck");
-        }
-    }
-    std::path::PathBuf::from(".veydeck")
-}
-
-fn init_file_log_writer(service: &str) -> Option<(NonBlocking, WorkerGuard)> {
-    let dir = runtime_log_dir(service);
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(
-            log_dir = %dir.display(),
-            error = %err,
-            "Failed to create runtime log directory; file logging disabled"
-        );
-        return None;
-    }
-
-    Some(tracing_appender::non_blocking(
-        tracing_appender::rolling::daily(dir, format!("{service}.log")),
-    ))
-}
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -462,8 +324,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-
-    tracing::info!("Received termination signal shutting down");
 }
 
 #[test]

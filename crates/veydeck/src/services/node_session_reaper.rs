@@ -17,12 +17,16 @@ pub fn spawn_session_reaper(state: Arc<AppState>) {
             tokio::time::interval(Duration::from_secs(SESSION_REAPER_INTERVAL_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut reap_expired_sessions_state = veydeck_api::logging::FailureState::default();
         loop {
             interval.tick().await;
 
-            if let Err(err) = reap_expired_sessions(&state.metadata_db).await {
-                tracing::warn!("node session reaper failed: {:?}", err);
-            }
+            veydeck_api::observe_job!(
+                reap_expired_sessions_state,
+                reap_expired_sessions(&state.metadata_db).await,
+                "Session cleanup failed",
+                "Session cleanup restored"
+            );
         }
     });
 }

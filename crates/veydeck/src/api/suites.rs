@@ -764,7 +764,7 @@ pub async fn cancel_install(
                 task_id = %path.task_id,
                 instance_id = %progress.instance_id,
                 error = %err,
-                "failed to forward suite install cancellation to agent"
+                "Failed to forward suite install cancellation to agent"
             );
         }
     }
@@ -994,7 +994,7 @@ async fn run_suite_install_task(
                 )
                 .await
                 {
-                    tracing::error!(task_id, %error, "failed to persist suite installation failure");
+                    tracing::error!(task_id, %error, "Failed to persist suite installation failure");
                 }
                 let progress = fetch_install_task(&state.metadata_db, &task_id)
                     .await
@@ -1329,7 +1329,7 @@ async fn compensate_failed_install(
         tracing::warn!(
             instance_id,
             error = %err,
-            "failed to compensate interrupted suite installation"
+            "Failed to compensate interrupted suite installation"
         );
     }
 }
@@ -1370,7 +1370,7 @@ async fn update_install_progress(
     )
     .await
     {
-        tracing::error!(task_id, error = %err, "failed to persist suite install progress");
+        tracing::error!(task_id, error = %err, "Failed to persist suite install progress");
     }
 }
 

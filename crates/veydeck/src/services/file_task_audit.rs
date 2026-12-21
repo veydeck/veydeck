@@ -62,7 +62,7 @@ pub async fn register(pool: &DbPool, audit: NewFileTaskAudit<'_>) {
     .execute(pool)
     .await
     {
-        tracing::error!(%error, task_id = audit.task_id, "failed to register file task audit");
+        tracing::error!(%error, task_id = audit.task_id, "Failed to register file task audit");
     }
 }
 
@@ -85,7 +85,11 @@ pub async fn register_transfer(pool: &DbPool, audit: NewFileTransferAudit<'_>) {
     .execute(pool)
     .await
     {
-        tracing::error!(%error, transfer_id = audit.transfer_id, "failed to register file transfer audit");
+        tracing::error!(
+            %error,
+            transfer_id = audit.transfer_id,
+            "Failed to register file transfer audit"
+        );
     }
 }
 
@@ -93,14 +97,22 @@ pub async fn register_transfer(pool: &DbPool, audit: NewFileTransferAudit<'_>) {
 pub fn spawn_reconciler(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
+        let mut reconcile_once_state = veydeck_api::logging::FailureState::default();
+        let mut reconcile_transfers_once_state = veydeck_api::logging::FailureState::default();
         loop {
             interval.tick().await;
-            if let Err(error) = reconcile_once(&state).await {
-                tracing::error!(%error, "failed to reconcile file task audit states");
-            }
-            if let Err(error) = reconcile_transfers_once(&state).await {
-                tracing::error!(%error, "failed to reconcile file transfer audit states");
-            }
+            veydeck_api::observe_job!(
+                reconcile_once_state,
+                reconcile_once(&state).await,
+                "File task audit reconciliation failed",
+                "File task audit reconciliation restored"
+            );
+            veydeck_api::observe_job!(
+                reconcile_transfers_once_state,
+                reconcile_transfers_once(&state).await,
+                "File transfer audit reconciliation failed",
+                "File transfer audit reconciliation restored"
+            );
         }
     });
 }
@@ -229,7 +241,7 @@ fn record_terminal(
     let Some(client_ip) = client_ip else {
         tracing::error!(
             task_id = task.task_id,
-            "file task audit has invalid client IP"
+            "File task audit has invalid client IP"
         );
         return;
     };
@@ -328,7 +340,7 @@ fn record_transfer_terminal(
     let Some(client_ip) = client_ip else {
         tracing::error!(
             transfer_id = transfer.transfer_id,
-            "file transfer audit has invalid client IP"
+            "File transfer audit has invalid client IP"
         );
         return;
     };

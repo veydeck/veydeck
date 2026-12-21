@@ -97,11 +97,15 @@ pub fn spawn_retention_worker(pool: DbPool) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
         interval.tick().await;
+        let mut cleanup_expired_state = veydeck_api::logging::FailureState::default();
         loop {
             interval.tick().await;
-            if let Err(error) = cleanup_expired(&pool).await {
-                tracing::error!(%error, "failed to clean expired Docker project tasks");
-            }
+            veydeck_api::observe_job!(
+                cleanup_expired_state,
+                cleanup_expired(&pool).await,
+                "Docker project cleanup failed",
+                "Docker project cleanup restored"
+            );
         }
     });
 }
@@ -410,14 +414,14 @@ async fn record_terminal_activity(pool: &DbPool, task_id: &str) {
         Ok(Some(row)) => row,
         Ok(None) => return,
         Err(error) => {
-            tracing::error!(%error, task_id, "failed to load Compose task audit context");
+            tracing::error!(%error, task_id, "Failed to load Compose task audit context");
             return;
         }
     };
     let context = match operation_context(pool, task_id).await {
         Ok(context) => context,
         Err(error) => {
-            tracing::error!(%error, task_id, "failed to load Compose task actor");
+            tracing::error!(%error, task_id, "Failed to load Compose task actor");
             return;
         }
     };

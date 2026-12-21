@@ -107,13 +107,11 @@ export const useWebSocketStore = defineStore('webSocket', () => {
     onMessage: (event) => {
       try {
         lastMessage.value = JSON.parse(event.data)
-      } catch (err) {
-        console.error('Failed to parse WebSocket message:', err)
+      } catch {
         lastMessage.value = null
       }
     },
-    onError: (event) => {
-      console.error('WebSocket Error:', event)
+    onError: () => {
       toastStore.error(t('websocket.connectionError'))
     },
     onOpen: () => {
@@ -159,7 +157,6 @@ export const useWebSocketStore = defineStore('webSocket', () => {
    */
   const sendMessage = (message: ClientWsMessage) => {
     if (!connected.value) {
-      console.warn('WebSocket is not connected. Message not sent.')
       return
     }
     wsSend(JSON.stringify(message))

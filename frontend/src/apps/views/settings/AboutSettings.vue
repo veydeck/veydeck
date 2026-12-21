@@ -127,9 +127,8 @@ const loadAboutInfo = async () => {
     if (requestedNodeId !== nodeId.value) return
     if (!response.success) throw new Error(response.message)
     aboutInfo.value = response.data ?? null
-  } catch (error) {
+  } catch {
     if (requestedNodeId !== nodeId.value) return
-    console.error('Failed to load system about info', error)
     toastStore.error(t('app.settings.about.loadFailed'))
   } finally {
     if (requestedNodeId === nodeId.value) loading.value = false
@@ -151,8 +150,7 @@ const copyAboutInfo = async () => {
   try {
     await navigator.clipboard.writeText(text)
     toastStore.success(t('app.settings.about.copySuccess'))
-  } catch (error) {
-    console.error('Failed to copy system about info', error)
+  } catch {
     toastStore.error(t('app.settings.about.copyFailed'))
   } finally {
     copying.value = false

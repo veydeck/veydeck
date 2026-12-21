@@ -10,7 +10,8 @@ use crate::{
     state::AppState,
     types::{ApiError, ApiResult},
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use veydeck_api::logging::FailureState;
 use veydeck_contracts::{api::ApiResponse, scripts::AgentStartScriptRunRequest};
 
 const AGENT_BASE: &str = "/api/v1/agent/script-runs";
@@ -21,36 +22,70 @@ pub fn spawn_worker(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut dispatch_pending_state = FailureState::default();
+        let mut cancellations = HashMap::new();
         loop {
             ticker.tick().await;
-            if let Err(error) = dispatch_pending(&dispatch_state).await {
-                tracing::warn!(%error, "script run dispatch cycle failed");
-            }
+            veydeck_api::observe_job!(
+                dispatch_pending_state,
+                dispatch_pending(&dispatch_state, &mut cancellations).await,
+                "Script dispatch failed",
+                "Script dispatch restored"
+            );
         }
     });
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60 * 60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut cleanup_state = veydeck_api::logging::FailureState::default();
         loop {
             ticker.tick().await;
-            if let Err(error) = scripts::cleanup(&state.metadata_db).await {
-                tracing::warn!(%error, "script run retention cleanup failed");
-            }
+            veydeck_api::observe_job!(
+                cleanup_state,
+                scripts::cleanup(&state.metadata_db).await,
+                "Script retention cleanup failed",
+                "Script retention cleanup restored"
+            );
         }
     });
 }
 
-async fn dispatch_pending(state: &AppState) -> ApiResult<()> {
+/// 每个运行单独记录取消重试，状态随待取消任务移除。
+async fn dispatch_pending(
+    state: &AppState,
+    cancellations: &mut HashMap<String, FailureState>,
+) -> ApiResult<()> {
     for run_id in scripts::expire_unattached_terminals(&state.metadata_db).await? {
         let run = scripts::required_run_row(&state.metadata_db, &run_id).await?;
         if run.status != "cancelling" {
             record_terminal(state, &run_id).await?;
         }
     }
-    for run in scripts::cancelling_runs(&state.metadata_db).await? {
+    let runs = scripts::cancelling_runs(&state.metadata_db).await?;
+    cancellations.retain(|id, _| runs.iter().any(|run| &run.run_id == id));
+    for run in runs {
         if let Err(error) = dispatch_cancel(state, &run).await {
-            tracing::warn!(run_id = %run.run_id, node_id = %run.node_id, %error, "script run cancellation delivery will retry");
-        } else if run.error_code.as_deref() == Some("SCRIPT_RUN_TERMINAL_ATTACH_TIMEOUT") {
+            if cancellations
+                .entry(run.run_id.clone())
+                .or_default()
+                .failed(&error)
+            {
+                tracing::warn!(
+                    run_id = %run.run_id,
+                    node_id = %run.node_id,
+                    %error,
+                    "Script cancellation failed, retry pending"
+                );
+            }
+            continue;
+        }
+        if let Some(downtime) = cancellations
+            .remove(&run.run_id)
+            .and_then(|mut health| health.recovered())
+        {
+            tracing::info!(run_id = %run.run_id, %downtime, "Script cancellation delivered after retry");
+        }
+        if run.error_code.as_deref() == Some("SCRIPT_RUN_TERMINAL_ATTACH_TIMEOUT") {
             scripts::finish_terminal_attach_timeout(&state.metadata_db, &run.run_id).await?;
             record_terminal(state, &run.run_id).await?;
         }
@@ -92,7 +127,7 @@ async fn record_terminal(state: &AppState, run_id: &str) -> ApiResult<()> {
             }))
             .finish(&state.metadata_db);
     } else {
-        tracing::error!(%run_id, "trusted script run client IP is invalid");
+        tracing::error!(%run_id, "Trusted script run client IP is invalid");
     }
     scripts::cleanup_discarded_run(&state.metadata_db, run_id).await?;
     Ok(())

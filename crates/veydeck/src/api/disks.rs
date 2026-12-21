@@ -438,7 +438,7 @@ async fn track_operation(state: Arc<AppState>, node_id: String, operation_id: St
                 break;
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(%operation_id, ?error, "disk operation refresh failed"),
+            Err(error) => tracing::warn!(%operation_id, ?error, "Disk operation refresh failed"),
         }
     }
 }

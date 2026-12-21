@@ -126,24 +126,21 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
         }
     };
 
-    tracing::info!(
+    tracing::debug!(
         plan_id = %payload.plan_id,
         target_id = %payload.target_id,
-        target_version = %payload.target_version,
-        asset_url = %payload.asset_url,
-        "starting agent upgrade asset download"
+        "Starting agent upgrade asset download"
     );
 
     let response = match client.get(&payload.asset_url).send().await {
         Ok(response) => response,
         Err(err) => {
             let detail = format!("failed to download upgrade asset: {err}");
-            tracing::error!(
+            tracing::warn!(
                 plan_id = %payload.plan_id,
                 target_id = %payload.target_id,
-                asset_url = %payload.asset_url,
                 error = %err,
-                "failed to send agent upgrade asset download request"
+                "Failed to send agent upgrade asset download request"
             );
             persist_failed_prepare_state(&mut current_state, detail.clone()).await;
             return Err(AgentError::Internal(detail).into());
@@ -157,13 +154,11 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
             .await
             .unwrap_or_else(|err| format!("failed to read error response body: {err}"));
         let preview = preview_body(&body);
-        tracing::error!(
+        tracing::warn!(
             plan_id = %payload.plan_id,
             target_id = %payload.target_id,
-            asset_url = %payload.asset_url,
             status = status.as_u16(),
-            response_body = %preview,
-            "agent upgrade asset download returned non-success status"
+            "Agent upgrade asset download returned non-success status"
         );
         let detail = format!(
             "upgrade asset request failed: status {}; body: {preview}",
@@ -195,12 +190,11 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
             Ok(chunk) => chunk,
             Err(err) => {
                 let detail = format!("failed to download chunk: {err}");
-                tracing::error!(
+                tracing::warn!(
                     plan_id = %payload.plan_id,
                     target_id = %payload.target_id,
-                    asset_url = %payload.asset_url,
                     error = %err,
-                    "failed to read agent upgrade asset download chunk"
+                    "Failed to read agent upgrade asset download chunk"
                 );
                 persist_failed_prepare_state(&mut current_state, detail.clone()).await;
                 return Err(AgentError::Internal(detail).into());
@@ -220,18 +214,16 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
     tracing::info!(
         plan_id = %payload.plan_id,
         target_id = %payload.target_id,
-        asset_url = %payload.asset_url,
         content_length = total_size,
         downloaded_bytes = bytes.len(),
-        "agent upgrade asset download completed"
+        "Agent upgrade asset download completed"
     );
 
     if bytes.is_empty() {
-        tracing::error!(
+        tracing::warn!(
             plan_id = %payload.plan_id,
             target_id = %payload.target_id,
-            asset_url = %payload.asset_url,
-            "agent upgrade asset download returned empty body"
+            "Agent upgrade asset download returned empty body"
         );
         let detail = "upgrade asset is empty".to_string();
         persist_failed_prepare_state(&mut current_state, detail.clone()).await;
@@ -457,7 +449,7 @@ async fn persist_failed_prepare_state(state: &mut AgentUpgradeState, detail: imp
     if let Err(err) = save_state(state).await {
         tracing::error!(
             error = %err,
-            "failed to persist agent upgrade prepare failure state"
+            "Failed to persist agent upgrade prepare failure state"
         );
     }
 }
@@ -534,7 +526,7 @@ fn schedule_agent_restart() {
             .status()
             .await;
         if let Err(err) = result {
-            tracing::error!("failed to restart veydeck-agent after upgrade: {}", err);
+            tracing::error!(error = %err, "Failed to restart Agent after upgrade");
         }
     });
 }

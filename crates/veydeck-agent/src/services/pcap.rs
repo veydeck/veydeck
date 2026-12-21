@@ -9,7 +9,6 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-use tracing::{error, info, warn};
 
 const PCAP_MAX_DURATION_SECS: u64 = 300;
 const PCAP_COMPLETED_RETENTION_SECS: u64 = 300;
@@ -143,12 +142,19 @@ impl PcapMuxHub {
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(PCAP_MAX_DURATION_SECS)) => {
-                    warn!(capture_id = %capture_id_for_watchdog, "pcap capture reached timeout limit");
+                    tracing::warn!(
+                        capture_id = %capture_id_for_watchdog,
+                        "Pcap capture reached timeout limit"
+                    );
                     if let Err(err) = PcapMuxHub::global()
                         .timeout_capture(&capture_id_for_watchdog)
                         .await
                     {
-                        warn!(capture_id = %capture_id_for_watchdog, error = %err, "failed to finish timed out pcap capture");
+                        tracing::warn!(
+                            capture_id = %capture_id_for_watchdog,
+                            error = %err,
+                            "Failed to finish timed out pcap capture"
+                        );
                     }
                 }
                 _ = watchdog_cancel_rx => {}
@@ -214,7 +220,7 @@ impl PcapMuxHub {
             && let Some(handle) = self.global_listener_handle.lock().await.take()
         {
             handle.abort();
-            info!("pcap raw socket listener stopped because no captures remain");
+            tracing::debug!("Pcap raw socket listener stopped because no captures remain");
         }
 
         result
@@ -240,7 +246,7 @@ impl PcapMuxHub {
             && let Some(handle) = self.global_listener_handle.lock().await.take()
         {
             handle.abort();
-            info!("pcap raw socket listener stopped because no captures remain");
+            tracing::debug!("Pcap raw socket listener stopped because no captures remain");
         }
         let capture_id = capture_id.to_string();
         tokio::spawn(async move {
@@ -264,7 +270,7 @@ impl PcapMuxHub {
         drop(slots);
         if let Some(slot) = slot {
             let _ = slot.done_rx.await;
-            warn!(capture_id, "discarded unclaimed timed out pcap capture");
+            tracing::warn!(capture_id, "Discarded unclaimed timed out pcap capture");
         }
     }
 
@@ -296,23 +302,26 @@ impl PcapMuxHub {
             slots
                 .iter()
                 .filter(|(_, slot)| slot.suite_instance_id.as_deref() == Some(suite_instance_id))
-                .map(|(capture_id, slot)| (capture_id.clone(), slot.workload_id.clone()))
+                .map(|(capture_id, _)| capture_id.clone())
                 .collect::<Vec<_>>()
         };
 
         let mut stopped = Vec::new();
-        for (capture_id, workload_id) in captures {
+        for capture_id in captures {
             match self.stop_capture(&capture_id).await {
                 Ok(_) => {
-                    info!(
+                    tracing::info!(
                         capture_id = %capture_id,
-                        workload_id = workload_id.as_deref().unwrap_or_default(),
-                        "stopped suite workload pcap capture during cleanup"
+                        "Stopped suite workload pcap capture during cleanup"
                     );
                     stopped.push(capture_id);
                 }
                 Err(err) => {
-                    warn!(capture_id = %capture_id, error = %err, "failed to stop suite workload pcap capture during cleanup")
+                    tracing::warn!(
+                        capture_id = %capture_id,
+                        error = %err,
+                        "Failed to stop suite workload pcap capture during cleanup"
+                    )
                 }
             }
         }
@@ -341,19 +350,17 @@ impl PcapMuxHub {
         for capture_id in captures {
             match self.stop_capture(&capture_id).await {
                 Ok(_) => {
-                    info!(
+                    tracing::info!(
                         capture_id = %capture_id,
-                        workload_id,
-                        "stopped suite workload pcap capture during workload cleanup"
+                        "Stopped suite workload pcap capture during workload cleanup"
                     );
                     stopped.push(capture_id);
                 }
                 Err(err) => {
-                    warn!(
+                    tracing::warn!(
                         capture_id = %capture_id,
-                        workload_id,
                         error = %err,
-                        "suite workload pcap payload was unavailable during workload cleanup"
+                        "Suite workload pcap payload was unavailable during workload cleanup"
                     );
                     stopped.push(capture_id);
                 }
@@ -374,7 +381,7 @@ impl PcapMuxHub {
             if let Err(err) =
                 run_global_raw_socket_listener(active_slots, port_index, listeners).await
             {
-                error!(error = %err, "pcap raw socket listener failed");
+                tracing::error!(error = %err, "Pcap raw socket listener failed");
             }
         });
         *handle_lock = Some(handle);
@@ -517,10 +524,7 @@ async fn run_global_raw_socket_listener(
             .iter()
             .map(|listener| listener.interface.clone())
             .collect::<Vec<_>>();
-        info!(
-            interfaces = ?interfaces,
-            "pcap raw socket listener selected host interfaces"
-        );
+        tracing::debug!(count = interfaces.len(), "Capture interfaces selected");
 
         let mut join_set = JoinSet::new();
         for listener in listeners {
@@ -534,8 +538,8 @@ async fn run_global_raw_socket_listener(
         while let Some(result) = join_set.join_next().await {
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => error!(error = %err, "pcap interface listener failed"),
-                Err(err) => error!(error = %err, "pcap interface listener task failed"),
+                Ok(Err(err)) => tracing::error!(error = %err, "Pcap interface listener failed"),
+                Err(err) => tracing::error!(error = %err, "Pcap interface listener task failed"),
             }
         }
         Ok(())
@@ -575,8 +579,8 @@ async fn prepare_interface_listeners() -> anyhow::Result<Vec<InterfaceListener>>
             failures.join("; ")
         );
     }
-    for failure in failures {
-        warn!(failure, "pcap skipped host interface");
+    if !failures.is_empty() {
+        tracing::warn!(count = failures.len(), "Capture interfaces skipped");
     }
     Ok(listeners)
 }

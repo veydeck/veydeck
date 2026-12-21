@@ -169,7 +169,6 @@ export function useWebSocket(options: UseWebSocketOptions) {
 
   const send = (data: WebSocketData) => {
     if (!connected.value || !socket.value) {
-      console.warn('WebSocket is not connected, failed to send data')
       return
     }
     socket.value.send(data)

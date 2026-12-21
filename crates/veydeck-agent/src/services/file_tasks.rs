@@ -229,7 +229,7 @@ pub async fn create(
     let task_id_for_run = task_id.clone();
     tokio::spawn(async move {
         if let Err(error) = run(task_pool.clone(), &task_id_for_run, cancellation).await {
-            tracing::error!(task_id = task_id_for_run, %error, "file task runner failed");
+            tracing::error!(task_id = task_id_for_run, %error, "File task runner failed");
             let _ = fail_task(&task_pool, &task_id_for_run, &error.to_string(), None).await;
         }
         CANCELLATIONS.lock().await.remove(&task_id_for_run);

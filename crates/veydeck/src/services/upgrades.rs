@@ -918,11 +918,15 @@ pub fn spawn_upgrade_scheduler(state: Arc<crate::state::AppState>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut run_scheduler_tick_state = veydeck_api::logging::FailureState::default();
         loop {
             interval.tick().await;
-            if let Err(err) = run_scheduler_tick(&state.metadata_db).await {
-                tracing::warn!("upgrade scheduler tick failed: {:?}", err);
-            }
+            veydeck_api::observe_job!(
+                run_scheduler_tick_state,
+                run_scheduler_tick(&state.metadata_db).await,
+                "Upgrade scheduling failed",
+                "Upgrade scheduling restored"
+            );
         }
     });
 }
@@ -937,8 +941,8 @@ async fn run_scheduler_tick(pool: &DbPool) -> ApiResult<()> {
             if let Err(err) = reconcile_controller_target(pool, &target).await {
                 tracing::warn!(
                     target_id = %target.target_id,
-                    "controller upgrade target reconcile failed: {:?}",
-                    err
+                    error = %err,
+                    "Failed to reconcile local upgrade"
                 );
                 let _ = mark_target_failed(pool, &target.target_id, &format!("{err:?}")).await;
                 let _ = record_event(
@@ -963,9 +967,8 @@ async fn run_scheduler_tick(pool: &DbPool) -> ApiResult<()> {
         if let Err(err) = result {
             tracing::warn!(
                 target_id = %target.target_id,
-                node_id = ?target.node_id,
-                "agent upgrade target reconcile failed: {:?}",
-                err
+                error = %err,
+                "Failed to reconcile node upgrade"
             );
             let _ = mark_target_failed(pool, &target.target_id, &format!("{err:?}")).await;
             let _ = record_event(
@@ -1705,17 +1708,12 @@ async fn reconcile_agent_target(pool: &DbPool, target: &UpgradeTargetRecord) -> 
         &token,
     )
     .await?;
-    let sha256_preview: String = artifact.sha256.chars().take(12).collect();
 
-    tracing::info!(
+    tracing::debug!(
         plan_id = %target.plan_id,
         target_id = %target.target_id,
         node_id,
-        target_version = %target.target_version,
-        target_triple,
-        asset_url,
-        sha256 = %sha256_preview,
-        "submitting agent upgrade prepare request"
+        "Preparing node upgrade"
     );
 
     let prepare: RuntimeApiResponse<AgentUpgradeState> = match client
@@ -1751,11 +1749,7 @@ async fn reconcile_agent_target(pool: &DbPool, target: &UpgradeTargetRecord) -> 
                 plan_id = %target.plan_id,
                 target_id = %target.target_id,
                 node_id,
-                target_version = %target.target_version,
-                target_triple,
-                asset_url,
-                error = %detail,
-                "agent upgrade prepare request failed"
+                "Node upgrade preparation failed"
             );
             return Err(ApiError::Internal(detail));
         }
@@ -2387,7 +2381,7 @@ pub async fn upload_release_package(
 
     // 从大包内部解析出 release.json 元数据
     let metadata = parse_release_metadata(&temp_path).map_err(|err| {
-        tracing::error!("Failed to parse release metadata: {:?}", err);
+        tracing::warn!(error = %err, "Failed to parse release metadata");
         ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2395,11 +2389,7 @@ pub async fn upload_release_package(
         .with_message_key("api.upgrades.verificationFailed")
     })?;
     let version = normalize_semver_version(&metadata.version).map_err(|err| {
-        tracing::error!(
-            "Failed to normalize SemVer version {}: {:?}",
-            metadata.version,
-            err
-        );
+        tracing::warn!(error = %err, "Invalid release version");
         ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2409,7 +2399,7 @@ pub async fn upload_release_package(
 
     let target_semver = Version::parse(&version).map_err(|err| {
         let _ = std::fs::remove_file(&temp_path);
-        tracing::error!("Failed to parse target version {}: {:?}", version, err);
+        tracing::warn!(error = %err, "Invalid target version");
         ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2419,7 +2409,7 @@ pub async fn upload_release_package(
     let current_version_str = env!("CARGO_PKG_VERSION");
     let current_semver = Version::parse(current_version_str).map_err(|err| {
         let _ = std::fs::remove_file(&temp_path);
-        tracing::error!("Failed to parse current version: {:?}", err);
+        tracing::warn!(error = %err, "Invalid installed version");
         ApiError::Internal(format!(
             "Invalid current control service version format: {err}"
         ))
@@ -2437,7 +2427,7 @@ pub async fn upload_release_package(
     let channel = metadata.channel.trim().to_lowercase();
     if !matches!(channel.as_str(), "stable" | "prerelease") {
         let _ = tokio::fs::remove_file(&temp_path).await;
-        tracing::error!("Invalid release channel: {}", channel);
+        tracing::warn!("Invalid release channel");
         return Err(ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2445,11 +2435,7 @@ pub async fn upload_release_package(
         .with_message_key("api.upgrades.verificationFailed"));
     }
     let target_triple = normalize_target_triple(&metadata.target_triple).map_err(|err| {
-        tracing::error!(
-            "Failed to normalize target triple {}: {:?}",
-            metadata.target_triple,
-            err
-        );
+        tracing::warn!(error = %err, "Invalid release platform");
         ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2457,7 +2443,7 @@ pub async fn upload_release_package(
         .with_message_key("api.upgrades.verificationFailed")
     })?;
     let package_names = release_package_names(&version, &target_triple).map_err(|err| {
-        tracing::error!("Failed to generate package names: {:?}", err);
+        tracing::warn!(error = %err, "Failed to determine package names");
         ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2477,7 +2463,7 @@ pub async fn upload_release_package(
     // 解包并在内部依次校验其子组件包的签名
     if let Err(err) = unpack_and_cache_release_package(&version, &target_triple, &temp_path).await {
         let _ = tokio::fs::remove_file(&temp_path).await;
-        tracing::error!("Failed to unpack and verify release package: {:?}", err);
+        tracing::warn!(error = %err, "Failed to unpack or verify release");
         return Err(ApiError::BadRequest(
             "Upgrade package verification failed. Please upload a valid official upgrade package."
                 .to_string(),
@@ -2834,7 +2820,7 @@ async fn record_event(
     }
 
     let Some(plan) = get_plan(pool, plan_id).await.ok().flatten() else {
-        tracing::error!(plan_id, event_type, "upgrade audit context is unavailable");
+        tracing::error!(plan_id, event_type, "Upgrade audit context is unavailable");
         return Ok(());
     };
     let Some(client_ip) = plan
@@ -2845,7 +2831,7 @@ async fn record_event(
         tracing::error!(
             plan_id,
             event_type,
-            "upgrade audit client IP is unavailable"
+            "Upgrade audit client IP is unavailable"
         );
         return Ok(());
     };

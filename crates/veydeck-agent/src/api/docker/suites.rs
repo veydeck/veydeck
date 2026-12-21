@@ -328,7 +328,7 @@ pub async fn install_suite(
     if let Err(err) = result {
         let canceled = is_install_cancel_requested(&payload.instance_id);
         fail_install_progress(&payload.instance_id, canceled, &err);
-        rollback_suite_install(&payload.compose_project_name, &dir).await;
+        rollback_suite_install(&dir).await;
         let error = err.to_string();
         let canceled = is_suite_install_canceled_error(&error);
         let mut metadata = log_metadata;
@@ -555,15 +555,13 @@ fn ensure_install_not_canceled(instance_id: &str) -> ApiResult<()> {
 }
 
 /// 安装失败时尽力清理尚未登记的套件目录。
-async fn rollback_suite_install(project: &str, dir: &FsPath) {
+async fn rollback_suite_install(dir: &FsPath) {
     if tokio::fs::metadata(dir).await.is_ok()
         && let Err(err) = tokio::fs::remove_dir_all(dir).await
     {
         tracing::error!(
-            project,
-            path = %dir.display(),
             error = %err,
-            "failed to rollback suite directory"
+            "Failed to rollback suite directory"
         );
     }
 }
@@ -858,7 +856,7 @@ pub async fn proxy_suite_entry(
         .send()
         .await
         .map_err(|err| {
-            tracing::warn!(project = %path.project, entry = %path.entry_id, timeout = err.is_timeout(), "套件 HTTPS 请求失败");
+            tracing::debug!(timeout = err.is_timeout(), "Suite HTTPS request failed");
             entry_tls::unavailable()
         })?;
     let status = response.status();
@@ -871,7 +869,7 @@ pub async fn proxy_suite_entry(
         return Err(entry_tls::unavailable());
     }
     if status.is_server_error() {
-        tracing::warn!(project = %path.project, entry = %path.entry_id, %status, "套件上游服务错误");
+        tracing::debug!(status = status.as_u16(), "Suite upstream request failed");
         return Ok(status.into_response());
     }
     let stream = response
@@ -918,10 +916,7 @@ async fn ensure_suite_network(state: &Arc<AppState>) -> ApiResult<()> {
             .as_ref()
             .is_some_and(|items| !items.is_empty());
         if has_attached_containers {
-            tracing::warn!(
-                network = SUITE_NETWORK_NAME,
-                "suite network exists without standard labels and is currently in use"
-            );
+            tracing::warn!("Suite network exists without standard labels and is currently in use");
             return Ok(());
         }
         docker.remove_network(SUITE_NETWORK_NAME).await?;
@@ -1385,13 +1380,7 @@ async fn prepare_compose_images(
         .await?;
     if !output.status.success() {
         let detail = command_error_detail(&output);
-        tracing::error!(
-            project = %payload.compose_project_name,
-            compose_file = %compose_file.display(),
-            status = ?output.status.code(),
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "failed to resolve suite compose images"
-        );
+        tracing::error!(status = ?output.status.code(), "Failed to resolve suite images");
         return Err(ApiError::BadRequest(format!(
             "invalid suite compose configuration: {detail}"
         )));
@@ -1606,15 +1595,7 @@ async fn compose_output(project: &str, compose_file: &FsPath, args: &[&str]) -> 
 
     if !output.status.success() {
         let detail = command_error_detail(&output);
-        tracing::error!(
-            project,
-            compose_file = %compose_file.display(),
-            args = ?args,
-            status = ?output.status.code(),
-            stdout = %String::from_utf8_lossy(&output.stdout).trim(),
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "suite compose command failed"
-        );
+        tracing::error!(status = ?output.status.code(), "Suite Compose command failed");
         return Err(ApiError::BadRequest(format!(
             "suite compose command failed: {detail}"
         )));

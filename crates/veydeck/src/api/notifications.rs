@@ -363,7 +363,7 @@ pub fn spawn_retention_worker(pool: DbPool) {
                     Ok(1_000) => continue,
                     Ok(_) => break,
                     Err(error) => {
-                        tracing::error!(%error, "Notification retention cleanup failed");
+                        tracing::warn!(%error, "Notification retention cleanup failed");
                         break;
                     }
                 }

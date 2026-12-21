@@ -242,23 +242,17 @@ async fn update_network(
 
     let next_url = default_veydeck_url(&next);
     tracing::info!(
-        user = %admin.username,
-        from = %format!("{}:{}", before.host, before.port),
-        to = %format!("{}:{}", next.host, next.port),
-        old_default_url,
-        new_default_url,
         node_sync_attempted = sync_summary.attempted,
         node_sync_succeeded = sync_summary.succeeded,
         node_sync_failed = sync_summary.failed,
-        trace_id = %trace_id,
-        "Veydeck network config updated"
+        "Network configuration updated"
     );
     if listen_changed {
         tokio::spawn(async {
             sleep(Duration::from_secs(1)).await;
-            tracing::info!("Restarting veydeck to apply listen config");
+            tracing::info!("Restarting Veydeck to apply network configuration");
             if let Err(err) = restart_veydeck().await {
-                tracing::error!("Failed to restart veydeck: {err}");
+                tracing::error!(error = %err, "Failed to restart Veydeck");
             }
         });
     }
@@ -336,7 +330,7 @@ async fn sync_default_veydeck_url_to_nodes(
     let records = match list_node_provisioning(&state.metadata_db).await {
         Ok(records) => records,
         Err(err) => {
-            tracing::warn!("failed to list node provisioning for veydeckUrl sync: {err}");
+            tracing::warn!(error = %err, "Failed to list nodes for address synchronization");
             return summary;
         }
     };

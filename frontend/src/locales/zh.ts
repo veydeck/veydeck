@@ -1654,7 +1654,7 @@ const zh: typeof en = {
       node: '节点',
       file: '日志文件',
       level: '级别',
-      target: '日志源',
+      target: '模块',
       keyword: '关键词',
       query: '查询',
       refreshFailed: '刷新失败，已保留当前日志',

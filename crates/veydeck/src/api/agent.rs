@@ -3,7 +3,6 @@
 use crate::api::auth::AuthenticatedAdmin;
 use crate::models::node_runtime_client::NodeRuntimeClient;
 use crate::services::logging;
-use crate::services::node_inventory::get_node_display_name;
 use crate::services::runtime_metrics;
 use crate::state::AppState;
 use crate::types::{ApiError, ApiResult};
@@ -22,7 +21,6 @@ use futures_util::sink::SinkExt;
 use futures_util::stream::StreamExt;
 use reqwest_websocket::{CloseCode, RequestBuilderExt};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
 use veydeck_contracts::api::ErrorCode;
 
 const ACTOR_KIND_HEADER: HeaderName = HeaderName::from_static("x-veydeck-actor-kind");
@@ -174,17 +172,6 @@ fn ensure_proxy_path_allowed(path_with_query: &str) -> ApiResult<()> {
     Ok(())
 }
 
-async fn resolve_node_name(state: &Arc<AppState>, node_id: Option<&str>) -> Option<String> {
-    match node_id {
-        Some("local") => Some("local".to_string()),
-        Some(id) => get_node_display_name(&state.metadata_db, id)
-            .await
-            .ok()
-            .flatten(),
-        None => None,
-    }
-}
-
 /// `veydeck` 服务中用于代理 WebSocket 请求到节点运行时的处理器。
 ///
 /// 当前端发起本地 Agent WebSocket 连接到 `/api/v1/agent/websocket/{*path}` 时，此处理器会被调用。
@@ -216,19 +203,13 @@ pub async fn websocket_proxy_handler(
         .into_response();
     }
 
-    let node_name = resolve_node_name(&state, None).await;
     let headers = prepare_websocket_proxy_headers(&admin, &incoming_headers);
     ws.on_upgrade(move |socket| async move {
         match NodeRuntimeClient::from_node_route(&state.metadata_db, None).await {
             Ok(client) => handle_socket(socket, Arc::new(client), path, headers).await,
             Err(err) => {
                 runtime_metrics::record_proxy_ws(false);
-                warn!(
-                    "Failed to init node runtime client: node_id={:?}, node_name={:?}, err={:?}",
-                    Option::<&str>::None,
-                    node_name,
-                    err
-                );
+                tracing::warn!(error = %err, "Failed to initialize node client");
             }
         }
     })
@@ -257,16 +238,16 @@ pub async fn websocket_proxy_handler_for_node(
         .into_response();
     }
     let path = rebuild_scoped_proxy_path(&raw_path, &node_id);
-    let node_name = resolve_node_name(&state, Some(node_id.as_str())).await;
     let headers = prepare_websocket_proxy_headers(&admin, &incoming_headers);
     ws.on_upgrade(move |socket| async move {
         match NodeRuntimeClient::from_node_route(&state.metadata_db, Some(node_id.as_str())).await {
             Ok(client) => handle_socket(socket, Arc::new(client), path, headers).await,
             Err(err) => {
                 runtime_metrics::record_proxy_ws(false);
-                warn!(
-                    "Failed to init scoped node runtime client: node_id={:?}, node_name={:?}, err={:?}",
-                    node_id, node_name, err
+                tracing::warn!(
+                    node_id = ?node_id,
+                    error = %err,
+                    "Failed to initialize scoped node client"
                 );
             }
         }
@@ -292,7 +273,7 @@ async fn handle_socket(
     headers: HeaderMap,
 ) {
     let url = runtime_client.build_ws_uri(&path);
-    info!("Attempting to connect to target WebSocket: {}", url);
+    tracing::debug!("Connecting to WebSocket");
 
     // Establish outgoing WebSocket connection using reqwest-websocket
     let target_ws_result = runtime_client
@@ -305,12 +286,12 @@ async fn handle_socket(
         Ok(response) => match response.into_websocket().await {
             Ok(ws) => {
                 runtime_metrics::record_proxy_ws(true);
-                info!("Successfully connected to target WebSocket.");
+                tracing::debug!("WebSocket connected");
                 ws
             }
             Err(e) => {
                 runtime_metrics::record_proxy_ws(false);
-                warn!("Failed to upgrade connection to WebSocket: {:?}", e);
+                tracing::warn!(error = %e, "WebSocket upgrade failed");
                 let _ = client_ws
                     .send(Message::Text(format!("Proxy error: {}", e).into()))
                     .await;
@@ -320,7 +301,7 @@ async fn handle_socket(
         },
         Err(e) => {
             runtime_metrics::record_proxy_ws(false);
-            warn!("Failed to send upgrade request to target: {:?}", e);
+            tracing::warn!(error = %e, "Failed to send WebSocket upgrade");
             let _ = client_ws
                 .send(Message::Text(format!("Proxy error: {}", e).into()))
                 .await;
@@ -338,7 +319,6 @@ async fn handle_socket(
         while let Some(msg) = client_receiver.next().await {
             match msg {
                 Ok(msg) => {
-                    debug!("Client -> Target: {:?}", msg);
                     let converted_msg = match msg {
                         Message::Text(t) => reqwest_websocket::Message::Text(t.to_string()),
                         Message::Binary(b) => reqwest_websocket::Message::Binary(b),
@@ -356,7 +336,7 @@ async fn handle_socket(
                     let is_close =
                         matches!(converted_msg, reqwest_websocket::Message::Close { .. });
                     if let Err(e) = target_sender.send(converted_msg).await {
-                        warn!("Failed to send message to target: {:?}", e);
+                        tracing::warn!(error = %e, "Failed to forward WebSocket message to node");
                         break;
                     }
                     if is_close {
@@ -365,7 +345,7 @@ async fn handle_socket(
                     }
                 }
                 Err(e) => {
-                    warn!("Error receiving message from client: {:?}", e);
+                    tracing::warn!(error = %e, "Failed to receive client WebSocket message");
                     break;
                 }
             }
@@ -379,7 +359,6 @@ async fn handle_socket(
                 })
                 .await;
         }
-        info!("Client to target forwarding stopped.");
     });
 
     // Task to forward messages from target to client
@@ -388,7 +367,6 @@ async fn handle_socket(
         while let Some(msg) = target_receiver.next().await {
             match msg {
                 Ok(msg) => {
-                    debug!("Target -> Client: {:?}", msg);
                     let converted_msg = match msg {
                         reqwest_websocket::Message::Text(t) => Message::Text(t.into()),
                         reqwest_websocket::Message::Binary(b) => Message::Binary(b),
@@ -404,7 +382,7 @@ async fn handle_socket(
                     };
                     let is_close = matches!(converted_msg, Message::Close(_));
                     if let Err(e) = client_sender.send(converted_msg).await {
-                        warn!("Failed to send message to client: {:?}", e);
+                        tracing::warn!(error = %e, "Failed to forward WebSocket message to client");
                         break;
                     }
                     if is_close {
@@ -415,9 +393,9 @@ async fn handle_socket(
                 Err(e) => {
                     let err_str = format!("{:?}", e);
                     if err_str.contains("UnexpectedEof") || err_str.contains("close_notify") {
-                        debug!("Target connection ended naturally via TLS EOF: {:?}", e);
+                        tracing::debug!("Node closed TLS connection");
                     } else {
-                        warn!("Error receiving message from target: {:?}", e);
+                        tracing::warn!(error = %e, "Failed to receive node WebSocket message");
                     }
                     break;
                 }
@@ -427,13 +405,12 @@ async fn handle_socket(
         if !sent_close {
             let _ = client_sender.send(Message::Close(None)).await;
         }
-        info!("Target to client forwarding stopped.");
     });
 
     // 等待两个数据中继转发协程全部优雅关闭并自然退出
     let _ = tokio::join!(client_to_target, target_to_client);
 
-    info!("WebSocket proxy connection closed.");
+    tracing::debug!("WebSocket proxy closed");
 }
 
 /// `veydeck` 服务中用于代理常规 HTTP 请求到节点运行时的处理器。
@@ -468,17 +445,11 @@ pub async fn proxy_handler(
         .unwrap_or(ori.path());
     ensure_proxy_path_allowed(path_with_query)?;
 
-    let node_name = resolve_node_name(&state, None).await;
     let runtime_client = match NodeRuntimeClient::from_node_route(&state.metadata_db, None).await {
         Ok(client) => client,
         Err(err) => {
             runtime_metrics::record_proxy_http_failure(&err);
-            warn!(
-                "Failed to init node runtime client: node_id={:?}, node_name={:?}, err={:?}",
-                Option::<&str>::None,
-                node_name,
-                err
-            );
+            tracing::warn!(error = %err, "Failed to initialize node client");
             return Err(err);
         }
     };
@@ -515,7 +486,6 @@ pub async fn proxy_handler_for_node(
         .unwrap_or(ori.path());
     let path_with_query = rebuild_scoped_proxy_path(raw_path, &node_id);
     ensure_proxy_path_allowed(&path_with_query)?;
-    let node_name = resolve_node_name(&state, Some(node_id.as_str())).await;
 
     let runtime_client = match NodeRuntimeClient::from_node_route(
         &state.metadata_db,
@@ -526,10 +496,7 @@ pub async fn proxy_handler_for_node(
         Ok(client) => client,
         Err(err) => {
             runtime_metrics::record_proxy_http_failure(&err);
-            warn!(
-                "Failed to init scoped node runtime client: node_id={:?}, node_name={:?}, err={:?}",
-                node_id, node_name, err
-            );
+            tracing::warn!(node_id = ?node_id, error = %err, "Failed to initialize scoped node client");
             return Err(err);
         }
     };

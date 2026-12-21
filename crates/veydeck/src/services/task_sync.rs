@@ -48,10 +48,14 @@ pub fn trigger_worker() {
 /// 启动持久化操作与运行协调器。
 pub fn spawn_sync_queue_worker(state: Arc<AppState>) {
     tokio::spawn(async move {
+        let mut process_pending_state = veydeck_api::logging::FailureState::default();
         loop {
-            if let Err(error) = process_pending(&state).await {
-                tracing::error!(%error, "scheduled task background worker failed");
-            }
+            veydeck_api::observe_job!(
+                process_pending_state,
+                process_pending(&state).await,
+                "Scheduled task synchronization failed",
+                "Scheduled task synchronization restored"
+            );
             tokio::select! {
                 _ = worker_notify().notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -544,7 +548,10 @@ fn record_terminal(
     error: Option<&ApiError>,
 ) {
     let Ok(client_ip) = operation.client_ip.parse::<IpAddr>() else {
-        tracing::error!(operation_id = %operation.operation_id, "trusted scheduled task operation IP is invalid");
+        tracing::error!(
+            operation_id = %operation.operation_id,
+            "Trusted scheduled task operation IP is invalid"
+        );
         return;
     };
     let failed = status == ScheduledTaskOperationStatus::Failed;

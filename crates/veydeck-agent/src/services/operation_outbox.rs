@@ -25,7 +25,7 @@ pub async fn enqueue(pool: &DbPool, event: &AgentOperationEvent) -> Result<(), s
 pub async fn pending(pool: &DbPool, limit: u32) -> Result<Vec<AgentOperationEvent>, sqlx::Error> {
     let rows = sqlx::query_as::<_, OutboxRow>("SELECT event_id,event_json FROM operation_event_outbox WHERE delivered_at IS NULL AND next_attempt_at <= ? ORDER BY created_at,event_id LIMIT ?")
         .bind(Utc::now().to_rfc3339()).bind(i64::from(limit.min(100))).fetch_all(pool).await?;
-    Ok(rows.into_iter().filter_map(|row| serde_json::from_str(&row.event_json).map_err(|error| tracing::error!(event_id=%row.event_id,%error,"Operation audit outbox record is corrupted")).ok()).collect())
+    Ok(rows.into_iter().filter_map(|row| serde_json::from_str(&row.event_json).map_err(|error| tracing::error!(event_id = %row.event_id, %error, "Operation audit outbox record is corrupted")).ok()).collect())
 }
 
 /// 确认 Master 已接受的事件。

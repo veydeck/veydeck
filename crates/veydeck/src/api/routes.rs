@@ -11,20 +11,10 @@ use crate::services::static_handler::fallback_handler;
 use crate::services::user_service::create_initial_admin_if_not_exists;
 use crate::state::AppState;
 use anyhow::Result;
-use axum::extract::connect_info::ConnectInfo;
-use axum::{
-    Router,
-    extract::DefaultBodyLimit,
-    http::{Method, Request},
-    middleware,
-    routing::get,
-};
-use std::net::SocketAddr;
+use axum::{Router, extract::DefaultBodyLimit, http::Method, middleware, routing::get};
 use std::sync::Arc;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
-use tracing::info_span;
 
 /// 只包含公共路由的函数
 pub fn public_api_router() -> Router {
@@ -86,7 +76,7 @@ pub async fn create_router() -> Result<(Router, crate::state::DbPool)> {
     let db = init_db_pool().await?;
     let db_for_shutdown = db.clone();
 
-    tracing::info!("Database connection pool established successfully.");
+    tracing::info!("Database connected");
 
     // 初始化默认用户
     // 确保在数据库连接和迁移成功后执行
@@ -143,33 +133,6 @@ pub async fn create_router() -> Result<(Router, crate::state::DbPool)> {
             Arc::clone(&app_state),
             crate::security::safe_entry::safe_entry_layer,
         ))
-        .layer(middleware::from_fn(
-            veydeck_api::logging::http_log_middleware,
-        ))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
-                let forwarded_ip = request
-                    .headers()
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.split(',').next().unwrap_or("").trim().to_string());
-                let connect_ip = request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .map(|ConnectInfo(addr)| addr.to_string());
-                let client_ip = forwarded_ip
-                    .or(connect_ip)
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                info_span!(
-                    env!("CARGO_CRATE_NAME"),
-                    client_ip,
-                    method = ?request.method(),
-                    path = ?request.uri().path(),
-                    some_other_field = tracing::field::Empty,
-                )
-            }),
-        )
         .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(
             10 * 1024 * 1024 * 1024, /* 10GB */

@@ -13,7 +13,6 @@ use sqlx::FromRow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
-use tracing::{debug, warn};
 
 const CONTAINER_STATS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -36,26 +35,30 @@ pub fn spawn_stats_collector(state: Arc<AppState>) {
     let cleanup_every = (300 / interval_secs).max(1);
 
     tokio::spawn(async move {
-        debug!(
-            "Docker resource usage sampling interval set to {:?} seconds",
-            interval
-        );
         let mut ticker = tokio::time::interval(interval);
         let mut cleanup_ticks = 0_u64;
 
+        let mut collect_and_store_stats_state = veydeck_api::logging::FailureState::default();
+        let mut cleanup_old_stats_state = veydeck_api::logging::FailureState::default();
         loop {
             ticker.tick().await;
 
-            if let Err(err) = collect_and_store_stats(&state).await {
-                warn!("Docker stats sampling failed: {}", err);
-            }
+            veydeck_api::observe_job!(
+                collect_and_store_stats_state,
+                collect_and_store_stats(&state).await,
+                "Docker sampling failed",
+                "Docker sampling restored"
+            );
 
             cleanup_ticks += 1;
             if cleanup_ticks >= cleanup_every {
                 cleanup_ticks = 0;
-                if let Err(err) = cleanup_old_stats(&state).await {
-                    warn!("Docker stats cleanup failed: {}", err);
-                }
+                veydeck_api::observe_job!(
+                    cleanup_old_stats_state,
+                    cleanup_old_stats(&state).await,
+                    "Docker sample cleanup failed",
+                    "Docker sample cleanup restored"
+                );
             }
         }
     });
@@ -197,10 +200,7 @@ async fn collect_and_store_stats(state: &AppState) -> anyhow::Result<()> {
     }
 
     tx.commit().await?;
-    debug!(
-        "Docker stats sampled: containers={}, timestamp={}",
-        summary.sampled_container_count, timestamp
-    );
+
     Ok(())
 }
 
@@ -235,7 +235,7 @@ async fn collect_samples_and_summary(
         let refreshed_running_ids = match list_running_container_ids(docker).await {
             Ok(ids) => Some(ids.into_iter().collect::<HashSet<_>>()),
             Err(error) => {
-                warn!(
+                tracing::warn!(
                     error = %error,
                     failed_container_count = failed_ids.len(),
                     "Docker stats failure state recheck failed; preserving partial sample status"
@@ -251,7 +251,7 @@ async fn collect_samples_and_summary(
     };
 
     if running_container_count < sampled_container_count + failed_ids.len() {
-        debug!(
+        tracing::debug!(
             sampled_container_count,
             failed_container_count = failed_ids.len(),
             running_container_count,

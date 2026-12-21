@@ -89,7 +89,7 @@ fn spawn_deploy_progress_persistence(
             }
             if let Err(error) = node_tasks::update_deploy_progress(&pool, &task_id, &snapshot).await
             {
-                tracing::warn!(task_id, %error, "failed to persist node deploy progress");
+                tracing::warn!(task_id, %error, "Failed to persist node deploy progress");
             }
             if snapshot.is_finished {
                 return;

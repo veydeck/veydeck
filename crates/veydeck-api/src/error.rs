@@ -345,10 +345,10 @@ impl From<axum::http::Error> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.status.is_server_error() {
-            tracing::error!(
+            tracing::debug!(
                 code = self.code.as_str(),
-                detail = self.detail.as_deref().unwrap_or(self.code.as_str()),
-                "api error"
+                status = self.status.as_u16(),
+                "API request failed"
             );
         }
 

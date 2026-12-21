@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::process::Command;
-use tracing::info;
 
 /// Docker 29.0 从 API 1.52 开始提供聚合磁盘统计；Docker 28.x 的 API 1.48–1.51
 /// 仍返回旧版明细结构。提升最低 Docker 版本前必须保留对应兼容分支。
@@ -22,7 +21,6 @@ const DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
 
 /// 获取 Docker 系统磁盘使用统计（镜像、容器、卷、缓存）。
 pub async fn system_df(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting docker system df");
     let docker = state.docker_client().await?;
     let collected_at = Utc::now().timestamp();
     let summary = if docker.client_version().minor_version >= DOCKER_AGGREGATED_DISK_USAGE_API_MINOR
@@ -232,7 +230,6 @@ pub async fn system_prune(
     State(state): State<Arc<AppState>>,
     context: DockerOperationContext,
 ) -> ApiResult<Response> {
-    info!("Requesting docker system prune");
     let result: ApiResult<Response> = async {
         let output = Command::new("docker")
             .args(["system", "prune", "-f"])

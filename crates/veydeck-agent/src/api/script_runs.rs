@@ -114,7 +114,7 @@ async fn handle_terminal_socket(
         )
         .await
         {
-            tracing::warn!(run_id = %run.run_id, %error, "failed to persist pre-start terminal result");
+            tracing::warn!(run_id = %run.run_id, %error, "Failed to persist pre-start terminal result");
         }
     }
 }

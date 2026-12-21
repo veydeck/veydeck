@@ -13,15 +13,19 @@ const STREAM_OUTPUT_LIMIT: usize = scheduled_tasks::MAX_OUTPUT_BYTES / 2;
 pub fn spawn_scheduler(state: Arc<AppState>) {
     tokio::spawn(async move {
         if let Err(error) = scheduled_tasks::recover_interrupted_runs(&state.metadata_db).await {
-            tracing::error!(%error, "failed to recover interrupted scheduled task runs");
+            tracing::error!(%error, "Failed to recover interrupted scheduled task runs");
         }
+        let mut dispatch_due_tasks_state = veydeck_api::logging::FailureState::default();
         loop {
             let now = chrono::Utc::now();
             let wait = 60 - now.timestamp().rem_euclid(60);
             tokio::time::sleep(Duration::from_secs(wait as u64)).await;
-            if let Err(error) = dispatch_due_tasks(Arc::clone(&state)).await {
-                tracing::warn!(%error, "scheduled task dispatch failed");
-            }
+            veydeck_api::observe_job!(
+                dispatch_due_tasks_state,
+                dispatch_due_tasks(Arc::clone(&state)).await,
+                "Scheduled task dispatch failed",
+                "Scheduled task dispatch restored"
+            );
         }
     });
 }
@@ -50,7 +54,7 @@ pub async fn submit_run(
     let run_id = run_id.to_string();
     tokio::spawn(async move {
         if let Err(error) = execute_run(Arc::clone(&state), task, run_id.clone()).await {
-            tracing::error!(%error, %run_id, "scheduled task execution failed unexpectedly");
+            tracing::error!(%error, %run_id, "Scheduled task execution failed unexpectedly");
         }
     });
     Ok(dto)
@@ -73,7 +77,7 @@ async fn dispatch_due_tasks(state: Arc<AppState>) -> crate::types::ApiResult<()>
                 let task_state = Arc::clone(&state);
                 tokio::spawn(async move {
                     if let Err(error) = execute_run(task_state, task, run_id.clone()).await {
-                        tracing::error!(%error, %run_id, "scheduled task execution failed unexpectedly");
+                        tracing::error!(%error, %run_id, "Scheduled task execution failed unexpectedly");
                     }
                 });
             }
@@ -82,7 +86,10 @@ async fn dispatch_due_tasks(state: Arc<AppState>) -> crate::types::ApiResult<()>
                 if error.code
                     == veydeck_contracts::api::ErrorCode::ScheduledTaskOperationConflict =>
             {
-                tracing::info!(task_id = %task.task_id, "scheduled task trigger skipped because overlap prevention is active");
+                tracing::info!(
+                    task_id = %task.task_id,
+                    "Scheduled task trigger skipped because overlap prevention is active"
+                );
             }
             Err(error) => return Err(error),
         }

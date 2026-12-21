@@ -38,6 +38,35 @@ pub struct AppState {
 impl AppState {
     /// 探测 Docker 守护进程并返回可用客户端与服务状态。
     pub async fn init_docker_state() -> (Option<Arc<Docker>>, DockerServiceStatus) {
+        let result = Self::probe_docker().await;
+        Self::log_docker_status(None, &result.1);
+        result
+    }
+
+    /// 只记录实际状态变化，重复探测同一不可用服务时不刷屏。
+    fn log_docker_status(previous: Option<&DockerServiceStatus>, status: &DockerServiceStatus) {
+        if previous == Some(status) {
+            return;
+        }
+        match status {
+            DockerServiceStatus::Available if previous.is_some() => {
+                tracing::info!("Docker connection restored")
+            }
+            DockerServiceStatus::NotInstalled if previous.is_none() => {}
+            DockerServiceStatus::NotInstalled => {
+                tracing::warn!("Docker unavailable: not installed")
+            }
+            DockerServiceStatus::PermissionDenied => {
+                tracing::warn!("Docker unavailable: permission denied")
+            }
+            DockerServiceStatus::NotRunning => tracing::warn!("Docker daemon is not running"),
+            DockerServiceStatus::Unknown => tracing::warn!("Docker probe failed"),
+            DockerServiceStatus::Available => {}
+        }
+    }
+
+    /// 探测函数不单独告警，由持有前次状态的调用方决定是否需要记录。
+    async fn probe_docker() -> (Option<Arc<Docker>>, DockerServiceStatus) {
         let socket_path = Path::new("/var/run/docker.sock");
         let docker_bin_exists = Path::new("/usr/bin/docker").exists()
             || Path::new("/usr/local/bin/docker").exists()
@@ -58,32 +87,21 @@ impl AppState {
             Ok(client) => match client.negotiate_version().await {
                 Ok(client) => match client.info().await {
                     Ok(_) => (Some(Arc::new(client)), DockerServiceStatus::Available),
-                    Err(err) => {
-                        let status = map_docker_error(&err.to_string());
-                        tracing::warn!(error = %err, "Docker is not ready");
-                        (None, status)
-                    }
+                    Err(err) => (None, map_docker_error(&err.to_string())),
                 },
-                Err(err) => {
-                    let status = map_docker_error(&err.to_string());
-                    tracing::warn!(error = %err, "Docker API version negotiation failed");
-                    (None, status)
-                }
+                Err(err) => (None, map_docker_error(&err.to_string())),
             },
-            Err(err) => {
-                let status = map_docker_error(&err.to_string());
-                tracing::warn!(error = %err, "Docker daemon unavailable");
-                (None, status)
-            }
+            Err(err) => (None, map_docker_error(&err.to_string())),
         }
     }
 
     /// 重新探测 Docker 并刷新共享状态中的客户端与状态标记。
     pub async fn refresh_docker_state(&self) -> DockerServiceStatus {
-        let (client, status) = Self::init_docker_state().await;
+        let (client, status) = Self::probe_docker().await;
         let mut docker_guard = self.docker.write().await;
         *docker_guard = client;
         let mut status_guard = self.docker_status.write().await;
+        Self::log_docker_status(Some(&status_guard), &status);
         *status_guard = status.clone();
         status
     }

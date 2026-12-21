@@ -17,12 +17,10 @@ use bollard::query_parameters;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::info;
 use veydeck_contracts::api::ErrorCode;
 
 /// 返回规范化的 Docker 卷列表和 daemon 警告。
 pub async fn list_volumes(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting Docker volume list");
     let docker = state.docker_client().await?;
     let response = docker
         .list_volumes(Some(query_parameters::ListVolumesOptions::default()))
@@ -58,7 +56,7 @@ pub async fn create_volume(
     Json(payload): Json<docker::DockerVolumeCreateRequest>,
 ) -> ApiResult<Response> {
     let volume_name = payload.name.trim().to_string();
-    info!(volume = %volume_name, "Requesting Docker volume create");
+
     let result: ApiResult<Response> = async {
         let request = build_create_request(payload)?;
         let docker = state.docker_client().await?;
@@ -88,7 +86,6 @@ pub async fn remove_volume(
     context: DockerOperationContext,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    info!(volume = %name, "Requesting Docker volume remove");
     let mut management = "unknown";
     let result: ApiResult<Response> = async {
         let docker = state.docker_client().await?;
@@ -120,7 +117,6 @@ pub async fn inspect_volume(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    info!(volume = %name, "Requesting Docker volume inspect");
     let docker = state.docker_client().await?;
     let volume = docker.inspect_volume(&name).await?;
     let referenced_containers = list_references(&docker, &name).await?;

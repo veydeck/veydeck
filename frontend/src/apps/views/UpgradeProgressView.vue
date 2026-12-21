@@ -86,8 +86,7 @@ const fetchStatus = async () => {
     if (!upgradePlan.value && missingPlanCount >= 3) {
       leaveUpgradePage()
     }
-  } catch (error) {
-    console.error('Failed to fetch latest upgrade plan', error)
+  } catch {
     if (!upgradePlan.value) {
       missingPlanCount += 1
       if (missingPlanCount >= 3) {
@@ -111,8 +110,7 @@ const cancelUpgrade = async () => {
     } else {
       toastStore.error(response.message || t('upgradeProgress.notifications.cancelFailed'))
     }
-  } catch (error) {
-    console.error('Failed to cancel upgrade', error)
+  } catch {
     toastStore.error(t('upgradeProgress.notifications.cancelFailed'))
   } finally {
     isCancelling.value = false
@@ -128,8 +126,8 @@ const handleFinishAction = async () => {
   if (status === 'succeeded') {
     try {
       await http.post('/auth/logout')
-    } catch (error) {
-      console.error('Logout request failed', error)
+    } catch {
+      // 服务重启时注销请求可能中断，继续清理本地会话。
     }
 
     window.sessionStorage.removeItem(UPGRADE_PLAN_ID_KEY)

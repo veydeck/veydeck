@@ -159,7 +159,6 @@ const searchImages = async (append = false) => {
     searchPage.value = response.data.page
     searchHasMore.value = response.data.hasMore
   } catch (error) {
-    console.error('Failed to search images:', error)
     searchError.value = error instanceof Error ? error.message : String(error)
     if (!append && sequence === searchRequestSequence) searchResults.value = []
   } finally {
@@ -209,7 +208,6 @@ const loadTags = async (append = false) => {
     tagPage.value = response.data.page
     tagHasMore.value = response.data.hasMore
   } catch (error) {
-    console.error('Failed to load image tags:', error)
     tagError.value = error instanceof Error ? error.message : String(error)
     if (!append && sequence === tagRequestSequence) tags.value = []
   } finally {
@@ -243,7 +241,6 @@ const fetchPullProgress = async (taskId: string) => {
       }
     }
   } catch (error) {
-    console.error('Failed to fetch image pull progress:', error)
     stopPolling()
     const errMsg = error instanceof Error ? error.message : String(error)
     pullProgress.value = {
@@ -291,7 +288,6 @@ const startImagePull = async (imageRef: string) => {
       }),
     )
   } catch (error) {
-    console.error('Failed to start image pull:', error)
     const errMsg = error instanceof Error ? error.message : String(error)
     toastStore.error(t('app.docker.images.registry.failed', { error: errMsg }))
   } finally {
@@ -330,7 +326,6 @@ const cancelPull = async () => {
       isCanceling.value = false
     }
   } catch (error) {
-    console.error('Failed to cancel image pull:', error)
     const errMsg = error instanceof Error ? error.message : String(error)
     isCanceling.value = false
     toastStore.error(t('app.docker.images.registry.cancelFailed', { error: errMsg }))

@@ -15,7 +15,6 @@ use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ImageSummary,
 use bollard::query_parameters;
 use chrono::Utc;
 use std::sync::Arc;
-use tracing::info;
 use veydeck_contracts::types::{DockerServiceStatus, DockerStatusSummary};
 
 pub mod compose;
@@ -32,7 +31,6 @@ pub mod volumes;
 
 /// 返回 Docker 引擎的系统信息。
 pub async fn info(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting docker info");
     let docker = state.docker_client().await?;
     let info: SystemInfo = docker.info().await?;
     Ok(ApiResponse::success_with_raw("Docker info loaded", Some(info)).into_response())
@@ -40,7 +38,6 @@ pub async fn info(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
 
 /// 汇总容器与镜像概览以及实时资源统计。
 pub async fn overview_realtime(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
-    info!("Requesting docker overview realtime");
     let docker = state.docker_client().await?;
 
     let options = query_parameters::ListContainersOptionsBuilder::new()

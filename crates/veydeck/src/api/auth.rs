@@ -221,11 +221,7 @@ pub async fn login(
             }))
             .finish(pool);
 
-        tracing::error!(
-            "Bcrypt verification internal error for user {}: {:?}",
-            user_record.username,
-            err
-        );
+        tracing::error!(error = %err, "Password verification failed");
         ApiError::from(AuthError::WrongCredentials)
     })?;
 
@@ -521,34 +517,22 @@ async fn authenticate_parts(
     state: &Arc<AppState>,
 ) -> Result<AuthenticatedAdmin, ApiError> {
     let token = extract_cookie(parts, SESSION_COOKIE).inspect_err(|_| {
-        tracing::warn!("Authentication failed: session cookie is missing");
+        tracing::debug!("Authentication failed: session cookie is missing");
     })?;
     let token_hash = hash_session_token(&token);
     let session = get_auth_session_by_hash(&state.metadata_db, &token_hash).await?;
     let Some(session) = session else {
-        tracing::warn!(
-            token_hash_prefix = %short_token_hash(&token_hash),
-            "Authentication failed: session token was not found"
-        );
+        tracing::debug!("Authentication failed: session not found");
         return Err(ApiError::from(AuthError::InvalidToken));
     };
     if !is_session_active(&session) {
-        tracing::warn!(
-            session_id = %session.id,
-            revoked = session.revoked_at.is_some(),
-            expires_at = %session.expires_at,
-            "Authentication failed: session is inactive"
-        );
+        tracing::debug!("Authentication failed: session inactive");
         return Err(ApiError::from(AuthError::InvalidToken));
     }
 
     let user = get_active_admin_by_id(&state.metadata_db, session.user_id).await?;
     let Some(user) = user else {
-        tracing::warn!(
-            session_id = %session.id,
-            user_id = session.user_id,
-            "Authentication failed: session user is missing or inactive"
-        );
+        tracing::debug!("Authentication failed: account unavailable");
         return Err(ApiError::from(AuthError::InvalidToken));
     };
     touch_auth_session(&state.metadata_db, &session.id).await?;
@@ -558,10 +542,6 @@ async fn authenticate_parts(
         username: user.username,
         session,
     })
-}
-
-fn short_token_hash(value: &str) -> String {
-    value.chars().take(12).collect()
 }
 
 async fn get_active_admin_by_id(

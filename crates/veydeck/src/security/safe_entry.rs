@@ -30,7 +30,7 @@ pub async fn safe_entry_layer(
     let safe_entry = match system_config::get_safe_entry(&state.metadata_db).await {
         Ok(value) => value,
         Err(err) => {
-            tracing::error!("Failed to load safe entry config: {err}");
+            tracing::error!(error = %err, "Failed to load entry configuration");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };

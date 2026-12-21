@@ -232,9 +232,8 @@ async fn start_workload(
         {
             tracing::error!(
                 container_id = %created.id,
-                container_name,
                 error = %cleanup_error,
-                "failed to remove suite workload container after start failure"
+                "Failed to remove suite workload container after start failure"
             );
         }
         return Err(ApiError::from(start_error));
@@ -461,7 +460,7 @@ pub(crate) async fn cleanup_suite_workloads_by_instance(
         tracing::info!(
             suite_instance_id,
             stopped_count = stopped_captures.len(),
-            "stopped suite workload pcap captures before cleanup"
+            "Stopped suite workload pcap captures before cleanup"
         );
     }
 
@@ -492,9 +491,8 @@ pub(crate) async fn cleanup_suite_workloads_by_instance(
         {
             tracing::debug!(
                 suite_instance_id,
-                container_id,
                 error = %err,
-                "suite workload cleanup stop returned an error before removal"
+                "Suite workload cleanup stop returned an error before removal"
             );
         }
         docker
@@ -514,7 +512,7 @@ pub(crate) async fn cleanup_suite_workloads_by_instance(
         tracing::info!(
             suite_instance_id,
             removed_count = removed,
-            "removed suite workload containers"
+            "Removed suite workload containers"
         );
     }
     Ok(removed)

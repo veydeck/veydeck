@@ -35,7 +35,6 @@ use tokio::{
     sync::{Mutex, mpsc},
     task::JoinHandle,
 };
-use tracing::{debug, error, info, warn};
 
 /// 创建 WebSocket 路由，用于双向通信
 pub fn websocket_router() -> Router<Arc<AppState>> {
@@ -56,8 +55,6 @@ type LogTaskMap = HashMap<String, JoinHandle<()>>;
 
 /// 处理 WebSocket 连接，包括接收客户端消息和管理日志订阅
 async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
-    info!("New WebSocket client connected.");
-
     let (mut sender, mut receiver) = socket.split();
     let mut log_tasks: LogTaskMap = HashMap::new();
 
@@ -70,7 +67,7 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
             if let Ok(payload) = serde_json::to_string(&msg)
                 && sender.send(Message::Text(payload.into())).await.is_err()
             {
-                warn!("Failed to send message to WebSocket client.");
+                tracing::debug!("Failed to send message to WebSocket client");
                 break;
             }
         }
@@ -84,7 +81,6 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<ClientWsMessage>(&text) {
                             Ok(ClientWsMessage::SubscribeLogs { container_id }) => {
-                                info!("Received subscribe request for container: {}", container_id);
                                 if let Some(task) = log_tasks.remove(&container_id) {
                                     task.abort();
                                 }
@@ -92,23 +88,20 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
                                 log_tasks.insert(container_id, new_task);
                             }
                             Ok(ClientWsMessage::UnsubscribeLogs { container_id }) => {
-                                info!("Received unsubscribe request for container: {}", container_id);
                                 if let Some(task) = log_tasks.remove(&container_id) {
                                     task.abort();
-                                    debug!("Aborted log stream task for container: {}", container_id);
                                 }
                             }
                             Err(e) => {
-                                warn!("Failed to deserialize client message: {}", e);
+                                tracing::debug!(error = %e, "Invalid WebSocket message");
                             }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        debug!("Client disconnected.");
                         break;
                     }
                     Some(Err(e)) => {
-                        warn!("WebSocket receive error: {}", e);
+                        tracing::debug!(error = %e, "WebSocket receive failed");
                         break;
                     }
                     _ => {
@@ -124,14 +117,11 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket) {
     }
 
     // 清理：当客户端断开连接时，中止所有活动的日志任务
-    for (id, task) in log_tasks {
+    for task in log_tasks.into_values() {
         task.abort();
-        debug!("Aborted log stream task for container: {}", id);
     }
     // `send_task` 会在 `rx` drop 后自动结束，但我们还是显式 abort
     send_task.abort();
-
-    info!("WebSocket client connection closed.");
 }
 
 /// 生成一个新的任务来流式传输指定容器的日志
@@ -174,10 +164,7 @@ fn spawn_log_streaming_task(
                     }
                 }
                 Err(error) => {
-                    error!(
-                        "Failed to fetch initial logs for {}: {}",
-                        container_id, error
-                    );
+                    tracing::warn!(error = %error, "Failed to fetch initial container logs");
                     let _ = tx
                         .send(ServerWsMessage::Error(MessagePayload {
                             container_id: container_id.clone(),
@@ -227,7 +214,7 @@ fn spawn_log_streaming_task(
                             }
                         }
                         Some(Err(err)) => {
-                            error!("Error reading log stream for {}: {}", container_id, err);
+                            tracing::warn!(error = %err, "Container log stream failed");
                             let _ = tx.send(ServerWsMessage::Error(MessagePayload { container_id: container_id.clone(), message: format!("failed to fetch logs: {}", err) })).await;
                             break;
                         }
@@ -239,7 +226,7 @@ fn spawn_log_streaming_task(
                 }
                 _ = tx.closed() => {
                     // 主任务的接收端已关闭，意味着连接已断开
-                    debug!("WebSocket connection closed for container log stream: {}", container_id);
+
                     break;
                 }
             }
@@ -274,8 +261,6 @@ async fn handle_terminal_socket(
     context: DockerOperationContext,
     socket: WebSocket,
 ) {
-    info!("New terminal WebSocket client connected.");
-
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<ContainerTerminalServerMessage>(200);
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel::<String>(64);
@@ -286,7 +271,7 @@ async fn handle_terminal_socket(
             if let Ok(payload) = serde_json::to_string(&msg)
                 && sender.send(Message::Text(payload.into())).await.is_err()
             {
-                warn!("Failed to send terminal message to WebSocket client.");
+                tracing::debug!("Failed to send terminal message to WebSocket client");
                 break;
             }
         }
@@ -333,7 +318,7 @@ async fn handle_terminal_socket(
                         break;
                     }
                     Some(Err(err)) => {
-                        warn!("Terminal WebSocket receive error: {}", err);
+                        tracing::debug!(error = %err, "Terminal WebSocket receive failed");
                         break;
                     }
                     _ => {}
@@ -345,7 +330,6 @@ async fn handle_terminal_socket(
             maybe_session_id = cleanup_rx.recv() => {
                 if let Some(session_id) = maybe_session_id {
                     let _ = sessions.remove(&session_id);
-                    debug!("Terminal session {} removed after natural exit", session_id);
                 } else {
                     break;
                 }
@@ -353,13 +337,11 @@ async fn handle_terminal_socket(
         }
     }
 
-    for (session_id, session) in sessions {
+    for session in sessions.into_values() {
         session.output_task.abort();
-        debug!("Terminal session {} aborted on disconnect", session_id);
     }
 
     send_task.abort();
-    info!("Terminal WebSocket client connection closed.");
 }
 
 async fn handle_terminal_start(
@@ -472,10 +454,7 @@ async fn handle_terminal_start(
         {
             Ok(session) => Ok(session),
             Err(err) => {
-                warn!(
-                    "Failed to start bash for {}: {}. Falling back to sh.",
-                    payload.container_id, err
-                );
+                tracing::warn!(error = %err, "Bash unavailable, falling back to sh");
                 create_terminal_session(
                     &docker,
                     &payload.container_id,

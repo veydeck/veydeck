@@ -62,11 +62,15 @@ pub struct FileTransferActor {
 pub fn spawn_retention_worker(pool: DbPool) {
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(RETENTION_INTERVAL_SECONDS));
+        let mut expire_all_state = veydeck_api::logging::FailureState::default();
         loop {
             ticker.tick().await;
-            if let Err(error) = expire_all(&pool).await {
-                tracing::warn!(%error, "failed to expire file transfers");
-            }
+            veydeck_api::observe_job!(
+                expire_all_state,
+                expire_all(&pool).await,
+                "File transfer cleanup failed",
+                "File transfer cleanup restored"
+            );
         }
     });
 }

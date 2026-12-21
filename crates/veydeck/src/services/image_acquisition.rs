@@ -533,7 +533,11 @@ impl ImageAcquisitionService {
                 }
                 Err(err) if cancel.load(Ordering::Relaxed) => return Err(err),
                 Err(err) => {
-                    tracing::warn!(node_id, image_ref, error = %err, "controller image transfer failed; falling back to registry");
+                    tracing::warn!(
+                        node_id,
+                        error = %err,
+                        "Controller image transfer failed; falling back to registry"
+                    );
                     self.update_optional(task_id, |task| {
                         task.controller_error = Some(err.to_string())
                     });

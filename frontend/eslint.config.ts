@@ -11,9 +11,12 @@ import skipFormatting from '@vue/eslint-config-prettier/skip-formatting'
 export default defineConfigWithVueTs(
   {
     name: 'app/files-to-lint',
+    languageOptions: { globals: { window: 'readonly', self: 'readonly' } },
     files: ['**/*.{ts,mts,tsx,vue}'],
     rules: {
       'vue/no-unused-refs': 'error',
+      'no-console': 'error',
+      'no-restricted-globals': ['error', { globals: ['console'], checkGlobalObject: true }],
     },
   },
 

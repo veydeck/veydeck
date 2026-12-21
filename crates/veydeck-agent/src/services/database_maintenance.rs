@@ -3,7 +3,6 @@
 use chrono::{DateTime, Duration, Utc};
 use sqlx::Row;
 use std::time::Duration as StdDuration;
-use tracing::{info, warn};
 
 use crate::state::DbPool;
 
@@ -147,7 +146,7 @@ pub fn spawn_worker(pool: DbPool) {
             ticker.tick().await;
             match run_once(&pool).await {
                 Ok(report) if report.deleted_rows > 0 || report.reclaimed_pages > 0 => {
-                    info!(
+                    tracing::info!(
                         deleted_rows = report.deleted_rows,
                         reclaimed_pages = report.reclaimed_pages,
                         "Agent database maintenance completed"
@@ -155,7 +154,7 @@ pub fn spawn_worker(pool: DbPool) {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    warn!(%error, "Agent database maintenance failed");
+                    tracing::warn!(%error, "Agent database maintenance failed");
                 }
             }
         }
@@ -221,10 +220,9 @@ async fn run_at(pool: &DbPool, now: DateTime<Utc>) -> Result<MaintenanceReport, 
 
     for backlog in inspect_outboxes(pool).await? {
         if backlog.requires_warning(now) {
-            warn!(
+            tracing::warn!(
                 outbox = backlog.kind,
                 pending_count = backlog.count,
-                oldest_created_at = backlog.oldest_created_at.as_deref().unwrap_or("unknown"),
                 "Agent durable outbox backlog exceeds its warning threshold"
             );
         }
@@ -323,7 +321,7 @@ async fn reclaim_unused_pages(pool: &DbPool) -> Result<u64, sqlx::Error> {
         .fetch_one(pool)
         .await?;
     if auto_vacuum != 2 {
-        warn!(
+        tracing::warn!(
             auto_vacuum,
             "Agent database is not using incremental auto-vacuum; online page reclamation skipped"
         );

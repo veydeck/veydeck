@@ -67,8 +67,7 @@ async function openSettings() {
     } else {
       settingsError.value = response.message || t('app.docker.images.settings.loadFailed')
     }
-  } catch (error) {
-    console.error('Failed to load Docker daemon settings', error)
+  } catch {
     settingsError.value = t('app.docker.images.settings.loadFailed')
   } finally {
     settingsLoading.value = false
@@ -111,8 +110,7 @@ async function saveSettings() {
     } else {
       settingsError.value = response.message || t('app.docker.images.settings.saveFailed')
     }
-  } catch (error) {
-    console.error('Failed to save Docker daemon settings', error)
+  } catch {
     settingsError.value = t('app.docker.images.settings.saveFailed')
   } finally {
     settingsSaving.value = false

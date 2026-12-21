@@ -38,12 +38,11 @@ pub async fn establish_connection() -> Result<DbPool> {
         .await
         .with_context(|| format!("Failed to open Agent database at '{}'.", db_path.display()))?;
 
-    tracing::info!("Running agent database migrations...");
     sqlx::migrate!("./migrations")
         .run(&pool)
         .await
         .map_err(|error| anyhow::anyhow!(migration_failure_message(&db_path, &error)))?;
-    tracing::info!("Agent database migrations completed...");
+    tracing::info!("Agent database migrations completed");
 
     Ok(pool)
 }

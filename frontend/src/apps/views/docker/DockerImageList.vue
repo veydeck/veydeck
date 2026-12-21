@@ -209,9 +209,8 @@ async function startImageImport() {
     resetImportState()
     toastStore.success(t('app.docker.images.archiveImport.success'))
     await Promise.allSettled([store.fetchImagesList(), store.fetchOverviewData()])
-  } catch (error) {
+  } catch {
     if (controller.signal.aborted) return
-    console.error('Failed to import Docker image archive', error)
     importError.value = t('app.docker.images.archiveImport.failed')
   } finally {
     if (importAbortController === controller) {

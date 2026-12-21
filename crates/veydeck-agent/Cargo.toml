@@ -16,8 +16,6 @@ axum = { workspace = true, features = ["multipart", "json", "tracing", "ws"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 tower-http = { workspace = true, features = ["trace", "cors", "limit", "timeout"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "chrono", "json"] }
-tracing-appender = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 bollard = { workspace = true }
 anyhow = { workspace = true }

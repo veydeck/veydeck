@@ -1392,7 +1392,7 @@ async fn record_registry_pull_activities(
     let context = match docker_project_tasks::operation_context(&state.metadata_db, task_id).await {
         Ok(context) => context,
         Err(error) => {
-            tracing::error!(%error, task_id, "failed to load registry pull audit context");
+            tracing::error!(%error, task_id, "Failed to load registry pull audit context");
             return;
         }
     };
@@ -2247,7 +2247,7 @@ async fn restore_configuration(path: &FsPath, previous: Option<&[u8]>) {
         None => storage::remove_file(path).await,
     };
     if let Err(error) = result {
-        tracing::error!(path = %path.display(), %error, "failed to restore Compose configuration");
+        tracing::error!(%error, "Failed to restore Compose configuration");
     }
 }
 

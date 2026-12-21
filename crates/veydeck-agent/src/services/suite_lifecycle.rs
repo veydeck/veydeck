@@ -63,7 +63,7 @@ pub async fn prepare_socket(path: &Path) -> std::io::Result<()> {
 pub fn spawn(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut retries = HashMap::new();
-        let mut last_error = String::new();
+        let mut health = veydeck_api::logging::FailureState::default();
         loop {
             if *stop.borrow() {
                 return;
@@ -78,18 +78,12 @@ pub fn spawn(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> tokio::ta
                 changed = stop.changed() => { let _ = changed; return; }
                 result = cycle => result,
             };
-            match result {
-                Ok(()) => {
-                    last_error.clear();
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    if message != last_error {
-                        tracing::warn!(error = %message, "Suite reconciliation is waiting");
-                        last_error = message;
-                    }
-                }
-            }
+            veydeck_api::observe_job!(
+                health,
+                result,
+                "Suite reconciliation paused",
+                "Suite reconciliation resumed"
+            );
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 _ = stop.changed() => return,

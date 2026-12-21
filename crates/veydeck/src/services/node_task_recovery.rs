@@ -19,7 +19,7 @@ pub fn spawn_node_task_recovery(state: Arc<AppState>) {
         let tasks = match list_interrupted_tasks(&state.metadata_db).await {
             Ok(tasks) => tasks,
             Err(error) => {
-                tracing::error!(%error, "failed to load interrupted node tasks");
+                tracing::error!(%error, "Failed to load interrupted node tasks");
                 return;
             }
         };
@@ -163,7 +163,7 @@ async fn persist_recovery_state(
     )
     .await
     {
-        tracing::error!(task_id = %task.task_id, %persist_error, "failed to persist node task recovery");
+        tracing::error!(task_id = %task.task_id, %persist_error, "Failed to persist node task recovery");
     }
 }
 

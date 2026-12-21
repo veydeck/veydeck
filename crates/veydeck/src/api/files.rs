@@ -749,7 +749,7 @@ fn record_sync_operation<T>(
     else {
         tracing::error!(
             event = log.event,
-            "trusted session IP is invalid; file operation log skipped"
+            "Trusted session IP is invalid; file operation log skipped"
         );
         return;
     };

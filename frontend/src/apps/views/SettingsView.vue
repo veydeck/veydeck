@@ -240,8 +240,7 @@ const loadSecuritySettings = async () => {
     securityForm.value.safeEntry = response.data.safeEntry
     securityForm.value.passwordComplexity = response.data.passwordComplexity
     usernameForm.value = ''
-  } catch (error) {
-    console.error('Failed to load security settings', error)
+  } catch {
     toastStore.error(t('app.settings.security.loadFailed'))
   } finally {
     securityLoading.value = false
@@ -271,8 +270,7 @@ const saveSecuritySettings = async () => {
       forgetLoginEntry()
     }
     toastStore.success(t('app.settings.security.saveSuccess'))
-  } catch (error) {
-    console.error('Failed to save security settings', error)
+  } catch {
     toastStore.error(t('app.settings.security.saveFailed'))
   } finally {
     securitySaving.value = false
@@ -302,8 +300,7 @@ const saveUsername = async () => {
     }
     usernameForm.value = ''
     toastStore.success(t('app.settings.security.usernameSuccess'))
-  } catch (error) {
-    console.error('Failed to update username', error)
+  } catch {
     toastStore.error(t('app.settings.security.usernameFailed'))
   } finally {
     credentialSaving.value = false
@@ -333,8 +330,7 @@ const savePassword = async () => {
     passwordForm.value.newPassword = ''
     passwordForm.value.confirmPassword = ''
     toastStore.success(t('app.settings.security.passwordSuccess'))
-  } catch (error) {
-    console.error('Failed to update password', error)
+  } catch {
     toastStore.error(t('app.settings.security.passwordFailed'))
   } finally {
     credentialSaving.value = false
@@ -351,8 +347,7 @@ const loadUpgradeReleases = async () => {
     }
     upgradeReleases.value = response.data ?? []
     selectedUpgradeVersion.value ||= upgradeReleases.value[0]?.version || ''
-  } catch (error) {
-    console.error('Failed to load upgrade releases', error)
+  } catch {
     toastStore.error(t('app.settings.upgrade.loadFailed'))
   } finally {
     upgradeLoading.value = false
@@ -419,8 +414,7 @@ const uploadUpgradeRelease = async () => {
     if (fileInputRef.value) {
       fileInputRef.value.value = ''
     }
-  } catch (error) {
-    console.error('Failed to upload upgrade release', error)
+  } catch {
     toastStore.error(t('app.settings.upgrade.uploadFailed'))
   } finally {
     upgradeUploading.value = false
@@ -458,8 +452,7 @@ const startClusterUpgrade = async () => {
     )
     toastStore.success(t('app.settings.upgrade.startSuccess'))
     router.push({ path: '/upgrade-progress', query: { planId: startResponse.data.plan.planId } })
-  } catch (error) {
-    console.error('Failed to start upgrade plan', error)
+  } catch {
     toastStore.error(t('app.settings.upgrade.startFailed'))
   } finally {
     upgradeStarting.value = false
@@ -478,8 +471,8 @@ const refreshUpgradePlan = async () => {
     if (response.success && response.data) {
       upgradePlan.value = response.data
     }
-  } catch (error) {
-    console.error('Failed to refresh upgrade plan', error)
+  } catch {
+    // 保留上一次成功获取的升级计划。
   }
 }
 
@@ -518,8 +511,7 @@ const checkSuiteCompatibility = async (version: string) => {
       return
     }
     compatibilityReport.value = response.data
-  } catch (error) {
-    console.error('Failed to check suite compatibility', error)
+  } catch {
     toastStore.error(t('app.settings.upgrade.compatibilityCheckFailed'))
   } finally {
     compatibilityCheckingVersion.value = ''
@@ -554,8 +546,7 @@ const deleteReleaseForVersion = async (version: string) => {
     } else {
       toastStore.error(response.message || t('app.settings.upgrade.deleteFailed'))
     }
-  } catch (error) {
-    console.error('Failed to delete release', error)
+  } catch {
     toastStore.error(t('app.settings.upgrade.deleteFailed'))
   } finally {
     upgradeLoading.value = false

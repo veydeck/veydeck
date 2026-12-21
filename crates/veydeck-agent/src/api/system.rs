@@ -493,10 +493,7 @@ pub async fn set_veydeck_url(
     // 如果传入的 veydeck_url 与当前本地配置的 veydeck_url 完全一致，直接跳过重启与更新
     let current_url = crate::config::get().veydeck_url.as_deref().unwrap_or("");
     if current_url.trim_end_matches('/') == trimmed_url {
-        tracing::info!(
-            "veydeckUrl is unchanged ({}). Skipping restart and configuration update.",
-            trimmed_url
-        );
+        tracing::debug!("Controller address unchanged");
         return Ok(ApiResponse::success_with_raw(
             "veydeckUrl is unchanged, no restart needed",
             Some(()),
@@ -519,10 +516,7 @@ pub async fn set_veydeck_url(
 
     // 延迟退出，触发外部进程管理器重启进程
     tokio::spawn(async move {
-        tracing::info!(
-            "veydeckUrl has been updated by control plane to {}. Restarting agent to apply changes...",
-            trimmed_url
-        );
+        tracing::info!("Controller address updated, restarting Agent");
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         std::process::exit(0);
     });

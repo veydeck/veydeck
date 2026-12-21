@@ -55,7 +55,7 @@ where
                 // 如果是普通明文 HTTP，后台处理 301 重定向后关闭连接
                 tokio::spawn(async move {
                     if let Err(e) = handle_http_redirect(stream).await {
-                        tracing::error!("Failed to redirect HTTP connection: {:?}", e);
+                        tracing::warn!(error = %e, "HTTP redirect failed");
                     }
                 });
                 // 返回一个虚拟流让 axum 侧静默处理（触发 EOF 优雅退出）

@@ -296,7 +296,6 @@ export const useWindowManagerStore = defineStore('windowManager', () => {
         availableAppsState[appId] = config
       }
       if (!config) {
-        console.warn(`App component config not found: ${item.appId}`)
         return
       }
       // 后端应用目录只覆盖展示元数据；节点范围与切换策略始终以本地内置注册表为准。
@@ -582,8 +581,8 @@ export const useWindowManagerStore = defineStore('windowManager', () => {
       if (response.success && response.data) {
         applyAppCatalog(response.data)
       }
-    } catch (error) {
-      console.warn('Failed to load app catalog', error)
+    } catch {
+      // 沿用已有的应用目录。
     }
   }
 
@@ -710,8 +709,7 @@ export const useWindowManagerStore = defineStore('windowManager', () => {
         await applyDesktopShortcuts(generateDefaultLayout(defaultIds))
         await persistDesktopShortcuts()
       }
-    } catch (error) {
-      console.warn('Failed to load desktop shortcuts', error)
+    } catch {
       if (desktopShortcuts.value.length === 0) {
         const defaultIds = defaultDesktopApps.filter((appId) => appId in availableAppsState)
         await applyDesktopShortcuts(generateDefaultLayout(defaultIds))
@@ -748,8 +746,8 @@ export const useWindowManagerStore = defineStore('windowManager', () => {
         nodeId: nodeStore.currentNodeId || 'local',
         apps: buildDesktopItemsPayload(),
       })
-    } catch (error) {
-      console.warn('Failed to save desktop shortcuts', error)
+    } catch {
+      // 保留本地桌面布局。
     }
   }
 
@@ -855,7 +853,6 @@ export const useWindowManagerStore = defineStore('windowManager', () => {
     const windowInstance = openWindows.value.find((w) => w.id === instanceId)
     const appConfig = availableAppsState[id]
     if (!appConfig) {
-      console.error(`App config not found for id: ${id}`)
       return
     }
     const title = options?.title ?? resolveAppTitle(appConfig)

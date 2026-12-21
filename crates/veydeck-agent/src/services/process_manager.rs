@@ -23,7 +23,6 @@ use tokio::{
     task,
     time::{self, Duration, MissedTickBehavior},
 };
-use tracing::warn;
 use veydeck_contracts::{
     api::ErrorCode,
     process::{
@@ -204,6 +203,7 @@ pub struct ProcessManagerRuntime {
     process_list_snapshots: Mutex<ProcessListSnapshotCache>,
     network_snapshot: RwLock<Option<NetworkSnapshot>>,
     previous_cpu: RwLock<Option<PreviousCpuSample>>,
+    ownership_health: Mutex<veydeck_api::logging::FailureState>,
     signal_locks: Mutex<HashSet<String>>,
 }
 
@@ -221,6 +221,7 @@ impl ProcessManagerRuntime {
             process_list_snapshots: Mutex::new(ProcessListSnapshotCache::default()),
             network_snapshot: RwLock::new(None),
             previous_cpu: RwLock::new(None),
+            ownership_health: Mutex::default(),
             signal_locks: Mutex::new(HashSet::new()),
         }
     }
@@ -232,29 +233,38 @@ impl ProcessManagerRuntime {
         tokio::spawn(async move {
             let mut ticker = time::interval(PROCESS_SAMPLE_INTERVAL);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut refresh_process_snapshot_state = veydeck_api::logging::FailureState::default();
             loop {
                 ticker.tick().await;
-                if let Err(error) = runtime.refresh_process_snapshot(&process_state).await {
-                    warn!(error = %error, "Process sampler refresh failed");
-                }
+                veydeck_api::observe_job!(
+                    refresh_process_snapshot_state,
+                    runtime.refresh_process_snapshot(&process_state).await,
+                    "Process sampling failed",
+                    "Process sampling restored"
+                );
             }
         });
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             let mut ticker = time::interval(NETWORK_SAMPLE_INTERVAL);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut refresh_network_snapshot_state = veydeck_api::logging::FailureState::default();
             loop {
                 ticker.tick().await;
-                if let Err(error) = runtime.refresh_network_snapshot().await {
-                    warn!(error = %error, "Network sampler refresh failed");
-                }
+                veydeck_api::observe_job!(
+                    refresh_network_snapshot_state,
+                    runtime.refresh_network_snapshot().await,
+                    "Network sampling failed",
+                    "Network sampling restored"
+                );
             }
         });
     }
 
     /// 立即刷新一次进程快照，启动阶段用它避免伪装为空数据。
     pub async fn refresh_process_snapshot(&self, state: &AppState) -> Result<(), String> {
-        let (containers, ownership_complete) = container_management_facts(state).await;
+        let (containers, ownership_complete) =
+            container_management_facts(state, &self.ownership_health).await;
         self.refresh_process_snapshot_with_management(containers, ownership_complete)
             .await
     }
@@ -1080,6 +1090,7 @@ fn classify_process_management(
 
 async fn container_management_facts(
     state: &AppState,
+    health: &Mutex<veydeck_api::logging::FailureState>,
 ) -> (HashMap<String, ProcessManagement>, bool) {
     let Some(docker) = state.docker.read().await.clone() else {
         return (HashMap::new(), false);
@@ -1088,14 +1099,23 @@ async fn container_management_facts(
     let containers: Vec<ContainerSummary> = match docker.list_containers(Some(options)).await {
         Ok(containers) => containers,
         Err(error) => {
-            warn!(error = %error, "Container ownership sampling failed");
+            if health.lock().await.failed(&error) {
+                tracing::warn!(error = %error, "Container ownership sampling failed");
+            }
             return (HashMap::new(), false);
         }
     };
     let project_facts = match compose_project_management_facts(&state.metadata_db).await {
-        Ok(facts) => Some(facts),
+        Ok(facts) => {
+            if let Some(downtime) = health.lock().await.recovered() {
+                tracing::info!(%downtime, "Container ownership sampling restored");
+            }
+            Some(facts)
+        }
         Err(error) => {
-            warn!(error = %error, "Compose ownership facts could not be loaded");
+            if health.lock().await.failed(&error) {
+                tracing::warn!(error = %error, "Compose ownership facts could not be loaded");
+            }
             None
         }
     };

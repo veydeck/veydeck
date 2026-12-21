@@ -49,7 +49,7 @@ async fn relay(mut socket: WebSocket, client: NodeRuntimeClient) {
         response.into_websocket().await.ok()
     };
     let Ok(Some(mut upstream)) = timeout(Duration::from_secs(8), connect).await else {
-        tracing::warn!("节点监控连接建立失败");
+        tracing::warn!("Failed to open monitoring stream");
         return;
     };
     let mut last_pong = Instant::now();

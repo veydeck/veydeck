@@ -68,7 +68,6 @@ const levelOptions = [
   { label: 'WARN', value: 'WARN' },
   { label: 'INFO', value: 'INFO' },
   { label: 'DEBUG', value: 'DEBUG' },
-  { label: 'TRACE', value: 'TRACE' },
 ]
 const selectedFile = computed(() => files.value.find((file) => file.fileId === form.fileId))
 const availabilityText = computed(() => t(`app.runtimeLog.availability.${availability.value}`))
@@ -83,12 +82,6 @@ function formatBytes(value: number) {
     index += 1
   }
   return `${size.toFixed(size >= 10 ? 0 : 1)} ${units[index]}`
-}
-function formatTime(value?: string) {
-  if (!value) return ''
-  const date = new Date(value)
-  const pad = (part: number) => String(part).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 function levelTag(level?: string) {
   const value = level?.toUpperCase()
@@ -361,7 +354,7 @@ onBeforeUnmount(() => {
           class="log-line"
           data-slot="log-line"
         >
-          <time>{{ formatTime(line.timestamp) }}</time>
+          <time>{{ line.timestamp }}</time>
           <div class="level-cell" data-slot="log-level">
             <VeyTag :type="levelTag(line.level)">{{
               line.level || t('app.runtimeLog.unparsed')

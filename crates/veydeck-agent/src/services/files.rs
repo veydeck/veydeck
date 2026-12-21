@@ -582,18 +582,16 @@ async fn write_temporary(
     tokio::fs::rename(temporary, target)
         .await
         .map_err(|error| map_io_error(error, "commit file update"))?;
-    let durability = save_durability(
-        sync_directory(target.parent().unwrap_or(Path::new("/"))).await,
-        target,
-    );
+    let durability =
+        save_durability(sync_directory(target.parent().unwrap_or(Path::new("/"))).await);
     Ok((committed_metadata, durability))
 }
 
-fn save_durability(directory_sync: Result<(), ApiError>, target: &Path) -> FileSaveDurability {
+fn save_durability(directory_sync: Result<(), ApiError>) -> FileSaveDurability {
     match directory_sync {
         Ok(()) => FileSaveDurability::Durable,
         Err(error) => {
-            tracing::warn!(%error, path = %target.display(), "file saved but parent directory sync failed");
+            tracing::warn!(%error, "File saved but parent directory sync failed");
             FileSaveDurability::Uncertain
         }
     }
@@ -684,7 +682,7 @@ fn metadata_preservation_error(error: io::Error, operation: &'static str) -> Api
             "target filesystem denied metadata preservation",
         );
     }
-    tracing::warn!(%error, operation, "file metadata preservation failed");
+    tracing::warn!(%error, operation, "File metadata preservation failed");
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::FileMetadataPreservationFailed,
@@ -979,7 +977,7 @@ pub fn map_io_error(error: io::Error, operation: &'static str) -> ApiError {
             "target filesystem has insufficient storage",
         ),
         _ => {
-            tracing::error!(%error, operation, "file operation failed");
+            tracing::warn!(%error, operation, "File operation failed");
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::FileOperationFailed,
@@ -1533,10 +1531,8 @@ mod tests {
 
     #[test]
     fn post_commit_directory_sync_failure_is_a_warning() {
-        let durability = save_durability(
-            Err(ApiError::internal("injected directory sync failure")),
-            Path::new("/tmp/document.txt"),
-        );
+        let durability =
+            save_durability(Err(ApiError::internal("injected directory sync failure")));
         assert_eq!(durability, FileSaveDurability::Uncertain);
     }
 

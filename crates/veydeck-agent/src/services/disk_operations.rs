@@ -247,7 +247,7 @@ async fn recover_managed_volumes(state: &AppState) -> ApiResult<()> {
     let inventory = disk_inventory::inventory(&state.metadata_db).await?;
     for block in blocks {
         let Some(mount_name) = mount_name_from_path(&block.mount_path) else {
-            tracing::warn!(mount_path = %block.mount_path, "ignored managed fstab block outside mount root");
+            tracing::warn!("Ignored managed mount outside the mount root");
             continue;
         };
         let mut recovered = None;
@@ -269,7 +269,10 @@ async fn recover_managed_volumes(state: &AppState) -> ApiResult<()> {
             }
         }
         let Some((disk_id, fingerprint, partition_id, mounted)) = recovered else {
-            tracing::warn!(volume_id = %block.volume_id, "managed fstab volume is not present in disk inventory");
+            tracing::warn!(
+                volume_id = %block.volume_id,
+                "Managed fstab volume is not present in disk inventory"
+            );
             continue;
         };
         let timestamp = now();
@@ -360,7 +363,7 @@ async fn run(state: Arc<AppState>, operation_id: String) {
         )
         .await
         {
-            tracing::error!(%operation_id, ?error, "failed to persist disk operation failure");
+            tracing::error!(%operation_id, ?error, "Failed to persist disk operation failure");
         }
     }
 }

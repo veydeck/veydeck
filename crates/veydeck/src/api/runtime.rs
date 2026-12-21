@@ -577,9 +577,9 @@ pub async fn enroll(
                     crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id).await
                 {
                     tracing::error!(
-                        "Failed to reconcile scheduled tasks for agent {}: {}",
-                        agent_id,
-                        err
+                        node_id = %agent_id,
+                        error = %err,
+                        "Failed to reconcile scheduled tasks"
                     );
                 }
             });
@@ -661,9 +661,9 @@ pub async fn register(
                     crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id).await
                 {
                     tracing::error!(
-                        "Failed to reconcile scheduled tasks for agent {}: {}",
-                        agent_id,
-                        err
+                        node_id = %agent_id,
+                        error = %err,
+                        "Failed to reconcile scheduled tasks"
                     );
                 }
             });

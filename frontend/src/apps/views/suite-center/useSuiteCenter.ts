@@ -148,9 +148,8 @@ export function useSuiteCenter() {
       catalog.value = response.data.catalog
       instances.value = normalizeInstances(response.data.instances)
       phase.value = catalog.value.length > 0 ? 'ready' : 'empty'
-    } catch (error) {
+    } catch {
       if (sequence !== requestSequence.value || targetNodeId !== currentNodeId.value) return
-      console.error('Failed to load suites', error)
       if (showLoading || catalog.value.length === 0) {
         loadError.value = t('app.suiteCenter.messages.loadFailed')
         phase.value = 'error'
@@ -187,8 +186,8 @@ export function useSuiteCenter() {
         registerTask(task)
         startInstallPolling(task.taskId)
       }
-    } catch (error) {
-      console.error('Failed to restore suite install tasks', error)
+    } catch {
+      // 恢复失败时仍允许用户浏览套件列表。
     }
   }
 
@@ -242,9 +241,8 @@ export function useSuiteCenter() {
       } else {
         schedulePoll(taskId, 1000, 0)
       }
-    } catch (error) {
+    } catch {
       const nextFailures = failures + 1
-      console.error('Failed to fetch suite install progress', error)
       if (nextFailures >= 3) {
         pollingErrors.value = {
           ...pollingErrors.value,
@@ -301,8 +299,7 @@ export function useSuiteCenter() {
       registerTask(response.data)
       startInstallPolling(response.data.taskId)
       return true
-    } catch (error) {
-      console.error('Failed to install suite', error)
+    } catch {
       toastStore.error(t('app.suiteCenter.messages.installFailed'))
       setOperating(suite.suiteId, nodeId, false)
       return false
@@ -321,8 +318,7 @@ export function useSuiteCenter() {
       tasksById.value = { ...tasksById.value, [taskId]: response.data }
       if (response.data.isFinished) await finishTask(response.data)
       return true
-    } catch (error) {
-      console.error('Failed to cancel suite install', error)
+    } catch {
       toastStore.error(t('app.suiteCenter.messages.cancelInstallFailed'))
       return false
     }
@@ -341,8 +337,7 @@ export function useSuiteCenter() {
       toastStore.success(t('app.suiteCenter.messages.importSuccess'))
       await refreshSuites()
       return validation
-    } catch (error) {
-      console.error('Failed to import suite', error)
+    } catch {
       toastStore.error(t('app.suiteCenter.messages.importFailed'))
       return { valid: false } as SuitePackageValidation
     } finally {
@@ -400,9 +395,8 @@ export function useSuiteCenter() {
       await refreshSuites({ showLoading: false })
       await windowStore.refreshDesktopState()
       return true
-    } catch (error) {
+    } catch {
       restorePreviousStatus()
-      console.error(`Failed to ${action} suite instance`, error)
       toastStore.error(t(`app.suiteCenter.messages.${action}Failed`))
       return false
     } finally {
@@ -428,8 +422,7 @@ export function useSuiteCenter() {
       toastStore.success(t('app.suiteCenter.messages.deleteSuccess'))
       await refreshSuites()
       return true
-    } catch (error) {
-      console.error('Failed to delete suite package', error)
+    } catch {
       toastStore.error(t('app.suiteCenter.messages.deleteFailed'))
       return false
     } finally {

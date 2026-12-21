@@ -13,7 +13,6 @@ use serde::Deserialize;
 use sqlx::{FromRow, QueryBuilder, Sqlite};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tracing::info;
 
 /// 资源趋势批量查询允许的最大容器数。
 const MAX_HISTORY_CONTAINER_IDS: usize = 7;
@@ -89,10 +88,6 @@ pub async fn container_summary(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    info!(
-        "Requesting container resource usage summary (cache): {}",
-        id
-    );
     let row = sqlx::query_as::<_, ContainerRow>(
         r#"
         SELECT
@@ -171,7 +166,6 @@ pub async fn container_histories(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<docker::ContainerStatsHistoryQuery>,
 ) -> ApiResult<Response> {
-    info!("Requesting batch container resource usage history (cache)");
     let ids = normalize_stats_ids(payload.ids, MAX_HISTORY_CONTAINER_IDS)?;
     let hours = clamp_hours(payload.hours);
     let cutoff = Utc::now().timestamp() - hours * 3600;
@@ -219,10 +213,6 @@ pub async fn container_summaries(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<docker::ContainerStatsBatchRequest>,
 ) -> ApiResult<Response> {
-    info!(
-        "Requesting batch container resource usage summary (cache): {} ids",
-        payload.ids.len()
-    );
     let ids = normalize_stats_ids(payload.ids, 50)?;
     let mut summaries: HashMap<String, docker::ContainerResourceUsageSummary> = HashMap::new();
     let rows = query_latest_rows(&state, &ids).await?;

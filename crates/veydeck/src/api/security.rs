@@ -233,7 +233,7 @@ async fn audit_security_change<T>(
         .as_deref()
         .and_then(|value| value.parse::<IpAddr>().ok())
     else {
-        tracing::error!(event_code, "security audit is missing a trusted client IP");
+        tracing::error!(event_code, "Security audit is missing a trusted client IP");
         return;
     };
     if let Some(values) = metadata.as_object_mut() {
@@ -267,7 +267,7 @@ async fn audit_security_change<T>(
         })
         .metadata(metadata);
     if let Err(error) = logging::persist_event(builder, &state.metadata_db).await {
-        tracing::error!(event_code, %error, "security audit could not be persisted");
+        tracing::error!(event_code, %error, "Security audit could not be persisted");
     }
 }
 

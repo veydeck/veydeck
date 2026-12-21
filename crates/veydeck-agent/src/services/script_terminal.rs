@@ -264,6 +264,7 @@ async fn driver(
         ),
         _ => (None, None),
     };
+    let mut persistence = veydeck_api::logging::FailureState::default();
     loop {
         match script_runs::finish(
             &state.metadata_db,
@@ -275,9 +276,20 @@ async fn driver(
         )
         .await
         {
-            Ok(()) => break,
+            Ok(()) => {
+                if let Some(downtime) = persistence.recovered() {
+                    tracing::info!(%run_id, %downtime, "Script terminal result saved after retry");
+                }
+                break;
+            }
             Err(error) => {
-                tracing::warn!(%run_id, %error, "persisting script terminal result will retry");
+                if persistence.failed(&error) {
+                    tracing::warn!(
+                        %run_id,
+                        %error,
+                        "Failed to save script terminal result, retry pending"
+                    );
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }

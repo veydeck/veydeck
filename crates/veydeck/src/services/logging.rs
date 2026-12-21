@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, Transaction};
 use tokio::sync::broadcast;
-use tracing::{error, warn};
 use veydeck_contracts::logging::{
     AgentOperationEvent, OperationActor, OperationActorKind, OperationEventLabel, OperationImpact,
     OperationItemStatus, OperationLogCapabilities, OperationLogDetail, OperationLogItem,
@@ -67,11 +66,15 @@ pub fn init_operation_log_writer(pool: DbPool) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut delivery = veydeck_api::logging::FailureState::default();
         loop {
             interval.tick().await;
-            if let Err(err) = deliver_outbox_batch(&pool).await {
-                error!(error = %err, "Operation audit outbox delivery failed");
-            }
+            veydeck_api::observe_job!(
+                delivery,
+                deliver_outbox_batch(&pool).await,
+                "Operation audit delivery paused",
+                "Operation audit delivery resumed"
+            );
         }
     });
     tokio::spawn(async move {
@@ -304,7 +307,7 @@ impl OperationEventBuilder {
 /// 将审计事件提交到持久化发件箱；写入失败保留运行日志告警。
 fn enqueue_event(event: StoredOperationEvent) {
     let Some(pool) = OUTBOX_POOL.get().cloned() else {
-        warn!("Operation audit outbox is not initialized; event was not persisted");
+        tracing::warn!("Operation audit outbox is not initialized; event was not persisted");
         return;
     };
     spawn_outbox_persist(pool, event);
@@ -314,7 +317,11 @@ fn enqueue_event(event: StoredOperationEvent) {
 fn spawn_outbox_persist(pool: DbPool, event: StoredOperationEvent) {
     tokio::spawn(async move {
         if let Err(error) = persist_outbox_event(&pool, &event).await {
-            error!(event_id = %event.event_id, %error, "Operation audit event could not be persisted");
+            tracing::error!(
+                event_id = %event.event_id,
+                %error,
+                "Operation audit event could not be persisted"
+            );
         }
     });
 }
@@ -775,12 +782,12 @@ pub fn spawn_retention_worker(pool: DbPool) {
                     Ok(1_000) => continue,
                     Ok(_) => {
                         if let Err(error) = reclaim_unused_pages(&pool).await {
-                            error!(%error, "Operation log incremental vacuum failed");
+                            tracing::warn!(%error, "Operation log incremental vacuum failed");
                         }
                         break;
                     }
                     Err(error) => {
-                        error!(%error, "Operation log retention cleanup failed");
+                        tracing::warn!(%error, "Operation log retention cleanup failed");
                         break;
                     }
                 }
@@ -1039,7 +1046,11 @@ async fn project_notification(
     };
     let recipients = notification_recipients(transaction, event, registration.recipients).await?;
     if recipients.is_empty() {
-        warn!(event_id = %event.event_id, event_code = %event.event_code, "Notification event has no trusted recipient");
+        tracing::warn!(
+            event_id = %event.event_id,
+            event_code = %event.event_code,
+            "Notification event has no trusted recipient"
+        );
         return Ok(Vec::new());
     }
     let parameters =
@@ -1983,7 +1994,7 @@ async fn query_display_name(pool: &DbPool, sql: &'static str, id: &str) -> Optio
     {
         Ok(value) => value.and_then(|value| non_empty(&value, 256)),
         Err(error) => {
-            warn!(%error, "Operation audit target name resolution failed");
+            tracing::warn!(%error, "Operation audit target name resolution failed");
             None
         }
     }
