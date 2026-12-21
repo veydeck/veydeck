@@ -1,4 +1,4 @@
-//! 证书工具：CA 证书与客户端证书签发。
+//! 证书工具：CA 证书与服务端证书签发。
 
 use rcgen::{
     Certificate, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -29,22 +29,8 @@ fn ca_cert_and_key() -> Result<(Certificate, KeyPair), rcgen::Error> {
     Ok((ca_cert, ca_key))
 }
 
-/// 使用内置 CA 签发客户端证书。
-pub fn issue_client_cert(common_name: &str) -> Result<IssuedCert, rcgen::Error> {
-    issue_leaf_cert(common_name, &[], true, false)
-}
-
-/// 使用内置 CA 签发服务端证书，并支持 SAN 列表。
+/// 为主控和套件 HTTPS 入口签发包含 SAN 的服务端证书。
 pub fn issue_server_cert(common_name: &str, sans: &[String]) -> Result<IssuedCert, rcgen::Error> {
-    issue_leaf_cert(common_name, sans, false, true)
-}
-
-fn issue_leaf_cert(
-    common_name: &str,
-    sans: &[String],
-    client_auth: bool,
-    server_auth: bool,
-) -> Result<IssuedCert, rcgen::Error> {
     let (ca_cert, ca_key) = ca_cert_and_key()?;
     let mut params = CertificateParams::new(sans.to_vec())?;
 
@@ -56,17 +42,9 @@ fn issue_leaf_cert(
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
     ];
-    if client_auth {
-        params
-            .extended_key_usages
-            .push(ExtendedKeyUsagePurpose::ClientAuth);
-    }
-    if server_auth {
-        params
-            .extended_key_usages
-            .push(ExtendedKeyUsagePurpose::ServerAuth);
-    }
-
+    params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
     let leaf_key = KeyPair::generate()?;
     let cert = params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
     let cert_pem = cert.pem().into_bytes();

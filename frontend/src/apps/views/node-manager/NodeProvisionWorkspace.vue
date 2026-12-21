@@ -28,7 +28,6 @@ export interface NodeCreateFormModel {
   privateKeyPassphrase: string
   tags: string
   installDir: string
-  servicePort: string
   veydeckUrl: string
 }
 
@@ -157,13 +156,6 @@ const precheckItems = computed<PrecheckItem[]>(() => {
       status: props.precheckResult.docker.status,
       message: props.precheckResult.docker.message,
       slot: 'docker',
-    },
-    {
-      key: 'port',
-      label: t('app.nodes.precheck.indicators.port'),
-      status: props.precheckResult.port.status,
-      message: props.precheckResult.port.message,
-      slot: 'port',
     },
   ]
 })
@@ -321,9 +313,6 @@ function precheckStatusText(status: PrecheckItemStatus) {
                 v-model="form.installDir"
                 :placeholder="t('app.nodes.create.installDirPlaceholder')"
               />
-            </VeyFormItem>
-            <VeyFormItem :label="t('app.nodes.create.servicePort')">
-              <VeyInput v-model="form.servicePort" />
             </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.veydeckUrl')" class="grid-col-2">
               <VeyInput

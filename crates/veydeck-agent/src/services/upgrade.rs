@@ -50,6 +50,9 @@ pub struct AgentUpgradeState {
     pub target_id: Option<String>,
     pub target_version: Option<String>,
     pub status: String,
+    /// 签名包内映像和升级前映像的预期摘要，供替换及重启后核对。
+    pub target_binary_sha256: Option<String>,
+    pub backup_binary_sha256: Option<String>,
     pub staged_binary: Option<String>,
     pub backup_binary: Option<String>,
     pub error_detail: Option<String>,
@@ -79,10 +82,27 @@ pub async fn status() -> ApiResult<AgentUpgradeStatus> {
     let hash = read_running_binary_sha256().await?;
     let mut state = load_state().await.unwrap_or_else(|_| default_idle_state());
     state.current_version = env!("CARGO_PKG_VERSION").to_string();
+    reconcile_running_image(&mut state, &hash);
     Ok(AgentUpgradeStatus {
         state,
         current_binary_sha256: hash,
     })
+}
+
+/// 仅当当前进程与预期映像一致时报告完成，避免旧进程提前确认或查询覆盖新任务。
+fn reconcile_running_image(state: &mut AgentUpgradeState, hash: &str) {
+    match state.status.as_str() {
+        "restart_scheduled"
+            if state.target_binary_sha256.as_deref() == Some(hash)
+                && state.target_version.as_ref() == Some(&state.current_version) =>
+        {
+            state.status = "applied".into()
+        }
+        "rollback_restart_scheduled" if state.backup_binary_sha256.as_deref() == Some(hash) => {
+            state.status = "rolled_back".into()
+        }
+        _ => {}
+    }
 }
 
 /// 下载并校验目标二进制，暂存到运行目录。
@@ -101,6 +121,8 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
         target_id: Some(payload.target_id.clone()),
         target_version: Some(payload.target_version.clone()),
         status: "downloading:0%".to_string(),
+        target_binary_sha256: None,
+        backup_binary_sha256: None,
         staged_binary: None,
         backup_binary: None,
         error_detail: None,
@@ -108,16 +130,18 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
     };
     save_state(&current_state).await?;
 
-    let client = veydeck_security::client::build_mtls_client_with_timeouts(
-        "veydeck-agent",
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_secs(300),
-    )
-    .map_err(|err| {
-        AgentError::Internal(format!(
-            "failed to build upgrade asset download client: {err}"
-        ))
-    });
+    let client = veydeck_security::client::tls_client_builder()
+        .and_then(|builder| {
+            Ok(builder
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?)
+        })
+        .map_err(|err| {
+            AgentError::Internal(format!(
+                "failed to build upgrade asset download client: {err}"
+            ))
+        });
     let client = match client {
         Ok(client) => client,
         Err(err) => {
@@ -321,6 +345,8 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
         return Err(err.into());
     }
 
+    current_state.target_binary_sha256 = Some(compute_sha256_hex(&binary));
+    current_state.backup_binary_sha256 = Some(running_hash);
     current_state.status = "prepared".to_string();
     current_state.staged_binary = Some(staged_binary.to_string_lossy().into_owned());
     current_state.updated_at = chrono::Utc::now().to_rfc3339();
@@ -357,9 +383,10 @@ pub async fn apply(payload: UpgradeApplyRequest) -> ApiResult<AgentUpgradeState>
     tokio::fs::copy(&current, &backup)
         .await
         .map_err(AgentError::from)?;
-    tokio::fs::rename(&staged, &current)
+    replace_executable(&staged, &current, state.target_binary_sha256.as_deref())
         .await
         .map_err(AgentError::from)?;
+    let _ = tokio::fs::remove_file(&staged).await;
 
     state.status = if should_restart_after_replace(&current) {
         schedule_agent_restart();
@@ -383,13 +410,13 @@ pub async fn rollback(payload: UpgradeRollbackRequest) -> ApiResult<AgentUpgrade
         .backup_binary
         .as_deref()
         .map(PathBuf::from)
-        .unwrap_or_else(|| upgrade_work_dir().join(BACKUP_BINARY_NAME));
+        .ok_or_else(|| AgentError::BadRequest("no backup for this upgrade target".to_string()))?;
     if !backup.is_file() {
         return Err(AgentError::BadRequest("backup binary is missing".to_string()).into());
     }
     let current = std::env::current_exe()
         .map_err(|err| AgentError::Internal(format!("failed to resolve current binary: {err}")))?;
-    tokio::fs::copy(&backup, &current)
+    replace_executable(&backup, &current, state.backup_binary_sha256.as_deref())
         .await
         .map_err(AgentError::from)?;
 
@@ -403,6 +430,40 @@ pub async fn rollback(payload: UpgradeRollbackRequest) -> ApiResult<AgentUpgrade
     state.updated_at = chrono::Utc::now().to_rfc3339();
     save_state(&state).await?;
     Ok(state)
+}
+
+/// 在正在执行的文件旁创建独立副本，避免覆盖运行映像或跨挂载点重命名。
+async fn replace_executable(
+    source: &Path,
+    current: &Path,
+    expected: Option<&str>,
+) -> std::io::Result<()> {
+    let next = current.with_file_name(format!(".veydeck-agent-{}", uuid::Uuid::new_v4()));
+    let mut input = tokio::fs::File::open(source).await?;
+    let mut output = tokio::fs::File::create_new(&next).await?;
+    let result = async {
+        tokio::io::copy(&mut input, &mut output).await?;
+        output
+            .set_permissions(input.metadata().await?.permissions())
+            .await?;
+        output.sync_all().await?;
+        drop(output);
+        let path = next.clone();
+        let hash = tokio::task::spawn_blocking(move || veydeck_upgrade::compute_file_sha256(&path))
+            .await??;
+        if expected != Some(hash.as_str()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Agent replacement digest mismatch",
+            ));
+        }
+        tokio::fs::rename(&next, current).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(next).await;
+    }
+    result
 }
 
 fn validate_prepare_payload(payload: &UpgradePrepareRequest) -> Result<(), AgentError> {
@@ -484,6 +545,8 @@ fn default_idle_state() -> AgentUpgradeState {
         target_id: None,
         target_version: None,
         status: "idle".to_string(),
+        target_binary_sha256: None,
+        backup_binary_sha256: None,
         staged_binary: None,
         backup_binary: None,
         error_detail: None,
@@ -535,6 +598,48 @@ fn schedule_agent_restart() {
 mod tests {
     use super::*;
 
+    /// Linux 不允许直接写运行中的映像，替换时旧进程应继续运行，备份仍可复用。
+    #[tokio::test]
+    async fn rollback_replaces_running_executable_without_overwriting_it() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let current = dir.join("agent");
+        let backup = dir.join("backup");
+        std::fs::copy("/bin/sleep", &current).unwrap();
+        std::fs::copy("/bin/true", &backup).unwrap();
+        let mut child = std::process::Command::new(&current)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let hash = veydeck_upgrade::compute_file_sha256(&backup).unwrap();
+        assert!(
+            replace_executable(&backup, &current, Some("wrong"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&current).unwrap(),
+            std::fs::read("/bin/sleep").unwrap()
+        );
+        replace_executable(&backup, &current, Some(&hash))
+            .await
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            std::fs::read(&current).unwrap(),
+            std::fs::read(&backup).unwrap()
+        );
+        assert!(
+            std::process::Command::new(current)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// 升级状态必须报告实际运行进程的版本与摘要，供主控统一决定是否跳过。
     #[tokio::test]
     async fn status_reports_running_executable_fingerprint() {
@@ -562,6 +667,25 @@ mod tests {
             &hash
         ));
         assert!(!prepared_binary_is_current("0.0.1", binary, &hash));
+    }
+
+    /// 重启前仍显示等待状态，不能仅由计划版本推断进程已完成替换。
+    #[test]
+    fn completion_requires_the_expected_running_image() {
+        let mut state = default_idle_state();
+        state.target_version = Some(state.current_version.clone());
+        state.target_binary_sha256 = Some("new".into());
+        state.backup_binary_sha256 = Some("old".into());
+        state.status = "restart_scheduled".into();
+        reconcile_running_image(&mut state, "old");
+        assert_eq!(state.status, "restart_scheduled");
+        reconcile_running_image(&mut state, "new");
+        assert_eq!(state.status, "applied");
+        state.status = "rollback_restart_scheduled".into();
+        reconcile_running_image(&mut state, "new");
+        assert_eq!(state.status, "rollback_restart_scheduled");
+        reconcile_running_image(&mut state, "old");
+        assert_eq!(state.status, "rolled_back");
     }
 
     /// 升级工作状态独立于当前进程指纹，应用后可由新进程继续读取。

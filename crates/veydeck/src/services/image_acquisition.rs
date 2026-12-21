@@ -780,14 +780,12 @@ async fn transfer_controller_image(
         .file_name("image.tar")
         .mime_str("application/x-tar")?;
     let request = client
-        .client
-        .post(client.build_uri(AGENT_LOAD_PATH))
+        .multipart_post(AGENT_LOAD_PATH)
         .header("x-veydeck-image-ref", image_ref)
         .multipart(reqwest::multipart::Form::new().part("file", part))
         .timeout(Duration::from_secs(600));
     let response = client
-        .with_system_operation_context(request, AGENT_OPERATION_SOURCE, trace_id)
-        .send()
+        .execute(client.with_system_operation_context(request, AGENT_OPERATION_SOURCE, trace_id))
         .await?;
     if response.status().is_success() {
         Ok(())

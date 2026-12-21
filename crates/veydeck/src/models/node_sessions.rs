@@ -9,14 +9,14 @@ use sqlx::FromRow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentCommandTransport {
     Uds,
-    Https,
+    Reverse,
 }
 
 impl AgentCommandTransport {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Uds => "uds",
-            Self::Https => "https",
+            Self::Reverse => "reverse",
         }
     }
 }
@@ -45,9 +45,6 @@ pub struct NodeSessionRecord {
     pub node_id: String,
     pub agent_id: String,
     pub lease_id: String,
-    pub advertise_addr: Option<String>,
-    pub listen_addr: Option<String>,
-    pub listen_port: Option<i64>,
     pub server_name: Option<String>,
     pub registered_at: String,
     pub lease_expires_at: String,
@@ -70,9 +67,6 @@ pub async fn insert_node_session(pool: &DbPool, record: &NodeSessionRecord) -> s
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -82,16 +76,13 @@ pub async fn insert_node_session(pool: &DbPool, record: &NodeSessionRecord) -> s
             status,
             close_reason,
             closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&record.session_id)
     .bind(&record.node_id)
     .bind(&record.agent_id)
     .bind(&record.lease_id)
-    .bind(&record.advertise_addr)
-    .bind(&record.listen_addr)
-    .bind(record.listen_port)
     .bind(&record.server_name)
     .bind(&record.registered_at)
     .bind(&record.lease_expires_at)
@@ -119,9 +110,6 @@ pub async fn get_active_session_by_node_id(
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -156,9 +144,6 @@ pub async fn get_latest_session_by_node_id(
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -194,9 +179,6 @@ pub async fn list_sessions_by_node_id(
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -232,9 +214,6 @@ pub async fn get_active_session_by_agent_id(
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -255,24 +234,6 @@ pub async fn get_active_session_by_agent_id(
     .bind(agent_id)
     .fetch_optional(pool)
     .await
-}
-
-/// 通过节点或运行时身份解析活跃会话的 TLS 端点。
-pub async fn resolve_active_session_endpoint(
-    pool: &DbPool,
-    target: &str,
-) -> sqlx::Result<Option<String>> {
-    let by_agent = get_active_session_by_agent_id(pool, target).await?;
-    let session = match by_agent {
-        Some(session) => Some(session),
-        None => get_active_session_by_node_id(pool, target).await?,
-    };
-    Ok(
-        session.and_then(|record| match (record.advertise_addr, record.listen_port) {
-            (Some(addr), Some(port)) => Some(format!("https://{}:{}", addr, port)),
-            _ => None,
-        }),
-    )
 }
 
 /// 保存会话命令端点和加密凭据。
@@ -328,7 +289,7 @@ pub async fn resolve_active_command_access(
     };
     let transport = match transport.as_str() {
         "uds" => AgentCommandTransport::Uds,
-        "https" => AgentCommandTransport::Https,
+        "reverse" => AgentCommandTransport::Reverse,
         other => anyhow::bail!("invalid Agent command transport: {other}"),
     };
     let credential = crate::crypto::decrypt_bytes(&ciphertext)
@@ -353,9 +314,6 @@ pub async fn get_session_by_id(
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,
@@ -387,9 +345,6 @@ pub async fn list_expired_active_sessions(pool: &DbPool) -> sqlx::Result<Vec<Nod
             node_id,
             agent_id,
             lease_id,
-            advertise_addr,
-            listen_addr,
-            listen_port,
             server_name,
             registered_at,
             lease_expires_at,

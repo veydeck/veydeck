@@ -20,7 +20,6 @@ pub struct NodeProvisioningRecord {
     pub ssh_private_key_passphrase_ciphertext: Option<String>,
     pub install_dir: String,
     pub systemd_service_name: String,
-    pub expected_listen_port: Option<i64>,
     pub veydeck_url: Option<String>,
     pub revision: i64,
     pub validated_revision: Option<i64>,
@@ -53,7 +52,6 @@ pub async fn upsert_node_provisioning(
             ssh_private_key_passphrase_ciphertext,
             install_dir,
             systemd_service_name,
-            expected_listen_port,
             veydeck_url,
             revision,
             validated_revision,
@@ -62,7 +60,7 @@ pub async fn upsert_node_provisioning(
             last_deploy_result_status,
             last_deploy_error_summary,
             last_deploy_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
             deploy_method = excluded.deploy_method,
             ssh_addr = excluded.ssh_addr,
@@ -74,7 +72,6 @@ pub async fn upsert_node_provisioning(
             ssh_private_key_passphrase_ciphertext = excluded.ssh_private_key_passphrase_ciphertext,
             install_dir = excluded.install_dir,
             systemd_service_name = excluded.systemd_service_name,
-            expected_listen_port = excluded.expected_listen_port,
             veydeck_url = excluded.veydeck_url,
             revision = excluded.revision,
             validated_revision = excluded.validated_revision,
@@ -97,7 +94,6 @@ pub async fn upsert_node_provisioning(
     .bind(&record.ssh_private_key_passphrase_ciphertext)
     .bind(&record.install_dir)
     .bind(&record.systemd_service_name)
-    .bind(record.expected_listen_port)
     .bind(&record.veydeck_url)
     .bind(record.revision)
     .bind(record.validated_revision)
@@ -132,7 +128,6 @@ pub async fn get_node_provisioning_by_node_id(
             ssh_private_key_passphrase_ciphertext,
             install_dir,
             systemd_service_name,
-            expected_listen_port,
             veydeck_url,
             revision,
             validated_revision,
@@ -170,7 +165,6 @@ pub async fn list_node_provisioning(pool: &DbPool) -> sqlx::Result<Vec<NodeProvi
             ssh_private_key_passphrase_ciphertext,
             install_dir,
             systemd_service_name,
-            expected_listen_port,
             veydeck_url,
             revision,
             validated_revision,

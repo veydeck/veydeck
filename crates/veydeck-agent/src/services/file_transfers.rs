@@ -349,7 +349,7 @@ pub async fn get(pool: &DbPool, transfer_id: &str) -> ApiResult<FileTransfer> {
 pub async fn active(pool: &DbPool) -> ApiResult<Vec<FileTransfer>> {
     expire_all(pool).await?;
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM file_transfers WHERE status IN ('created', 'receiving', 'ready', 'streaming') ORDER BY created_at",
+        "SELECT id FROM file_transfers WHERE status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted') ORDER BY created_at",
     ).fetch_all(pool).await?;
     let mut transfers = Vec::with_capacity(ids.len());
     for id in ids {
@@ -379,9 +379,15 @@ pub async fn cancel(pool: &DbPool, transfer_id: &str) -> ApiResult<FileTransfer>
 }
 
 /// 校验下载源 revision 并返回路径和长度。
-pub async fn download_source(pool: &DbPool, transfer_id: &str) -> ApiResult<(PathBuf, u64, u64)> {
+pub async fn download_source(
+    pool: &DbPool,
+    transfer_id: &str,
+    resume: bool,
+) -> ApiResult<(PathBuf, u64, u64)> {
     let transfer = get(pool, transfer_id).await?;
-    ensure_active(&transfer)?;
+    if !(resume && transfer.status == FileTransferStatus::Completed) {
+        ensure_active(&transfer)?;
+    }
     if transfer.direction != FileTransferDirection::Download {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -409,32 +415,40 @@ pub async fn download_source(pool: &DbPool, transfer_id: &str) -> ApiResult<(Pat
             "download source changed",
         ));
     }
-    sqlx::query(
-        "UPDATE file_transfers SET status = 'streaming', updated_at = unixepoch() WHERE id = ?1",
-    )
-    .bind(transfer_id)
-    .execute(pool)
-    .await?;
     Ok((path, metadata.len(), transfer.transferred_bytes))
+}
+
+/// 只在合法 Range 且文件已打开后启动新一代流，隔离旧请求的异步清理。
+pub async fn begin_download(pool: &DbPool, id: &str, resume: bool) -> ApiResult<i64> {
+    sqlx::query_scalar("UPDATE file_transfers SET status='streaming',download_generation=download_generation+1,updated_at=unixepoch()
+ WHERE id=? AND direction='download' AND expires_at>unixepoch()
+ AND (status IN ('ready','created','interrupted','streaming') OR (status='completed' AND ?))
+ RETURNING download_generation").bind(id).bind(resume).fetch_optional(pool).await?.ok_or_else(||ApiError::conflict(ErrorCode::FileOperationConflict,"download no longer available"))
 }
 
 /// 更新下载已发送字节和终态。
 pub async fn record_download_progress(
     pool: &DbPool,
     transfer_id: &str,
+    generation: i64,
     end_offset: u64,
     complete: bool,
-) {
+) -> bool {
     let status = if complete { "completed" } else { "streaming" };
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE file_transfers SET status = ?2, transferred_bytes = MIN(size_bytes, MAX(transferred_bytes, ?3)), \
-         updated_at = unixepoch() WHERE id = ?1",
-    ).bind(transfer_id).bind(status).bind(end_offset as i64).execute(pool).await;
+         updated_at = unixepoch() WHERE id = ?1 AND status='streaming' AND download_generation=?4 AND expires_at>unixepoch()",
+    ).bind(transfer_id).bind(status).bind(end_offset as i64).bind(generation).execute(pool).await.is_ok_and(|r|r.rows_affected()==1)
+}
+
+/// 仅中断仍在传输的下载，避免覆盖主动取消和过期状态。
+pub async fn record_download_interruption(pool: &DbPool, transfer_id: &str, generation: i64) {
+    let _=sqlx::query("UPDATE file_transfers SET status='interrupted', updated_at=unixepoch() WHERE id=? AND status='streaming' AND download_generation=?").bind(transfer_id).bind(generation).execute(pool).await;
 }
 
 /// 将下载流读取失败记录为持久终态，错误摘要使用固定脱敏文案。
-pub async fn record_download_failure(pool: &DbPool, transfer_id: &str) {
-    let _ = mark_failed(pool, transfer_id, "download stream failed").await;
+pub async fn record_download_failure(pool: &DbPool, transfer_id: &str, generation: i64) {
+    let _=sqlx::query("UPDATE file_transfers SET status='failed',error_summary='download stream failed',updated_at=unixepoch() WHERE id=? AND status='streaming' AND download_generation=?").bind(transfer_id).bind(generation).execute(pool).await;
 }
 
 async fn fail_upload_io(
@@ -535,7 +549,7 @@ fn ensure_active(transfer: &FileTransfer) -> ApiResult<()> {
 async fn expire_if_needed(pool: &DbPool, transfer_id: &str) -> ApiResult<()> {
     let row = sqlx::query(
         "SELECT temporary_path FROM file_transfers WHERE id = ?1 AND expires_at <= unixepoch() \
-         AND status IN ('created', 'receiving', 'ready', 'streaming')",
+         AND status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted')",
     )
     .bind(transfer_id)
     .fetch_optional(pool)
@@ -559,13 +573,13 @@ async fn expire_if_needed(pool: &DbPool, transfer_id: &str) -> ApiResult<()> {
 async fn expire_all(pool: &DbPool) -> ApiResult<()> {
     let rows = sqlx::query(
         "SELECT id, temporary_path FROM file_transfers WHERE expires_at <= unixepoch() \
-         AND status IN ('created', 'receiving', 'ready', 'streaming')",
+         AND status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted')",
     )
     .fetch_all(pool)
     .await?;
     sqlx::query(
         "UPDATE file_transfers SET status = 'expired', updated_at = unixepoch() \
-         WHERE expires_at <= unixepoch() AND status IN ('created', 'receiving', 'ready', 'streaming')",
+         WHERE expires_at <= unixepoch() AND status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted')",
     )
     .execute(pool)
     .await?;
@@ -606,6 +620,7 @@ fn status_text(value: FileTransferStatus) -> &'static str {
         FileTransferStatus::Receiving => "receiving",
         FileTransferStatus::Ready => "ready",
         FileTransferStatus::Streaming => "streaming",
+        FileTransferStatus::Interrupted => "interrupted",
         FileTransferStatus::Completed => "completed",
         FileTransferStatus::Failed => "failed",
         FileTransferStatus::Cancelled => "cancelled",
@@ -625,6 +640,7 @@ fn parse_status(value: String) -> ApiResult<FileTransferStatus> {
         "receiving" => Ok(FileTransferStatus::Receiving),
         "ready" => Ok(FileTransferStatus::Ready),
         "streaming" => Ok(FileTransferStatus::Streaming),
+        "interrupted" => Ok(FileTransferStatus::Interrupted),
         "completed" => Ok(FileTransferStatus::Completed),
         "failed" => Ok(FileTransferStatus::Failed),
         "cancelled" => Ok(FileTransferStatus::Cancelled),
@@ -884,8 +900,19 @@ mod tests {
         )
         .await
         .unwrap();
+        let id = &transfer.transfer_id;
+        let first = begin_download(&pool, id, false).await.unwrap();
+        record_download_interruption(&pool, id, first).await;
+        assert_eq!(
+            get(&pool, id).await.unwrap().status,
+            FileTransferStatus::Interrupted
+        );
+        let next = begin_download(&pool, id, true).await.unwrap();
+        record_download_interruption(&pool, id, first).await;
+        assert!(!record_download_progress(&pool, id, first, 3, true).await);
+        assert!(record_download_progress(&pool, id, next, 3, false).await);
         tokio::fs::write(&source, b"changed-content").await.unwrap();
-        let error = download_source(&pool, &transfer.transfer_id)
+        let error = download_source(&pool, &transfer.transfer_id, false)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::FileChanged);

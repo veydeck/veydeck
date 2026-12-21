@@ -35,6 +35,7 @@ const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-veydeck-trace-id"
 const MAX_TEXT_REQUEST_BYTES: usize = files::MAX_TEXT_BYTES as usize * 6 + 64 * 1024;
 
 struct DownloadStreamState {
+    generation: i64,
     file: tokio::fs::File,
     remaining: u64,
     offset: u64,
@@ -49,10 +50,11 @@ impl Drop for DownloadStreamState {
         if self.finished {
             return;
         }
+        let generation = self.generation;
         let pool = self.pool.clone();
         let transfer_id = self.transfer_id.clone();
         tokio::spawn(async move {
-            file_transfers::record_download_failure(&pool, &transfer_id).await;
+            file_transfers::record_download_interruption(&pool, &transfer_id, generation).await;
         });
     }
 }
@@ -339,10 +341,20 @@ async fn download_content(
     Path(transfer_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let resume = headers.contains_key(header::RANGE);
     let (path, size, previously_transferred) =
-        file_transfers::download_source(&state.metadata_db, &transfer_id).await?;
+        file_transfers::download_source(&state.metadata_db, &transfer_id, resume).await?;
     if size == 0 {
-        file_transfers::record_download_progress(&state.metadata_db, &transfer_id, 0, true).await;
+        let generation =
+            file_transfers::begin_download(&state.metadata_db, &transfer_id, resume).await?;
+        file_transfers::record_download_progress(
+            &state.metadata_db,
+            &transfer_id,
+            generation,
+            0,
+            true,
+        )
+        .await;
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -360,9 +372,12 @@ async fn download_content(
         .await
         .map_err(|error| files::map_io_error(error, "seek download source"))?;
 
-    let complete_download = end + 1 == size && (start == 0 || start == previously_transferred);
+    let generation =
+        file_transfers::begin_download(&state.metadata_db, &transfer_id, resume).await?;
+    let complete_download = end + 1 == size && start <= previously_transferred;
     let stream = futures_util::stream::unfold(
         DownloadStreamState {
+            generation,
             file,
             remaining: length,
             offset: start,
@@ -376,11 +391,20 @@ async fn download_content(
                 return None;
             }
             let chunk_size = stream.remaining.min(1024 * 1024) as usize;
-            let mut buffer = vec![0_u8; chunk_size];
-            match stream.file.read(&mut buffer).await {
+            // 按 Range 剩余长度限制读取，避免为整块数据预先清零。
+            let mut buffer = Vec::with_capacity(chunk_size);
+            match (&mut stream.file)
+                .take(chunk_size as u64)
+                .read_buf(&mut buffer)
+                .await
+            {
                 Ok(0) => {
-                    file_transfers::record_download_failure(&stream.pool, &stream.transfer_id)
-                        .await;
+                    file_transfers::record_download_failure(
+                        &stream.pool,
+                        &stream.transfer_id,
+                        stream.generation,
+                    )
+                    .await;
                     stream.finished = true;
                     Some((
                         Err(io::Error::new(
@@ -391,24 +415,35 @@ async fn download_content(
                     ))
                 }
                 Ok(read) => {
-                    buffer.truncate(read);
                     stream.offset += read as u64;
                     stream.remaining -= read as u64;
                     let (response_finished, transfer_completed) =
                         download_chunk_completion(stream.remaining, stream.complete_download);
-                    file_transfers::record_download_progress(
+                    if !file_transfers::record_download_progress(
                         &stream.pool,
                         &stream.transfer_id,
+                        stream.generation,
                         stream.offset,
                         transfer_completed,
                     )
-                    .await;
+                    .await
+                    {
+                        stream.finished = true;
+                        return Some((
+                            Err(io::Error::other("download is no longer active")),
+                            stream,
+                        ));
+                    }
                     stream.finished = response_finished;
                     Some((Ok(Bytes::from(buffer)), stream))
                 }
                 Err(error) => {
-                    file_transfers::record_download_failure(&stream.pool, &stream.transfer_id)
-                        .await;
+                    file_transfers::record_download_failure(
+                        &stream.pool,
+                        &stream.transfer_id,
+                        stream.generation,
+                    )
+                    .await;
                     stream.finished = true;
                     Some((Err(error), stream))
                 }

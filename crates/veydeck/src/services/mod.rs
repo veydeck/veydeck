@@ -29,3 +29,5 @@ pub mod task_sync;
 pub mod terminal_ticket;
 pub mod upgrades;
 pub mod user_service;
+
+pub mod node_connection;

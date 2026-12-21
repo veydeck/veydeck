@@ -88,14 +88,14 @@ pub async fn get_enrollment_by_token_hash(
 /// 标记纳管 token 已使用。
 pub async fn mark_enrollment_used(pool: &DbPool, enrollment_id: &str) -> sqlx::Result<()> {
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE node_enrollments
         SET
             token_status = 'used',
             first_used_at = COALESCE(first_used_at, ?),
             last_used_at = ?
-        WHERE enrollment_id = ?
+        WHERE enrollment_id = ? AND token_status = 'issued' AND revoked_at IS NULL
         "#,
     )
     .bind(&now)
@@ -104,6 +104,9 @@ pub async fn mark_enrollment_used(pool: &DbPool, enrollment_id: &str) -> sqlx::R
     .execute(pool)
     .await?;
 
+    if result.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(())
 }
 

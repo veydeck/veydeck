@@ -111,3 +111,8 @@ fn use_production_layout() -> bool {
     }
     !cfg!(debug_assertions)
 }
+
+/// 套件只允许挂载这一目录，避免容器接触主控命令套接字。
+pub fn runtime_socket_path() -> PathBuf {
+    run_dir().join("socket/runtime/runtime.sock")
+}

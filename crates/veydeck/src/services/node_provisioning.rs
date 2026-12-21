@@ -32,7 +32,6 @@ pub struct MarkDeployedInput {
     pub ssh_user: String,
     pub auth_mode: String,
     pub install_dir: String,
-    pub service_port: String,
     pub veydeck_url: String,
 }
 
@@ -62,7 +61,6 @@ pub async fn mark_deployed(pool: &DbPool, input: &MarkDeployedInput) -> sqlx::Re
         ssh_private_key_passphrase_ciphertext: passphrase,
         install_dir: input.install_dir.clone(),
         systemd_service_name: "veydeck-agent.service".to_string(),
-        expected_listen_port: input.service_port.parse::<i64>().ok(),
         veydeck_url: Some(input.veydeck_url.trim_end_matches('/').to_string()),
         revision: existing.as_ref().map_or(1, |record| record.revision),
         validated_revision: existing
@@ -104,7 +102,6 @@ pub async fn record_operation_result(
         ssh_private_key_passphrase_ciphertext: None,
         install_dir: "/opt/veydeck".to_string(),
         systemd_service_name: "veydeck-agent.service".to_string(),
-        expected_listen_port: None,
         veydeck_url: None,
         revision: 1,
         validated_revision: None,
@@ -163,7 +160,6 @@ where
             }
         },
         systemd_service_name: "veydeck-agent.service".to_string(),
-        expected_listen_port: parse_port(payload.service_port.as_deref()),
         veydeck_url: None,
         revision: 1,
         validated_revision: None,
@@ -181,10 +177,10 @@ where
             provisioning_id, node_id, deploy_method, ssh_addr, ssh_port, ssh_user,
             ssh_auth_mode, ssh_password_ciphertext, ssh_private_key_ciphertext,
             ssh_private_key_passphrase_ciphertext, install_dir, systemd_service_name,
-            expected_listen_port, veydeck_url, last_deploy_task_id,
+            veydeck_url, last_deploy_task_id,
             revision, validated_revision, precheck_valid_until,
             last_deploy_result_status, last_deploy_error_summary, last_deploy_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&record.provisioning_id)
@@ -199,7 +195,6 @@ where
     .bind(&record.ssh_private_key_passphrase_ciphertext)
     .bind(&record.install_dir)
     .bind(&record.systemd_service_name)
-    .bind(record.expected_listen_port)
     .bind(&record.veydeck_url)
     .bind(&record.last_deploy_task_id)
     .bind(record.revision)
@@ -229,7 +224,6 @@ where
         || payload.private_key_passphrase.is_some()
         || payload.auth_mode.is_some()
         || payload.install_dir.is_some()
-        || payload.service_port.is_some()
         || payload.veydeck_url.is_some();
     let password = encrypt_optional(payload.pwd.clone()).map_err(map_crypto_err)?;
     let private_key = encrypt_optional(payload.private_key.clone()).map_err(map_crypto_err)?;
@@ -252,7 +246,6 @@ where
             ssh_private_key_ciphertext = CASE WHEN ? THEN ? ELSE ssh_private_key_ciphertext END,
             ssh_private_key_passphrase_ciphertext = CASE WHEN ? THEN ? ELSE ssh_private_key_passphrase_ciphertext END,
             install_dir = COALESCE(?, install_dir),
-            expected_listen_port = COALESCE(?, expected_listen_port),
             veydeck_url = COALESCE(?, veydeck_url),
             revision = revision + ?,
             validated_revision = CASE WHEN ? THEN NULL ELSE validated_revision END,
@@ -271,7 +264,6 @@ where
     .bind(payload.private_key_passphrase.is_some())
     .bind(passphrase)
     .bind(&payload.install_dir)
-    .bind(parse_port(payload.service_port.as_deref()))
     .bind(veydeck_url)
     .bind(i64::from(connection_changed))
     .bind(connection_changed)
@@ -343,7 +335,6 @@ mod tests {
             tags: Some(vec!["lab".to_string()]),
             metadata: None,
             install_dir: Some("/opt".to_string()),
-            service_port: Some("7311".to_string()),
             sync_enabled: None,
         }
     }
@@ -409,9 +400,8 @@ mod tests {
                 tags: None,
                 metadata: None,
                 install_dir: None,
-                service_port: Some("7312".to_string()),
                 sync_enabled: None,
-                veydeck_url: None,
+                veydeck_url: Some("https://controller.example:7310".into()),
             },
         )
         .await

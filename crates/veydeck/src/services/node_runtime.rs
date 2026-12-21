@@ -9,11 +9,8 @@ use crate::models::node_sessions::{
     get_active_session_by_node_id, get_session_by_id, insert_node_session,
     refresh_session_lease_with_sequence,
 };
-use crate::models::nodes::{NodeStatus, get_node_by_id, update_node_status};
-use crate::services::node_state_machine::{
-    NodeStateEvent, apply_node_state_transition, transition_to_conflict, transition_to_offline,
-    transition_to_online,
-};
+use crate::models::nodes::get_node_by_id;
+use crate::services::node_state_machine::{transition_to_conflict, transition_to_online};
 use crate::state::DbPool;
 use crate::types::{ApiError, new_uuid_v7};
 use chrono::{Duration, Utc};
@@ -103,21 +100,13 @@ fn fingerprint_from_payload(agent_id: &str, csr_pem: Option<&str>) -> String {
     format!("SHA256:{}", hex::encode(digest.as_ref()))
 }
 
-fn new_session(
-    node_id: &str,
-    agent_id: &str,
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
-) -> NodeSessionRecord {
+fn new_session(node_id: &str, agent_id: &str) -> NodeSessionRecord {
     let now = Utc::now();
     NodeSessionRecord {
         session_id: new_uuid_v7(),
         node_id: node_id.to_string(),
         agent_id: agent_id.to_string(),
         lease_id: new_uuid_v7(),
-        advertise_addr,
-        listen_addr: None,
-        listen_port,
         server_name: None,
         registered_at: now.to_rfc3339(),
         lease_expires_at: (now + Duration::seconds(DEFAULT_LEASE_TTL_SECONDS)).to_rfc3339(),
@@ -130,6 +119,19 @@ fn new_session(
         created_at: now.to_rfc3339(),
         updated_at: now.to_rfc3339(),
     }
+}
+
+/// 注册未完成时关闭本次会话，避免遗留没有命令凭据的活跃租约。
+async fn activate_session(
+    pool: &DbPool,
+    session: &NodeSessionRecord,
+    first_registration: bool,
+) -> sqlx::Result<()> {
+    if let Err(error) = mark_node_online(pool, &session.node_id, first_registration).await {
+        close_session_by_id(pool, &session.session_id, "registration_failed", "closed").await?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn mark_node_online(
@@ -183,27 +185,13 @@ async fn mark_node_online(
     Ok(())
 }
 
-/// 当节点已无活跃会话时，将其收敛为离线状态。
+/// 旧会话退出与新会话注册可能交错，原子检查会话及状态，保留部署和退役结果。
 pub async fn settle_node_after_session_loss(pool: &DbPool, node_id: &str) -> sqlx::Result<()> {
-    if crate::models::node_sessions::get_active_session_by_node_id(pool, node_id)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-
-    let Some(node) = get_node_by_id(pool, node_id).await? else {
-        return Ok(());
-    };
-    let Some(current) = NodeStatus::parse(&node.status) else {
-        return Ok(());
-    };
-    if apply_node_state_transition(current, NodeStateEvent::LeaseExpired).is_ok() {
-        transition_to_offline(pool, node_id).await?;
-    } else {
-        update_node_status(pool, node_id, NodeStatus::Offline).await?;
-    }
-
+    sqlx::query(
+        "UPDATE nodes SET status = 'offline'
+         WHERE node_id = ? AND status IN ('registered', 'online', 'degraded')
+         AND NOT EXISTS (SELECT 1 FROM node_sessions WHERE node_id = nodes.node_id AND status = 'active')",
+    ).bind(node_id).execute(pool).await?;
     Ok(())
 }
 
@@ -211,8 +199,6 @@ pub async fn settle_node_after_session_loss(pool: &DbPool, node_id: &str) -> sql
 pub async fn enroll_node(
     pool: &DbPool,
     enrollment_token: &str,
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
     public_key_algorithm: &str,
     csr_pem: Option<&str>,
 ) -> Result<RuntimeEnrollResult, ApiError> {
@@ -237,16 +223,6 @@ pub async fn enroll_node(
     let node_id = enrollment.node_id.clone();
     let agent_id = node_id.clone();
     if enrollment.token_status != "issued" {
-        if enrollment.token_status == "used"
-            && let Some(active) = get_active_session_by_node_id(pool, &node_id).await?
-        {
-            return Ok(RuntimeEnrollResult {
-                node_id,
-                agent_id,
-                session_id: active.session_id,
-                lease_id: active.lease_id,
-            });
-        }
         return Err(ApiError::BadRequest(
             "enrollment token is not available".to_string(),
         ));
@@ -261,6 +237,7 @@ pub async fn enroll_node(
         ));
     }
 
+    mark_enrollment_used(pool, &enrollment.enrollment_id).await?;
     let fingerprint = fingerprint_from_payload(&agent_id, csr_pem);
     upsert_node_identity(
         pool,
@@ -281,10 +258,10 @@ pub async fn enroll_node(
     )
     .await?;
 
-    let session = new_session(&node_id, &agent_id, advertise_addr, listen_port);
+    let session = new_session(&node_id, &agent_id);
     insert_node_session(pool, &session).await?;
-    mark_enrollment_used(pool, &enrollment.enrollment_id).await?;
-    mark_node_online(pool, &node_id, true).await?;
+
+    activate_session(pool, &session, true).await?;
 
     Ok(RuntimeEnrollResult {
         node_id,
@@ -298,12 +275,22 @@ pub async fn enroll_node(
 pub async fn register_node(
     pool: &DbPool,
     agent_id: &str,
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
 ) -> Result<RuntimeRegisterResult, ApiError> {
     let identity = get_identity_by_agent_id(pool, agent_id)
         .await?
         .ok_or_else(|| ApiError::BadRequest("unknown agent identity".to_string()))?;
+    // SSH 上传期间旧进程仍可重连。新配置必须先凭本次令牌纳管，不能让旧进程抢占租约。
+    let provisioning: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.node_id = ?
+         AND (n.status = 'deploying' OR (n.status = 'awaiting_registration'
+         AND EXISTS (SELECT 1 FROM node_enrollments e WHERE e.node_id = n.node_id
+                     AND e.token_status = 'issued' AND julianday(e.expires_at) > julianday('now')))))",
+    ).bind(&identity.node_id).fetch_one(pool).await?;
+    if provisioning {
+        return Err(ApiError::BadRequest(
+            "node deployment awaiting enrollment".into(),
+        ));
+    }
     let session_replaced = get_active_session_by_agent_id(pool, agent_id)
         .await?
         .is_some();
@@ -314,9 +301,9 @@ pub async fn register_node(
         "superseded",
     )
     .await?;
-    let session = new_session(&identity.node_id, agent_id, advertise_addr, listen_port);
+    let session = new_session(&identity.node_id, agent_id);
     insert_node_session(pool, &session).await?;
-    mark_node_online(pool, &identity.node_id, false).await?;
+    activate_session(pool, &session, false).await?;
 
     Ok(RuntimeRegisterResult {
         node_id: identity.node_id,
@@ -335,8 +322,6 @@ pub async fn heartbeat(
     session_id: &str,
     lease_id: &str,
     sequence: i64,
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
     resource: Option<veydeck_contracts::types::HostSystemSummary>,
 ) -> Result<RuntimeHeartbeatResult, ApiError> {
     if sequence <= 0 {
@@ -375,23 +360,6 @@ pub async fn heartbeat(
             sequence_ignored: true,
         });
     }
-    if advertise_addr.is_some() || listen_port.is_some() {
-        sqlx::query(
-            r#"
-            UPDATE node_sessions
-            SET
-                advertise_addr = COALESCE(?, advertise_addr),
-                listen_port = COALESCE(?, listen_port)
-            WHERE session_id = ?
-            "#,
-        )
-        .bind(advertise_addr)
-        .bind(listen_port)
-        .bind(session_id)
-        .execute(pool)
-        .await?;
-    }
-
     if let Some(res) = resource {
         let current_metadata_raw: Option<String> =
             sqlx::query_scalar("SELECT metadata FROM nodes WHERE node_id = ?")
@@ -529,7 +497,6 @@ mod tests {
     use crate::models::node_runtime_client::NodeRuntimeClient;
     use crate::models::node_sessions::{
         get_active_session_by_agent_id, get_session_by_id, list_sessions_by_node_id,
-        resolve_active_session_endpoint,
     };
     use crate::models::nodes::{
         NewNodeRecord, NodeStatus, get_node_by_id, insert_node, update_node_status,
@@ -593,16 +560,9 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let result = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.8".to_string()),
-            Some(7311),
-            "ed25519",
-            Some("csr"),
-        )
-        .await
-        .unwrap();
+        let result = enroll_node(&pool, token, "ed25519", Some("csr"))
+            .await
+            .unwrap();
 
         assert_eq!(result.node_id, node_id);
         assert_eq!(result.agent_id, node_id);
@@ -618,7 +578,6 @@ mod tests {
             .unwrap()
             .expect("missing session");
         assert_eq!(session.status, "active");
-        assert_eq!(session.listen_port, Some(7311));
 
         let enrollment = get_enrollment_by_token_hash(&pool, &token_hash(token))
             .await
@@ -635,6 +594,74 @@ mod tests {
         assert!(node.registered_at.is_some());
     }
 
+    /// 上传新程序期间，旧会话退出和重试均不能抢占本次 SSH 部署。
+    #[tokio::test]
+    async fn old_agent_cannot_preempt_redeployment() {
+        let pool = setup_test_db().await;
+        let id = Uuid::new_v4().to_string();
+        insert_test_node(&pool, &id).await;
+        insert_test_enrollment(&pool, &id, "first").await;
+        let first = enroll_node(&pool, "first", "ed25519", None).await.unwrap();
+        update_node_status(&pool, &id, NodeStatus::Deploying)
+            .await
+            .unwrap();
+        deregister(&pool, &first.session_id, "shutdown")
+            .await
+            .unwrap();
+        assert!(register_node(&pool, &id).await.is_err());
+        assert_eq!(
+            get_node_by_id(&pool, &id).await.unwrap().unwrap().status,
+            "deploying"
+        );
+        let issued = issue_enrollment_token(&pool, &id).await.unwrap();
+        update_node_status(&pool, &id, NodeStatus::AwaitingRegistration)
+            .await
+            .unwrap();
+        assert!(register_node(&pool, &id).await.is_err());
+        enroll_node(&pool, &issued.token, "ed25519", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_node_by_id(&pool, &id).await.unwrap().unwrap().status,
+            "online"
+        );
+    }
+
+    /// 回滚后的签名注册应创建新租约，拒绝的注册不能占用活跃会话。
+    #[tokio::test]
+    async fn rollback_registration_recovers_without_leaking_rejected_session() {
+        let pool = setup_test_db().await;
+        let node_id = Uuid::new_v4().to_string();
+        insert_test_node(&pool, &node_id).await;
+        insert_test_enrollment(&pool, &node_id, "rollback-token").await;
+        let first = enroll_node(&pool, "rollback-token", "ed25519", None)
+            .await
+            .unwrap();
+        update_node_status(&pool, &node_id, NodeStatus::DeployFailed)
+            .await
+            .unwrap();
+        let recovered = register_node(&pool, &node_id).await.unwrap();
+        assert_ne!(first.session_id, recovered.session_id);
+        assert_eq!(
+            get_node_by_id(&pool, &node_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "online"
+        );
+        update_node_status(&pool, &node_id, NodeStatus::Retired)
+            .await
+            .unwrap();
+        assert!(register_node(&pool, &node_id).await.is_err());
+        assert!(
+            get_active_session_by_agent_id(&pool, &node_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn register_node_replaces_same_endpoint_session_epoch() {
         let pool = setup_test_db().await;
@@ -643,33 +670,20 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let first = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.9".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
         let first_heartbeat = heartbeat(
             &pool,
             &node_id,
             &first.session_id,
             &first.lease_id,
             176,
-            Some("10.0.0.9".to_string()),
-            Some(7311),
             None,
         )
         .await
         .unwrap();
         assert!(!first_heartbeat.sequence_ignored);
 
-        let second = register_node(&pool, &node_id, Some("10.0.0.9".to_string()), Some(7311))
-            .await
-            .unwrap();
+        let second = register_node(&pool, &node_id).await.unwrap();
 
         assert!(second.session_replaced);
         assert_ne!(second.session_id, first.session_id);
@@ -692,8 +706,6 @@ mod tests {
             .unwrap()
             .expect("missing active session");
         assert_eq!(active.session_id, second.session_id);
-        assert_eq!(active.advertise_addr.as_deref(), Some("10.0.0.9"));
-        assert_eq!(active.listen_port, Some(7311));
         assert_eq!(active.heartbeat_sequence, 0);
 
         let recovered_heartbeat = heartbeat(
@@ -702,8 +714,6 @@ mod tests {
             &second.session_id,
             &second.lease_id,
             1,
-            Some("10.0.0.9".to_string()),
-            Some(7311),
             None,
         )
         .await
@@ -716,8 +726,6 @@ mod tests {
             &first.session_id,
             &first.lease_id,
             177,
-            Some("10.0.0.9".to_string()),
-            Some(7311),
             None,
         )
         .await;
@@ -725,36 +733,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enroll_node_replays_existing_session_when_token_already_used() {
+    async fn enroll_node_rejects_used_token() {
         let pool = setup_test_db().await;
         let node_id = Uuid::new_v4().to_string();
         let token = "enroll-replay-token";
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let first = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.21".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
-        let second = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.99".to_string()),
-            Some(1999),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(first.session_id, second.session_id);
-        assert_eq!(first.lease_id, second.lease_id);
+        enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        assert!(enroll_node(&pool, token, "ed25519", None).await.is_err());
     }
 
     #[tokio::test]
@@ -765,16 +752,7 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.11".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
         let before = get_session_by_id(&pool, &session.session_id)
             .await
             .unwrap()
@@ -786,8 +764,6 @@ mod tests {
             &session.session_id,
             &session.lease_id,
             1,
-            Some("10.0.0.11".to_string()),
-            Some(7311),
             None,
         )
         .await
@@ -825,8 +801,6 @@ mod tests {
             &session.session_id,
             &session.lease_id,
             1,
-            Some("10.0.0.11".to_string()),
-            Some(7311),
             None,
         )
         .await
@@ -842,16 +816,7 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         let _ = insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.12".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
         deregister(&pool, &session.session_id, "shutdown")
             .await
             .unwrap();
@@ -881,16 +846,7 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.13".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
         let old = get_identity_by_agent_id(&pool, &node_id)
             .await
             .unwrap()
@@ -927,29 +883,13 @@ mod tests {
         let token = "conflict-token";
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
-        let _first = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.31".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let _first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
 
         let second_token = format!("conflict-token-{}", Uuid::new_v4().simple());
         insert_test_enrollment(&pool, &node_id, &second_token).await;
-        let err = enroll_node(
-            &pool,
-            &second_token,
-            Some("10.0.0.32".to_string()),
-            Some(9092),
-            "ed25519",
-            None,
-        )
-        .await
-        .expect_err("issued token should fail when node already has active session");
+        let err = enroll_node(&pool, &second_token, "ed25519", None)
+            .await
+            .expect_err("issued token should fail when node already has active session");
         assert!(format!("{err:?}").contains("runtime session conflict for enrollment"));
 
         let node = get_node_by_id(&pool, &node_id)
@@ -967,46 +907,32 @@ mod tests {
 
         // 模拟部署阶段签发 enrollment token。
         let issued = issue_enrollment_token(&pool, &node_id).await.unwrap();
-        let enrolled = enroll_node(
-            &pool,
-            &issued.token,
-            Some("10.0.0.41".to_string()),
-            Some(18443),
-            "ed25519",
-            Some("csr-e2e-enroll"),
-        )
-        .await
-        .unwrap();
+        let enrolled = enroll_node(&pool, &issued.token, "ed25519", Some("csr-e2e-enroll"))
+            .await
+            .unwrap();
         let heartbeat_result = heartbeat(
             &pool,
             &node_id,
             &enrolled.session_id,
             &enrolled.lease_id,
             1,
-            Some("10.0.0.41".to_string()),
-            Some(18443),
             None,
         )
         .await
         .unwrap();
         assert!(!heartbeat_result.sequence_ignored);
 
-        let endpoint = resolve_active_session_endpoint(&pool, &node_id)
-            .await
-            .unwrap()
-            .expect("active session endpoint missing");
-        assert_eq!(endpoint, "https://10.0.0.41:18443");
         crate::models::node_sessions::upsert_session_command_access(
             &pool,
             &enrolled.session_id,
-            crate::models::node_sessions::AgentCommandTransport::Https,
+            crate::models::node_sessions::AgentCommandTransport::Reverse,
             "test-command-credential-which-is-long-enough",
         )
         .await
         .unwrap();
 
         let runtime_client = NodeRuntimeClient::from_node_route(&pool, Some(&node_id)).await;
-        assert!(runtime_client.is_ok());
+        assert!(runtime_client.is_err());
     }
 
     #[tokio::test]
@@ -1017,19 +943,8 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let first = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.51".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
-        let recovered = register_node(&pool, &node_id, Some("10.0.0.52".to_string()), Some(9092))
-            .await
-            .unwrap();
+        let first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let recovered = register_node(&pool, &node_id).await.unwrap();
         assert!(recovered.session_replaced);
         assert_ne!(first.session_id, recovered.session_id);
 
@@ -1048,7 +963,6 @@ mod tests {
             .unwrap()
             .expect("missing active recovered session");
         assert_eq!(active.session_id, recovered.session_id);
-        assert_eq!(active.listen_port, Some(9092));
     }
 
     #[tokio::test]
@@ -1059,16 +973,7 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.61".to_string()),
-            Some(7311),
-            "ed25519",
-            None,
-        )
-        .await
-        .unwrap();
+        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
         sqlx::query(
             r#"
             UPDATE node_sessions
@@ -1107,16 +1012,9 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(
-            &pool,
-            token,
-            Some("10.0.0.71".to_string()),
-            Some(7311),
-            "ed25519",
-            Some("csr-before-rotate"),
-        )
-        .await
-        .unwrap();
+        let session = enroll_node(&pool, token, "ed25519", Some("csr-before-rotate"))
+            .await
+            .unwrap();
         let old = get_identity_by_agent_id(&pool, &node_id)
             .await
             .unwrap()

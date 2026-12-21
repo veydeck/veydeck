@@ -26,8 +26,6 @@ pub struct NodeCreatePayload {
     #[serde(skip_deserializing)]
     pub metadata: Option<serde_json::Value>,
     pub install_dir: Option<String>,
-    #[serde(rename = "servicePort", alias = "listenPort")]
-    pub service_port: Option<String>,
     #[serde(skip_deserializing)]
     pub sync_enabled: Option<bool>,
 }
@@ -56,8 +54,6 @@ pub struct NodeUpdatePayload {
     #[serde(skip_deserializing)]
     pub metadata: Option<serde_json::Value>,
     pub install_dir: Option<String>,
-    #[serde(rename = "servicePort", alias = "listenPort")]
-    pub service_port: Option<String>,
     #[serde(skip_deserializing)]
     pub sync_enabled: Option<bool>,
     pub veydeck_url: Option<String>,

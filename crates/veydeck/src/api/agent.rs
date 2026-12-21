@@ -19,7 +19,7 @@ use axum::{
 };
 use futures_util::sink::SinkExt;
 use futures_util::stream::StreamExt;
-use reqwest_websocket::{CloseCode, RequestBuilderExt};
+use reqwest_websocket::CloseCode;
 use std::sync::Arc;
 use veydeck_contracts::api::ErrorCode;
 
@@ -272,16 +272,7 @@ async fn handle_socket(
     path: String,
     headers: HeaderMap,
 ) {
-    let url = runtime_client.build_ws_uri(&path);
-    tracing::debug!("Connecting to WebSocket");
-
-    // Establish outgoing WebSocket connection using reqwest-websocket
-    let target_ws_result = runtime_client
-        .authorize_request(runtime_client.client.get(&url).headers(headers))
-        .upgrade()
-        .send()
-        .await;
-
+    let target_ws_result = runtime_client.websocket(&path, headers).await;
     let target_ws = match target_ws_result {
         Ok(response) => match response.into_websocket().await {
             Ok(ws) => {
@@ -314,7 +305,7 @@ async fn handle_socket(
     let (mut target_sender, mut target_receiver) = target_ws.split();
 
     // Task to forward messages from client to target
-    let client_to_target = tokio::spawn(async move {
+    let client_to_target = async move {
         let mut sent_close = false;
         while let Some(msg) = client_receiver.next().await {
             match msg {
@@ -337,7 +328,7 @@ async fn handle_socket(
                         matches!(converted_msg, reqwest_websocket::Message::Close { .. });
                     if let Err(e) = target_sender.send(converted_msg).await {
                         tracing::warn!(error = %e, "Failed to forward WebSocket message to node");
-                        break;
+                        return;
                     }
                     if is_close {
                         sent_close = true;
@@ -359,10 +350,10 @@ async fn handle_socket(
                 })
                 .await;
         }
-    });
+    };
 
     // Task to forward messages from target to client
-    let target_to_client = tokio::spawn(async move {
+    let target_to_client = async move {
         let mut sent_close = false;
         while let Some(msg) = target_receiver.next().await {
             match msg {
@@ -383,7 +374,7 @@ async fn handle_socket(
                     let is_close = matches!(converted_msg, Message::Close(_));
                     if let Err(e) = client_sender.send(converted_msg).await {
                         tracing::warn!(error = %e, "Failed to forward WebSocket message to client");
-                        break;
+                        return;
                     }
                     if is_close {
                         sent_close = true;
@@ -405,10 +396,9 @@ async fn handle_socket(
         if !sent_close {
             let _ = client_sender.send(Message::Close(None)).await;
         }
-    });
+    };
 
-    // 等待两个数据中继转发协程全部优雅关闭并自然退出
-    let _ = tokio::join!(client_to_target, target_to_client);
+    veydeck_transport::relay(client_to_target, target_to_client).await;
 
     tracing::debug!("WebSocket proxy closed");
 }

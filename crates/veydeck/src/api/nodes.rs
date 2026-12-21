@@ -140,9 +140,6 @@ pub struct NodeDeployCreatePayload {
     pub auth_mode: Option<String>,
     pub tags: Option<Vec<String>>,
     pub install_dir: Option<String>,
-    #[serde(rename = "servicePort", alias = "listenPort")]
-    pub service_port: Option<String>,
-    pub listen_addr: Option<String>,
     pub veydeck_url: Option<String>,
 }
 
@@ -158,8 +155,6 @@ pub struct NodePrecheckPayload {
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
     pub auth_mode: Option<String>,
-    #[serde(rename = "servicePort", alias = "listenPort")]
-    pub service_port: Option<String>,
     pub install_dir: Option<String>,
     pub veydeck_url: Option<String>,
 }
@@ -264,7 +259,6 @@ pub async fn create(
                 auth_mode: payload.auth_mode.as_deref(),
                 password: payload.pwd.as_deref(),
                 private_key: payload.private_key.as_deref(),
-                service_port: payload.service_port.as_deref(),
                 install_dir: payload.install_dir.as_deref(),
                 controller_url: None,
             },
@@ -340,7 +334,6 @@ pub async fn precheck(
             auth_mode: payload.auth_mode.as_deref(),
             password: payload.pwd.as_deref(),
             private_key: payload.private_key.as_deref(),
-            service_port: payload.service_port.as_deref(),
             install_dir: payload.install_dir.as_deref(),
             controller_url: payload.veydeck_url.as_deref(),
         },
@@ -364,7 +357,6 @@ pub async fn precheck(
         password: payload.pwd,
         private_key: payload.private_key,
         private_key_passphrase: payload.private_key_passphrase,
-        service_port: payload.service_port,
         install_dir: payload.install_dir,
         veydeck_url: payload.veydeck_url,
         expected_node_id: None,
@@ -408,7 +400,6 @@ pub async fn deploy_create(
             auth_mode: payload.auth_mode.as_deref(),
             password: payload.pwd.as_deref(),
             private_key: payload.private_key.as_deref(),
-            service_port: payload.service_port.as_deref(),
             install_dir: payload.install_dir.as_deref(),
             controller_url: payload.veydeck_url.as_deref(),
         },
@@ -440,10 +431,6 @@ pub async fn deploy_create(
         .port
         .clone()
         .unwrap_or_else(|| crate::config::DEFAULT_SSH_PORT.to_string());
-    let service_port = payload
-        .service_port
-        .clone()
-        .unwrap_or_else(|| crate::config::DEFAULT_AGENT_PORT.to_string());
     let install_dir = {
         let parent = payload
             .install_dir
@@ -462,10 +449,6 @@ pub async fn deploy_create(
         .auth_mode
         .clone()
         .unwrap_or_else(|| "password".to_string());
-    let listen_addr = payload
-        .listen_addr
-        .clone()
-        .unwrap_or_else(|| format!("{}:{service_port}", crate::config::DEFAULT_AGENT_LISTEN_IP));
     let precheck_result = precheck_node(
         &state.metadata_db,
         NodePrecheckInput {
@@ -476,7 +459,6 @@ pub async fn deploy_create(
             password: payload.pwd.clone(),
             private_key: payload.private_key.clone(),
             private_key_passphrase: payload.private_key_passphrase.clone(),
-            service_port: payload.service_port.clone(),
             install_dir: payload.install_dir.clone(),
             veydeck_url: payload.veydeck_url.clone(),
             expected_node_id: None,
@@ -484,9 +466,7 @@ pub async fn deploy_create(
     )
     .await?;
     if !precheck_result.passed {
-        return Err(ApiError::BadRequest(
-            precheck_result.agent_status.message.clone(),
-        ));
+        return Err(ApiError::BadRequest(precheck_result.failure_message()));
     }
 
     let create_payload = NodeCreatePayload {
@@ -506,7 +486,6 @@ pub async fn deploy_create(
         tags: payload.tags.clone(),
         metadata: None,
         install_dir: payload.install_dir.clone(),
-        service_port: payload.service_port.clone(),
         sync_enabled: None,
     };
     let mut transaction = state.metadata_db.begin().await?;
@@ -552,8 +531,6 @@ pub async fn deploy_create(
         private_key: payload.private_key.clone(),
         private_key_passphrase: payload.private_key_passphrase.clone(),
         install_dir,
-        service_port: service_port.clone(),
-        listen_addr,
         veydeck_url: crate::services::node_deploy::resolve_veydeck_url_override(
             payload.veydeck_url.as_deref(),
         )?,
@@ -571,8 +548,6 @@ pub async fn deploy_create(
         private_key: deploy_input.private_key.clone(),
         private_key_passphrase: deploy_input.private_key_passphrase.clone(),
         install_dir: deploy_input.install_dir.clone(),
-        service_port: deploy_input.service_port.clone(),
-        listen_addr: deploy_input.listen_addr.clone(),
         veydeck_url: deploy_input.veydeck_url.clone(),
         enrollment_token: deploy_input.enrollment_token.clone(),
         allow_existing_agent: deploy_input.allow_existing_agent,
@@ -611,7 +586,6 @@ pub async fn deploy_create(
                         ssh_user: deploy_sync.user.clone(),
                         auth_mode: deploy_sync.auth_mode.clone(),
                         install_dir: deploy_sync.install_dir.clone(),
-                        service_port: deploy_sync.service_port.clone(),
                         veydeck_url: deploy_sync.veydeck_url.clone(),
                     },
                 )
@@ -714,7 +688,6 @@ pub async fn update(
             || payload.auth_mode.is_some()
             || payload.pwd.is_some()
             || payload.private_key.is_some()
-            || payload.service_port.is_some()
             || payload.install_dir.is_some()
         {
             node_validation::validate_partial_connection(&NodeConnectionInput {
@@ -724,7 +697,6 @@ pub async fn update(
                 auth_mode: payload.auth_mode.as_deref(),
                 password: payload.pwd.as_deref(),
                 private_key: payload.private_key.as_deref(),
-                service_port: payload.service_port.as_deref(),
                 install_dir: payload.install_dir.as_deref(),
                 controller_url: payload.veydeck_url.as_deref(),
             })?;

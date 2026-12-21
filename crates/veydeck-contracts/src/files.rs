@@ -389,6 +389,8 @@ pub enum FileTransferStatus {
     Receiving,
     Ready,
     Streaming,
+    /// 下游中断，可按实际接收位置恢复。
+    Interrupted,
     Completed,
     Failed,
     Cancelled,

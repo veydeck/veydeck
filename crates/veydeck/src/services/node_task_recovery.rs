@@ -83,10 +83,7 @@ async fn recover_task_inner(state: &AppState, task: &NodeTaskRecord) -> ApiResul
                 repair_node(
                     &state.metadata_db,
                     &task.node_id,
-                    NodeDeployPayload {
-                        listen_addr: None,
-                        veydeck_url: None,
-                    },
+                    NodeDeployPayload { veydeck_url: None },
                     None,
                 )
                 .await
@@ -94,10 +91,7 @@ async fn recover_task_inner(state: &AppState, task: &NodeTaskRecord) -> ApiResul
                 deploy_node(
                     &state.metadata_db,
                     &task.node_id,
-                    NodeDeployPayload {
-                        listen_addr: None,
-                        veydeck_url: None,
-                    },
+                    NodeDeployPayload { veydeck_url: None },
                     None,
                 )
                 .await

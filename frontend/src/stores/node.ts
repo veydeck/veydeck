@@ -21,7 +21,6 @@ export interface NodeSummary {
   groupId?: string
   description?: string
   address: string
-  servicePort?: string
   status: NodeStatus
   lifecycleStatus?: string
   runtimeStatus?: string
@@ -106,7 +105,6 @@ export const useNodeStore = defineStore('node', () => {
     groupId: node.groupName || 'default',
     description: node.description,
     address: node.address || '',
-    servicePort: node.servicePort,
     status: (node.status as NodeStatus) || 'unknown',
     lifecycleStatus: node.lifecycleStatus,
     runtimeStatus: node.runtimeStatus,

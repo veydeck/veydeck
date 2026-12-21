@@ -1,6 +1,8 @@
 //! 节点运行时客户端模型：封装 veydeck 到节点执行面的 HTTP/WS 通信。
 
 use crate::models::node_sessions::{AgentCommandTransport, resolve_active_command_access};
+use crate::services::node_connection::Permit;
+use crate::services::node_connection::{self, Group};
 use crate::state::DbPool;
 use crate::types::{AgentClientError, ApiError, ApiResult, agent_socket_path};
 use axum::{
@@ -8,13 +10,16 @@ use axum::{
     http::{HeaderMap, header},
     response::Response,
 };
+use futures_util::{SinkExt, TryStreamExt};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use reqwest_websocket::RequestBuilderExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use veydeck_contracts::api::{ApiResponse as ContractApiResponse, ErrorCode};
-use veydeck_security::client::mtls_client_builder;
+use veydeck_transport::{BusinessSocket, Channel};
 
 const PROXY_CONNECT_TIMEOUT_SECS: u64 = 3;
 const PROXY_REQUEST_TIMEOUT_SECS: u64 = 20;
@@ -54,7 +59,8 @@ impl std::error::Error for RuntimeApiError {}
 /// 封装与节点运行时的 HTTP/WS 通讯与认证。
 #[derive(Debug, Clone)]
 pub struct NodeRuntimeClient {
-    pub client: Client,
+    client: Client,
+    group: Option<Arc<Group>>,
     base_url: String,
     ws_base_url: String,
     command_credential: Option<String>,
@@ -70,7 +76,7 @@ pub struct AgentOperationContext {
 }
 
 impl NodeRuntimeClient {
-    /// 根据目标节点标识选择 UDS 或 TLS 连接。
+    /// 根据节点和活跃会话选择本机命令套接字或反向连接组。
     pub async fn from_node_route(pool: &DbPool, node_id: Option<&str>) -> ApiResult<Self> {
         let target = node_id.unwrap_or("local");
         let access = resolve_active_command_access(pool, target)
@@ -79,22 +85,20 @@ impl NodeRuntimeClient {
             .ok_or(AgentClientError::NotFound)?;
         match access.transport {
             AgentCommandTransport::Uds => Self::from_uds(Some(access.credential)),
-            AgentCommandTransport::Https => {
-                let address = access
-                    .session
-                    .advertise_addr
-                    .zip(access.session.listen_port)
-                    .map(|(host, port)| format!("https://{host}:{port}"))
-                    .ok_or(AgentClientError::NotFound)?;
-                Self::from_tls(address, Some(access.credential))
+            AgentCommandTransport::Reverse => {
+                let group = node_connection::lookup(&access.session.session_id)
+                    .ok_or(AgentClientError::Refused)?;
+                static BUILDER: LazyLock<Client> = LazyLock::new(Client::new);
+                Ok(Self {
+                    client: BUILDER.clone(),
+                    group: Some(group),
+                    base_url: "https://agent".into(),
+                    ws_base_url: String::new(),
+                    command_credential: Some(access.credential),
+                })
             }
         }
         .map_err(|err| ApiError::Internal(err.to_string()))
-    }
-
-    /// 从给定的 API 地址创建 TLS 客户端。
-    pub fn from_api_url(base_url: String) -> ApiResult<Self> {
-        Self::from_tls(base_url, None).map_err(|err| ApiError::Internal(err.to_string()))
     }
 
     fn from_uds(command_credential: Option<String>) -> anyhow::Result<Self> {
@@ -114,27 +118,123 @@ impl NodeRuntimeClient {
             .build()?;
         Ok(Self {
             client,
+            group: None,
             base_url: "http://local".to_string(),
             ws_base_url: "ws://local".to_string(),
             command_credential,
         })
     }
 
-    fn from_tls(base_url: String, command_credential: Option<String>) -> anyhow::Result<Self> {
-        let client = mtls_client_builder("veydeck")?
-            .connect_timeout(Duration::from_secs(PROXY_CONNECT_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(PROXY_REQUEST_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+    /// 上传镜像时沿用同一请求分类，不向业务层暴露底层客户端。
+    pub fn multipart_post(&self, path: &str) -> RequestBuilder {
+        self.client.post(self.build_uri(path))
+    }
 
-        let base_url = base_url.trim_end_matches('/').to_string();
-        let ws_base_url = base_url.replace("https://", "wss://");
-        Ok(Self {
-            client,
-            base_url,
-            ws_base_url,
-            command_credential,
-        })
+    /// 反向通道使用 HTTP/2，剔除只能由本跳设置的字段。
+    async fn dispatch(
+        &self,
+        kind: Channel,
+        mut request: axum::http::Request<reqwest::Body>,
+    ) -> Result<(axum::http::Response<hyper::body::Incoming>, Permit), AgentClientError> {
+        let group = self.group.as_ref().ok_or(AgentClientError::Refused)?;
+        let permit = group.acquire(kind).await?;
+        let mut tx = group.channel(kind).await?;
+        *request.version_mut() = axum::http::Version::HTTP_2;
+        for name in [
+            "host",
+            "connection",
+            "upgrade",
+            "transfer-encoding",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+        ] {
+            request.headers_mut().remove(name);
+        }
+        tx.ready().await.map_err(|_| AgentClientError::Refused)?;
+        tx.send_request(request)
+            .await
+            .map(|response| (response, permit))
+            .map_err(|e| AgentClientError::Other(e.to_string()))
+    }
+
+    /// 本地经 UDS，远端只构造请求体，由会话内的 HTTP/2 发送器执行。
+    pub async fn execute(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<reqwest::Response, AgentClientError> {
+        if self.group.is_none() {
+            return Ok(builder.send().await?);
+        }
+        let req = builder.build()?;
+        let path = req.url().path();
+        let kind = if is_file_content_stream(path) {
+            Channel::Bulk
+        } else if is_suite_progress_stream(path) {
+            Channel::Interactive
+        } else {
+            Channel::Control
+        };
+        let timeout = req
+            .timeout()
+            .copied()
+            .unwrap_or(Duration::from_secs(PROXY_REQUEST_TIMEOUT_SECS));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (response, permit) =
+            tokio::time::timeout_at(deadline, self.dispatch(kind, req.try_into()?))
+                .await
+                .map_err(|_| AgentClientError::Timeout)??;
+        let (parts, body) = response.into_parts();
+        let stream = Body::new(body).into_data_stream();
+        let stream = futures_util::stream::try_unfold(
+            (stream, permit),
+            move |(mut stream, permit)| async move {
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(bytes))) => Ok(Some((bytes, (stream, permit)))),
+                    Ok(Some(Err(err))) => Err(std::io::Error::other(err)),
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                }
+            },
+        );
+        Ok(axum::http::Response::from_parts(parts, reqwest::Body::wrap_stream(stream)).into())
+    }
+
+    /// 签发短时票据前先完成交互通道建连。
+    pub async fn prepare_interactive(&self) -> ApiResult<()> {
+        if let Some(group) = &self.group {
+            group.channel(Channel::Interactive).await?;
+        }
+        Ok(())
+    }
+
+    /// 限定在当前节点的业务路径，返回拒绝响应供终端映射错误。
+    pub async fn websocket(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+    ) -> anyhow::Result<SocketResponse> {
+        if self.group.is_none() {
+            let req = self.authorize(self.client.get(self.build_ws_uri(path)).headers(headers));
+            return Ok(SocketResponse::Local(req.upgrade().send().await?));
+        }
+        let req = self
+            .authorize(
+                self.client
+                    .request(Method::CONNECT, self.build_uri(path))
+                    .headers(headers),
+            )
+            .header("sec-websocket-version", "13")
+            .build()?;
+        let mut req: axum::http::Request<reqwest::Body> = req.try_into()?;
+        req.extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let response = tokio::time::timeout(
+            Duration::from_secs(12),
+            self.dispatch(Channel::Interactive, req),
+        )
+        .await??;
+        Ok(SocketResponse::Remote(response))
     }
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
@@ -142,11 +242,6 @@ impl NodeRuntimeClient {
             Some(credential) => request.bearer_auth(credential),
             None => request,
         }
-    }
-
-    /// 为需要自行完成 WebSocket upgrade 的请求附加节点命令凭据。
-    pub fn authorize_request(&self, request: RequestBuilder) -> RequestBuilder {
-        self.authorize(request)
     }
 
     /// 构造运行时 WebSocket URI。
@@ -170,7 +265,7 @@ impl NodeRuntimeClient {
     /// 发起 GET 请求并解析 JSON 响应。
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = self.build_uri(path);
-        let resp = self.authorize(self.client.get(url)).send().await?;
+        let resp = self.execute(self.authorize(self.client.get(url))).await?;
         decode_json_response(resp).await
     }
 
@@ -185,7 +280,7 @@ impl NodeRuntimeClient {
         if is_long_running_request(path) {
             request = request.timeout(long_running_request_timeout(path));
         }
-        let resp = request.send().await?;
+        let resp = self.execute(request).await?;
         decode_json_response(resp).await
     }
 
@@ -209,7 +304,7 @@ impl NodeRuntimeClient {
         if is_long_running_request(path) {
             request = request.timeout(long_running_request_timeout(path));
         }
-        let response = request.send().await?;
+        let response = self.execute(request).await?;
         decode_json_response(response).await
     }
 
@@ -245,7 +340,7 @@ impl NodeRuntimeClient {
         if is_long_running_request(path) {
             request = request.timeout(long_running_request_timeout(path));
         }
-        let response = request.send().await?;
+        let response = self.execute(request).await?;
         decode_json_response(response).await
     }
 
@@ -258,8 +353,7 @@ impl NodeRuntimeClient {
     ) -> anyhow::Result<T> {
         let url = self.build_uri(path);
         let response = self
-            .with_system_operation_context(self.client.delete(url), source, trace_id)
-            .send()
+            .execute(self.with_system_operation_context(self.client.delete(url), source, trace_id))
             .await?;
         decode_json_response(response).await
     }
@@ -272,9 +366,7 @@ impl NodeRuntimeClient {
     ) -> anyhow::Result<T> {
         let url = self.build_uri(path);
         let resp = self
-            .authorize(self.client.put(url))
-            .json(payload)
-            .send()
+            .execute(self.authorize(self.client.put(url)).json(payload))
             .await?;
         decode_json_response(resp).await
     }
@@ -282,17 +374,17 @@ impl NodeRuntimeClient {
     /// 发起 DELETE 请求并解析 JSON 响应。
     pub async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = self.build_uri(path);
-        let resp = self.authorize(self.client.delete(url)).send().await?;
+        let resp = self
+            .execute(self.authorize(self.client.delete(url)))
+            .await?;
         decode_json_response(resp).await
     }
 
     /// 读取领域接口并保留 Agent 返回的 HTTP 状态与稳定错误码。
     pub async fn get_domain<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
         let response = self
-            .authorize(self.client.get(self.build_uri(path)))
-            .send()
-            .await
-            .map_err(AgentClientError::from)?;
+            .execute(self.authorize(self.client.get(self.build_uri(path))))
+            .await?;
         decode_domain_response(path, response).await
     }
 
@@ -303,18 +395,19 @@ impl NodeRuntimeClient {
         payload: &B,
         context: &AgentOperationContext,
     ) -> ApiResult<T> {
-        let response = apply_operation_context(
-            self.authorize(self.client.put(self.build_uri(path))),
-            "user",
-            Some(context.actor_user_id),
-            &context.actor_name,
-            Some(&context.client_ip),
-            &context.trace_id,
-        )
-        .json(payload)
-        .send()
-        .await
-        .map_err(AgentClientError::from)?;
+        let response = self
+            .execute(
+                apply_operation_context(
+                    self.authorize(self.client.put(self.build_uri(path))),
+                    "user",
+                    Some(context.actor_user_id),
+                    &context.actor_name,
+                    Some(&context.client_ip),
+                    &context.trace_id,
+                )
+                .json(payload),
+            )
+            .await?;
         decode_domain_response(path, response).await
     }
 
@@ -325,18 +418,19 @@ impl NodeRuntimeClient {
         payload: &B,
         context: &AgentOperationContext,
     ) -> ApiResult<T> {
-        let response = apply_operation_context(
-            self.authorize(self.client.post(self.build_uri(path))),
-            "user",
-            Some(context.actor_user_id),
-            &context.actor_name,
-            Some(&context.client_ip),
-            &context.trace_id,
-        )
-        .json(payload)
-        .send()
-        .await
-        .map_err(AgentClientError::from)?;
+        let response = self
+            .execute(
+                apply_operation_context(
+                    self.authorize(self.client.post(self.build_uri(path))),
+                    "user",
+                    Some(context.actor_user_id),
+                    &context.actor_name,
+                    Some(&context.client_ip),
+                    &context.trace_id,
+                )
+                .json(payload),
+            )
+            .await?;
         decode_domain_response(path, response).await
     }
 
@@ -383,17 +477,16 @@ impl NodeRuntimeClient {
         path: &str,
         context: &AgentOperationContext,
     ) -> ApiResult<T> {
-        let response = apply_operation_context(
-            self.authorize(self.client.delete(self.build_uri(path))),
-            "user",
-            Some(context.actor_user_id),
-            &context.actor_name,
-            Some(&context.client_ip),
-            &context.trace_id,
-        )
-        .send()
-        .await
-        .map_err(AgentClientError::from)?;
+        let response = self
+            .execute(apply_operation_context(
+                self.authorize(self.client.delete(self.build_uri(path))),
+                "user",
+                Some(context.actor_user_id),
+                &context.actor_name,
+                Some(&context.client_ip),
+                &context.trace_id,
+            ))
+            .await?;
         decode_domain_response(path, response).await
     }
 
@@ -424,26 +517,12 @@ impl NodeRuntimeClient {
             req_builder = req_builder.timeout(long_running_request_timeout(uri_path));
         }
 
-        let result = req_builder.send().await;
+        let result = self.execute(req_builder).await;
         let resp = match result {
             Ok(resp) => resp,
             Err(err) => {
-                if uri_path.contains("/https/proxy/") {
-                    tracing::debug!(
-                        timeout = err.is_timeout(),
-                        connect = err.is_connect(),
-                        "Suite proxy connection failed"
-                    );
-                    return Err(AgentClientError::Other("节点套件 HTTPS 代理不可用".into()).into());
-                }
-                tracing::debug!(error = %err, "Node request failed");
-                if err.is_connect() {
-                    return Err(AgentClientError::Refused.into());
-                } else if err.is_timeout() {
-                    return Err(AgentClientError::Timeout.into());
-                } else {
-                    return Err(AgentClientError::Other(err.to_string()).into());
-                };
+                tracing::debug!(error=%err,"Node request failed");
+                return Err(err.into());
             }
         };
 
@@ -451,6 +530,41 @@ impl NodeRuntimeClient {
     }
 }
 
+/// 握手成功条件分别对应 HTTP/1.1 的 101 和 RFC 8441 的 200。
+pub enum SocketResponse {
+    Local(reqwest_websocket::UpgradeResponse),
+    Remote((axum::http::Response<hyper::body::Incoming>, Permit)),
+}
+impl SocketResponse {
+    pub fn accepted(&self) -> bool {
+        match self {
+            Self::Local(r) => r.status() == StatusCode::SWITCHING_PROTOCOLS,
+            Self::Remote((r, _)) => r.status() == StatusCode::OK,
+        }
+    }
+    pub fn into_inner(self) -> reqwest::Response {
+        match self {
+            Self::Local(r) => r.into_inner(),
+            Self::Remote((r, _)) => r
+                .map(|b| reqwest::Body::wrap_stream(Body::new(b).into_data_stream()))
+                .into(),
+        }
+    }
+    pub async fn into_websocket(self) -> anyhow::Result<BusinessSocket> {
+        anyhow::ensure!(self.accepted(), "Agent rejected websocket");
+        match self {
+            Self::Local(r) => Ok(Box::new(
+                r.into_websocket()
+                    .await?
+                    .sink_map_err(anyhow::Error::from)
+                    .map_err(anyhow::Error::from),
+            )),
+            Self::Remote((r, permit)) => {
+                Ok(veydeck_transport::extended_socket(hyper::upgrade::on(r).await?, permit).await)
+            }
+        }
+    }
+}
 async fn decode_domain_response<T: DeserializeOwned>(
     path: &str,
     response: reqwest::Response,
@@ -943,6 +1057,7 @@ mod tests {
                 .serve(app.into_make_service()),
         );
         let client = NodeRuntimeClient {
+            group: None,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_millis(50))
@@ -1013,7 +1128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn from_node_route_succeeds_with_active_session_endpoint() {
+    async fn remote_lease_without_channel_is_unavailable() {
         let pool = setup_test_db().await;
         let node_id = Uuid::new_v4().to_string();
         let now = Utc::now();
@@ -1061,9 +1176,6 @@ mod tests {
                 node_id: node_id.clone(),
                 agent_id: node_id.clone(),
                 lease_id: Uuid::new_v4().to_string(),
-                advertise_addr: Some("127.0.0.1".to_string()),
-                listen_addr: None,
-                listen_port: Some(18443),
                 server_name: None,
                 registered_at: now.to_rfc3339(),
                 lease_expires_at: (now + Duration::seconds(60)).to_rfc3339(),
@@ -1082,13 +1194,13 @@ mod tests {
         crate::models::node_sessions::upsert_session_command_access(
             &pool,
             &session_id,
-            crate::models::node_sessions::AgentCommandTransport::Https,
+            crate::models::node_sessions::AgentCommandTransport::Reverse,
             "test-command-credential-which-is-long-enough",
         )
         .await
         .unwrap();
 
         let client = NodeRuntimeClient::from_node_route(&pool, Some(&node_id)).await;
-        assert!(client.is_ok());
+        assert!(client.is_err());
     }
 }

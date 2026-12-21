@@ -33,7 +33,6 @@ pub struct NodeSummary {
     pub group_name: String,
     pub description: Option<String>,
     pub address: Option<String>,
-    pub service_port: Option<String>,
     pub status: String,
     pub tags: Vec<String>,
     pub metadata: Option<serde_json::Value>,
@@ -54,8 +53,7 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummary>
             n.metadata,
             n.last_seen_at,
             p.ssh_addr,
-            p.ssh_port,
-            p.expected_listen_port
+            p.ssh_port
         FROM nodes n
         LEFT JOIN node_provisioning p
           ON p.node_id = n.node_id
@@ -85,9 +83,6 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummary>
             group_name: row.try_get("group_name")?,
             description: row.try_get("description")?,
             address,
-            service_port: row
-                .try_get::<Option<i64>, _>("expected_listen_port")?
-                .map(|value| value.to_string()),
             status: row.try_get("status")?,
             tags,
             metadata,

@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 const DEFAULT_PRODUCTION_HOME: &str = "/opt/veydeck";
 const DEFAULT_DEV_DATA_DIR: &str = ".veydeck";
 pub const DEFAULT_RUNTIME_PROTOCOL_VERSION: &str = "1";
-pub const DEFAULT_AGENT_LISTEN_ADDR: &str = "[::]:7311";
 
 fn default_true() -> bool {
     true
@@ -25,8 +24,6 @@ fn default_false() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct AgentConfig {
     pub mode: Option<String>,
-    pub listen_addr: Option<String>,
-    pub agent_ip: Option<String>,
     pub agent_id: Option<String>,
     pub veydeck_url: Option<String>,
     pub enrollment_token: Option<String>,

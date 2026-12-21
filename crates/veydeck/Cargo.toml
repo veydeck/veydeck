@@ -9,7 +9,10 @@ veydeck-api = { workspace = true }
 veydeck-contracts = { workspace = true }
 veydeck-security = { workspace = true }
 veydeck-upgrade = { workspace = true }
+veydeck-transport = { path = "../veydeck-transport" }
 
+hyper = { version = "1", features = ["http2", "client", "server"] }
+hyper-util = { version = "0.1", features = ["service","tokio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

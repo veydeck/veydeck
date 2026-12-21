@@ -8,10 +8,8 @@ use std::sync::OnceLock;
 
 pub const DEFAULT_PRODUCTION_HOME: &str = "/opt/veydeck";
 pub const DEFAULT_SSH_PORT: &str = "22";
-pub const DEFAULT_AGENT_PORT: &str = "7311";
 pub const DEFAULT_CONTROLLER_PORT: u16 = 7310;
 pub const DEFAULT_CONTROLLER_PORT_STR: &str = "7310";
-pub const DEFAULT_AGENT_LISTEN_IP: &str = "[::]";
 const DEFAULT_DEV_DATA_DIR: &str = ".veydeck";
 const DEFAULT_AGENT_BINARY: &str = "/usr/local/bin/veydeck-agent";
 const DEFAULT_VEYDECKCTL_PATH: &str = "/usr/local/bin/veydeckctl";

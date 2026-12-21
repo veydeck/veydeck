@@ -16,7 +16,6 @@ pub struct NodeConnectionInput<'a> {
     pub auth_mode: Option<&'a str>,
     pub password: Option<&'a str>,
     pub private_key: Option<&'a str>,
-    pub service_port: Option<&'a str>,
     pub install_dir: Option<&'a str>,
     pub controller_url: Option<&'a str>,
 }
@@ -144,13 +143,6 @@ pub fn validate_partial_connection(input: &NodeConnectionInput<'_>) -> ApiResult
     if input.ssh_port.is_some() {
         validate_port(input.ssh_port, crate::config::DEFAULT_SSH_PORT, "SSH port")?;
     }
-    if input.service_port.is_some() {
-        validate_port(
-            input.service_port,
-            crate::config::DEFAULT_AGENT_PORT,
-            "agent port",
-        )?;
-    }
     if input
         .auth_mode
         .is_some_and(|mode| !matches!(mode, "password" | "key"))
@@ -212,7 +204,6 @@ mod tests {
             auth_mode: Some("key"),
             password: None,
             private_key: Some("~/.ssh/id_ed25519"),
-            service_port: Some("7311"),
             install_dir: Some("/opt"),
             controller_url: Some("https://controller.example.com:7310"),
         }
@@ -242,7 +233,6 @@ mod tests {
             auth_mode: None,
             password: None,
             private_key: None,
-            service_port: Some("7312"),
             install_dir: Some("/opt/veydeck"),
             controller_url: None,
         };

@@ -13,7 +13,6 @@ use ssh2::Session;
 use std::io::Read;
 
 const DEFAULT_SSH_PORT: &str = crate::config::DEFAULT_SSH_PORT;
-const DEFAULT_LISTEN_PORT: &str = crate::config::DEFAULT_AGENT_PORT;
 const CONTROLLER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REMOTE_AGENT_INSPECT_SCRIPT: &str = r#"sh -c '
 home=""
@@ -36,7 +35,11 @@ fi
 read_config() {
   key="$1"
   if [ -f "$config" ]; then
-    grep -E "^[[:space:]]*$key[[:space:]]*=" "$config" 2>/dev/null | tail -n 1 | sed -E "s/^[^=]+=//" | sed -E "s/^[[:space:]]*//" | sed -E "s/[[:space:]]*$//" | sed -E "s/^\"//" | sed -E "s/\"$//"
+    if [ -r "$config" ]; then
+      grep -E "^[[:space:]]*$key[[:space:]]*=" "$config" 2>/dev/null
+    else
+      sudo -n grep -E "^[[:space:]]*$key[[:space:]]*=" "$config" 2>/dev/null
+    fi | tail -n 1 | sed -E "s/^[^=]+=//" | sed -E "s/^[[:space:]]*//" | sed -E "s/[[:space:]]*$//" | sed -E "s/^\"//" | sed -E "s/\"$//"
   fi
 }
 agent_id=$(read_config agentId)
@@ -128,8 +131,27 @@ pub struct NodePrecheckResponse {
     pub systemd: NodePrecheckDetail,
     pub directory: NodePrecheckDetail,
     pub docker: NodePrecheckDetail,
-    pub port: NodePrecheckDetail,
     pub callback: NodePrecheckDetail,
+}
+
+impl NodePrecheckResponse {
+    /// 优先报告实际阻断部署的检查项，避免把未检测到 Agent 当成预检成功。
+    pub fn failure_message(&self) -> String {
+        let checks = [
+            &self.ssh,
+            &self.callback,
+            &self.os,
+            &self.permission,
+            &self.systemd,
+            &self.directory,
+            &self.service,
+        ];
+        checks
+            .into_iter()
+            .find(|item| item.is_failed())
+            .map(|item| item.message.clone())
+            .unwrap_or_else(|| self.agent_status.message.clone())
+    }
 }
 
 /// 目标机上已有 agent 的归属与阻断分类。
@@ -191,7 +213,6 @@ pub struct NodePrecheckInput {
     pub password: Option<String>,
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
-    pub service_port: Option<String>,
     pub install_dir: Option<String>,
     pub veydeck_url: Option<String>,
     pub expected_node_id: Option<String>,
@@ -205,7 +226,6 @@ struct RemotePrecheckCore {
     systemd: NodePrecheckDetail,
     directory: NodePrecheckDetail,
     docker: NodePrecheckDetail,
-    port: NodePrecheckDetail,
     callback: NodePrecheckDetail,
     remote_agent: RemoteAgentInspection,
     controller_conflict: bool,
@@ -228,10 +248,6 @@ pub async fn precheck_node(
         .auth_mode
         .clone()
         .unwrap_or_else(|| "password".to_string());
-    let service_port = input
-        .service_port
-        .clone()
-        .unwrap_or_else(|| DEFAULT_LISTEN_PORT.to_string());
     let install_dir = {
         let parent = input
             .install_dir
@@ -284,7 +300,6 @@ pub async fn precheck_node(
                     systemd: NodePrecheckDetail::skipped("Not executed"),
                     directory: NodePrecheckDetail::skipped("Not executed"),
                     docker: NodePrecheckDetail::skipped("Not executed"),
-                    port: NodePrecheckDetail::skipped("Not executed"),
                     callback: NodePrecheckDetail::skipped("Not executed"),
                     remote_agent: RemoteAgentInspection::default(),
                     controller_conflict: false,
@@ -297,22 +312,6 @@ pub async fn precheck_node(
             .unwrap_or_else(|err| {
                 failed_precheck_detail(&err, "Failed to inspect controller callback")
             });
-        if callback_detail.is_failed() {
-            return Ok(RemotePrecheckCore {
-                ssh: ssh_detail,
-                os: NodePrecheckDetail::skipped("Not executed"),
-                permission: NodePrecheckDetail::skipped("Not executed"),
-                service: NodePrecheckDetail::skipped("Not executed"),
-                systemd: NodePrecheckDetail::skipped("Not executed"),
-                directory: NodePrecheckDetail::skipped("Not executed"),
-                docker: NodePrecheckDetail::skipped("Not executed"),
-                port: NodePrecheckDetail::skipped("Not executed"),
-                callback: callback_detail,
-                remote_agent: RemoteAgentInspection::default(),
-                controller_conflict: false,
-            });
-        }
-
         let os_detail = check_os(&session)
             .unwrap_or_else(|err| failed_precheck_detail(&err, "Failed to inspect OS"));
         let permission_detail = check_user_permission(&session).unwrap_or_else(|err| {
@@ -339,10 +338,6 @@ pub async fn precheck_node(
         let service_inspection_error = agent_inspection_error.or(controller_inspection_error);
         if let Some(err) = service_inspection_error {
             let service_detail = failed_precheck_detail(&err, "Failed to inspect existing service");
-            let port_detail = check_port_available(&session, &service_port, allow_existing_agent)
-                .unwrap_or_else(|err| {
-                    failed_precheck_detail(&err, "Failed to inspect service port")
-                });
             return Ok(RemotePrecheckCore {
                 ssh: ssh_detail,
                 os: os_detail,
@@ -351,7 +346,6 @@ pub async fn precheck_node(
                 systemd: systemd_detail,
                 directory: directory_detail,
                 docker: docker_detail,
-                port: port_detail,
                 callback: callback_detail,
                 remote_agent,
                 controller_conflict: false,
@@ -359,10 +353,6 @@ pub async fn precheck_node(
         }
         if veydeck_conflict {
             let blocked_detail = NodePrecheckDetail::failed(node_conflict_message());
-            let port_detail = check_port_available(&session, &service_port, allow_existing_agent)
-                .unwrap_or_else(|err| {
-                    failed_precheck_detail(&err, "Failed to inspect service port")
-                });
             return Ok(RemotePrecheckCore {
                 ssh: ssh_detail,
                 os: os_detail,
@@ -371,7 +361,6 @@ pub async fn precheck_node(
                 systemd: systemd_detail,
                 directory: directory_detail,
                 docker: docker_detail,
-                port: port_detail,
                 callback: callback_detail,
                 remote_agent,
                 controller_conflict: true,
@@ -382,8 +371,6 @@ pub async fn precheck_node(
         } else {
             check_agent_absence(&remote_agent)
         };
-        let port_detail = check_port_available(&session, &service_port, allow_existing_agent)
-            .unwrap_or_else(|err| failed_precheck_detail(&err, "Failed to inspect service port"));
 
         Ok(RemotePrecheckCore {
             ssh: ssh_detail,
@@ -393,7 +380,6 @@ pub async fn precheck_node(
             systemd: systemd_detail,
             directory: directory_detail,
             docker: docker_detail,
-            port: port_detail,
             callback: callback_detail,
             remote_agent,
             controller_conflict: false,
@@ -423,7 +409,6 @@ pub async fn precheck_node(
         && !core.service.is_failed()
         && !core.systemd.is_failed()
         && !core.directory.is_failed()
-        && !core.port.is_failed()
         && !core.callback.is_failed()
         && (!agent_status.blocking || expected_existing_agent);
 
@@ -438,7 +423,6 @@ pub async fn precheck_node(
         systemd: core.systemd,
         directory: core.directory,
         docker: core.docker,
-        port: core.port,
         callback: core.callback,
     })
 }
@@ -548,35 +532,6 @@ fn check_agent_absence(remote_agent: &RemoteAgentInspection) -> NodePrecheckDeta
         )
     } else {
         NodePrecheckDetail::passed("No existing veydeck-agent detected")
-    }
-}
-
-fn check_port_available(
-    session: &Session,
-    service_port: &str,
-    allow_occupied: bool,
-) -> ApiResult<NodePrecheckDetail> {
-    let command = format!(
-        "sh -c 'if command -v ss >/dev/null 2>&1; then \
-        if ss -ltn | grep -q \":{port} \"; then echo busy; else echo free; fi; \
-        elif command -v netstat >/dev/null 2>&1; then \
-        if netstat -ltn | grep -q \":{port} \"; then echo busy; else echo free; fi; \
-        else echo unknown; fi'",
-        port = service_port
-    );
-    let output = run_remote_capture(session, &command)?;
-    match output.trim() {
-        "free" => Ok(NodePrecheckDetail {
-            status: NodePrecheckStatus::Passed,
-            message: "Port is available".to_string(),
-        }),
-        "busy" if allow_occupied => Ok(NodePrecheckDetail::warning(
-            "Port is occupied by an existing service",
-        )),
-        "busy" => Ok(NodePrecheckDetail::failed("Port is occupied")),
-        _ => Ok(NodePrecheckDetail::warning(
-            "Port inspection tool was not detected; check skipped",
-        )),
     }
 }
 

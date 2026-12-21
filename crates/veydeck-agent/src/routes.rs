@@ -58,6 +58,13 @@ pub(crate) fn state_api_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/runtime/health", get(runtime_health))
         .merge(controller_routes)
+        .with_state(state)
+}
+
+/// 容器仅能通过独立 UDS 访问运行时接口，仍需实例令牌和能力授权。
+pub(crate) fn suite_api_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/runtime/health", get(runtime_health))
         .merge(suite_operation_logs::router())
         .merge(suite_workloads::suite_workloads_router())
         .merge(crate::api::suite_services::router())
@@ -224,7 +231,29 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(suite_response.status(), StatusCode::NOT_FOUND);
+        let suite_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let suite_addr = suite_listener.local_addr().unwrap();
+        let suite = Router::new().nest("/api/v1/agent", suite_api_router(state));
+        let suite_server =
+            tokio::spawn(async move { axum::serve(suite_listener, suite).await.unwrap() });
+        let suite_response = client
+            .get(format!(
+                "http://{suite_addr}/api/v1/agent/suite-runtime/workloads"
+            ))
+            .bearer_auth("invalid-suite-token")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(suite_response.status(), StatusCode::FORBIDDEN);
+        let command = client
+            .get(format!("http://{suite_addr}/api/v1/agent/system/summary"))
+            .bearer_auth(controller_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(command.status(), StatusCode::NOT_FOUND);
+        suite_server.abort();
         assert!(
             suite_response
                 .text()

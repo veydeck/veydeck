@@ -31,8 +31,6 @@ use veydeck_contracts::terminal::{TerminalTicketConsumeRequest, TerminalTicketCo
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeNodePayload {
-    pub advertise_addr: Option<String>,
-    pub listen_port: Option<i64>,
     pub command_transport: String,
 }
 
@@ -72,6 +70,7 @@ pub struct RuntimeCallbackProbeResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollPayload {
+    pub signing_public_key: String,
     pub enrollment_token: String,
     pub node: RuntimeNodePayload,
     pub certificate_request: Option<CertificateRequestPayload>,
@@ -82,6 +81,8 @@ pub struct EnrollPayload {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPayload {
+    pub sequence: i64,
+    pub signature: String,
     pub agent_id: String,
     pub node: RuntimeNodePayload,
     pub compatibility: Option<RuntimeAgentCompatibilityPayload>,
@@ -95,7 +96,7 @@ pub struct HeartbeatPayload {
     pub session_id: String,
     pub lease_id: String,
     pub sequence: i64,
-    pub node: Option<RuntimeNodePayload>,
+
     pub resource: Option<veydeck_contracts::types::HostSystemSummary>,
     pub compatibility: Option<RuntimeAgentCompatibilityPayload>,
 }
@@ -538,15 +539,15 @@ pub async fn enroll(
         &payload.node.command_transport,
         &payload.command_credential,
     )?;
+    if hex::decode(&payload.signing_public_key).map_or(true, |k| k.len() != 32) {
+        return Err(ApiError::validation("invalid Agent public key"));
+    }
     let mut platform_log = OperationEventBuilder::new("runtime-agent", "runtime_enroll", addr.ip())
         .module(LogModule::System)
-        .target_type("node")
-        .metadata(json!({ "advertise_addr": payload.node.advertise_addr.clone(), "listen_port": payload.node.listen_port }));
+        .target_type("node");
     let result = node_runtime::enroll_node(
         &state.metadata_db,
         &payload.enrollment_token,
-        payload.node.advertise_addr,
-        payload.node.listen_port,
         payload
             .certificate_request
             .as_ref()
@@ -560,6 +561,14 @@ pub async fn enroll(
     .await;
     let response = match result {
         Ok(result) => {
+            let bound=sqlx::query("UPDATE node_identities SET signing_public_key=?, register_sequence=0 WHERE agent_id=?")
+                .bind(&payload.signing_public_key).bind(&result.agent_id).execute(&state.metadata_db).await?;
+            if bound.rows_affected() != 1 {
+                return Err(ApiError::forbidden(
+                    ErrorCode::AuthForbidden,
+                    "Agent identity mismatch",
+                ));
+            }
             store_command_access(
                 &state.metadata_db,
                 &result.session_id,
@@ -570,19 +579,22 @@ pub async fn enroll(
             runtime_metrics::record_enroll(true);
             platform_log = platform_log.target_id(&result.node_id).set_success();
 
-            let state_clone = Arc::clone(&state);
-            let agent_id = result.agent_id.clone();
-            tokio::spawn(async move {
-                if let Err(err) =
-                    crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id).await
-                {
-                    tracing::error!(
-                        node_id = %agent_id,
-                        error = %err,
-                        "Failed to reconcile scheduled tasks"
-                    );
-                }
-            });
+            if result.agent_id == "local" {
+                let state_clone = Arc::clone(&state);
+                let agent_id = result.agent_id.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id)
+                            .await
+                    {
+                        tracing::error!(
+                            node_id = %agent_id,
+                            error = %err,
+                            "Failed to reconcile scheduled tasks"
+                        );
+                    }
+                });
+            }
 
             Ok(ApiResponse::success_with_raw(
                 "Node enrolled",
@@ -608,6 +620,36 @@ pub async fn enroll(
     response
 }
 
+/// 校验本机持有的独立签名密钥，并通过数据库条件更新拒绝并发重放。
+async fn verify_registration(
+    pool: &crate::state::DbPool,
+    payload: &RegisterPayload,
+) -> ApiResult<()> {
+    let denied = || ApiError::forbidden(ErrorCode::AuthForbidden, "invalid Agent registration");
+    let public:String=sqlx::query_scalar("SELECT i.signing_public_key FROM node_identities i JOIN nodes n ON n.node_id=i.node_id WHERE i.agent_id=? AND i.certificate_status='active' AND n.status!='retired' AND i.signing_public_key IS NOT NULL")
+        .bind(&payload.agent_id).fetch_optional(pool).await?.ok_or_else(denied)?;
+    let key = ring::signature::UnparsedPublicKey::new(
+        &ring::signature::ED25519,
+        hex::decode(&public).map_err(|_| denied())?,
+    );
+    let statement = veydeck_transport::registration_statement(
+        &payload.agent_id,
+        payload.sequence,
+        &payload.command_credential,
+    );
+    key.verify(
+        &statement,
+        &hex::decode(&payload.signature).map_err(|_| denied())?,
+    )
+    .map_err(|_| denied())?;
+    let changed=sqlx::query("UPDATE node_identities SET register_sequence=? WHERE agent_id=? AND signing_public_key=? AND register_sequence<? AND certificate_status='active'")
+        .bind(payload.sequence).bind(&payload.agent_id).bind(public).bind(payload.sequence).execute(pool).await?;
+    if changed.rows_affected() != 1 {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 pub async fn register(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -627,20 +669,16 @@ pub async fn register(
             ));
         }
         node_runtime::ensure_local_runtime_identity(&state.metadata_db).await?;
+    } else {
+        verify_registration(&state.metadata_db, &payload).await?;
     }
     let controller_compatibility = ensure_runtime_agent_compatible(payload.compatibility.as_ref())?;
-    let mut platform_log = OperationEventBuilder::new("runtime-agent", "runtime_register", addr.ip())
-        .module(LogModule::System)
-        .target_type("agent")
-        .target_id(&payload.agent_id)
-        .metadata(json!({ "advertise_addr": payload.node.advertise_addr.clone(), "listen_port": payload.node.listen_port }));
-    let result = node_runtime::register_node(
-        &state.metadata_db,
-        &payload.agent_id,
-        payload.node.advertise_addr,
-        payload.node.listen_port,
-    )
-    .await;
+    let mut platform_log =
+        OperationEventBuilder::new("runtime-agent", "runtime_register", addr.ip())
+            .module(LogModule::System)
+            .target_type("agent")
+            .target_id(&payload.agent_id);
+    let result = node_runtime::register_node(&state.metadata_db, &payload.agent_id).await;
     match result {
         Ok(result) => {
             store_command_access(
@@ -654,19 +692,22 @@ pub async fn register(
             platform_log = platform_log.set_success();
             platform_log.finish_runtime_register_success(&state.metadata_db);
 
-            let state_clone = Arc::clone(&state);
-            let agent_id = result.agent_id.clone();
-            tokio::spawn(async move {
-                if let Err(err) =
-                    crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id).await
-                {
-                    tracing::error!(
-                        node_id = %agent_id,
-                        error = %err,
-                        "Failed to reconcile scheduled tasks"
-                    );
-                }
-            });
+            if result.agent_id == "local" {
+                let state_clone = Arc::clone(&state);
+                let agent_id = result.agent_id.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        crate::services::task_sync::reconcile_agent_tasks(&state_clone, &agent_id)
+                            .await
+                    {
+                        tracing::error!(
+                            node_id = %agent_id,
+                            error = %err,
+                            "Failed to reconcile scheduled tasks"
+                        );
+                    }
+                });
+            }
 
             Ok(ApiResponse::success_with_raw(
                 "Node registered",
@@ -728,7 +769,7 @@ fn validate_command_access(
     }
     match (is_local, transport) {
         (true, "uds") => Ok(crate::models::node_sessions::AgentCommandTransport::Uds),
-        (false, "https") => Ok(crate::models::node_sessions::AgentCommandTransport::Https),
+        (false, "reverse") => Ok(crate::models::node_sessions::AgentCommandTransport::Reverse),
         _ => Err(ApiError::BadRequest(
             "Agent command transport does not match node topology".to_string(),
         )),
@@ -748,11 +789,6 @@ pub async fn heartbeat(
         &payload.session_id,
         &payload.lease_id,
         payload.sequence,
-        payload
-            .node
-            .as_ref()
-            .and_then(|node| node.advertise_addr.clone()),
-        payload.node.as_ref().and_then(|node| node.listen_port),
         payload.resource,
     )
     .await;
@@ -1080,6 +1116,10 @@ pub fn runtime_router() -> Router<Arc<AppState>> {
         .route("/callback-probe", get(callback_probe))
         .route("/enroll", post(enroll))
         .route("/register", post(register))
+        .route(
+            "/tunnel/{kind}",
+            get(crate::services::node_connection::connect),
+        )
         .route("/heartbeat", post(heartbeat))
         .route("/deregister", post(deregister))
         .route("/terminal-tickets/consume", post(consume_terminal_ticket))
@@ -1109,10 +1149,10 @@ mod tests {
     fn command_access_transport_is_bound_to_node_topology() {
         let credential = "ab".repeat(32);
         assert!(validate_command_access(true, "uds", &credential).is_ok());
-        assert!(validate_command_access(false, "https", &credential).is_ok());
-        assert!(validate_command_access(true, "https", &credential).is_err());
+        assert!(validate_command_access(false, "reverse", &credential).is_ok());
+        assert!(validate_command_access(true, "reverse", &credential).is_err());
         assert!(validate_command_access(false, "uds", &credential).is_err());
-        assert!(validate_command_access(false, "https", "too-short").is_err());
+        assert!(validate_command_access(false, "reverse", "too-short").is_err());
     }
 
     #[test]
@@ -1122,6 +1162,59 @@ mod tests {
         assert!(is_loopback_peer("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_loopback_peer("10.0.0.41".parse().unwrap()));
         assert!(!is_loopback_peer("::ffff:10.0.0.41".parse().unwrap()));
+    }
+
+    /// 有效签名只能消费一次，替换命令凭据或撤销身份后都不能取得会话。
+    #[tokio::test]
+    async fn registration_requires_current_key_and_fresh_sequence() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pool = crate::test_support::setup_test_db().await;
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        sqlx::query("INSERT INTO nodes(node_id,name,normalized_name,status) VALUES ('test','test','test','online')")
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO node_identities (identity_id,node_id,agent_id,certificate_fingerprint,
+             certificate_status,public_key_algorithm,signing_public_key)
+             VALUES ('test','test','test','test','active','ed25519',?)",
+        )
+        .bind(hex::encode(key.public_key().as_ref()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let credential = "ab".repeat(32);
+        let sign = |seq| {
+            hex::encode(
+                key.sign(&veydeck_transport::registration_statement(
+                    "test",
+                    seq,
+                    &credential,
+                ))
+                .as_ref(),
+            )
+        };
+        let mut payload = RegisterPayload {
+            sequence: 1,
+            signature: sign(1),
+            agent_id: "test".into(),
+            node: RuntimeNodePayload {
+                command_transport: "reverse".into(),
+            },
+            compatibility: None,
+            command_credential: "cd".repeat(32),
+        };
+        assert!(verify_registration(&pool, &payload).await.is_err());
+        payload.command_credential = credential.clone();
+        verify_registration(&pool, &payload).await.unwrap();
+        assert!(verify_registration(&pool, &payload).await.is_err());
+        payload.sequence = 2;
+        payload.signature = sign(2);
+        sqlx::query(
+            "UPDATE node_identities SET certificate_status='revoked' WHERE agent_id='test'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(verify_registration(&pool, &payload).await.is_err());
     }
 
     #[tokio::test]
@@ -1150,9 +1243,6 @@ mod tests {
                 node_id: "node-81".to_string(),
                 agent_id: "agent-81".to_string(),
                 lease_id: "lease-81".to_string(),
-                advertise_addr: None,
-                listen_addr: None,
-                listen_port: None,
                 server_name: Some("节点 81".to_string()),
                 registered_at: "2026-07-31T00:00:00Z".to_string(),
                 lease_expires_at: (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),

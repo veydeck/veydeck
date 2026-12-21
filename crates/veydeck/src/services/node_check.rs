@@ -3,7 +3,7 @@
 use crate::crypto::decrypt_optional;
 use crate::models::node_provisioning::{NodeProvisioningRecord, get_node_provisioning_by_node_id};
 use crate::models::node_runtime_client::NodeRuntimeClient;
-use crate::models::node_sessions::resolve_active_session_endpoint;
+
 use crate::services::node_observation;
 use crate::services::node_precheck::NodePrecheckStatus;
 use crate::services::node_target_guard::open_ssh_session;
@@ -303,17 +303,9 @@ async fn check_node_service(record: &NodeProvisioningRecord) -> ApiResult<NodeCh
 async fn check_node_api(
     pool: &DbPool,
     node_id: &str,
-    provisioning: &NodeProvisioningRecord,
+    _provisioning: &NodeProvisioningRecord,
 ) -> ApiResult<(HostSystemSummary, Option<DockerStatusSummary>)> {
-    let client = match resolve_active_session_endpoint(pool, node_id).await? {
-        Some(_) => NodeRuntimeClient::from_node_route(pool, Some(node_id)).await?,
-        None => {
-            let api_url = build_probe_endpoint(provisioning).ok_or_else(|| {
-                ApiError::BadRequest("node runtime endpoint must not be empty".to_string())
-            })?;
-            NodeRuntimeClient::from_api_url(api_url)?
-        }
-    };
+    let client = NodeRuntimeClient::from_node_route(pool, Some(node_id)).await?;
     let response: ApiResponse<HostSystemSummary> = client
         .get_json("/api/v1/agent/system/summary")
         .await
@@ -335,12 +327,6 @@ async fn check_node_docker_status(client: &NodeRuntimeClient) -> Option<DockerSt
         return None;
     }
     response.data
-}
-
-fn build_probe_endpoint(record: &NodeProvisioningRecord) -> Option<String> {
-    let addr = record.ssh_addr.as_deref()?;
-    let port = record.expected_listen_port?;
-    Some(format!("https://{}:{}", addr, port))
 }
 
 fn map_ssh_err(err: ssh2::Error) -> ApiError {

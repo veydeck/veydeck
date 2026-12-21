@@ -31,7 +31,7 @@ const TERMINAL_TICKET_HEADER: HeaderName = HeaderName::from_static("x-veydeck-te
 pub fn host_terminal_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/access", get(access))
-        .route("/ws", get(websocket))
+        .route("/ws", get(websocket).connect(websocket))
 }
 
 async fn access() -> Response {

@@ -6,17 +6,19 @@
 CREATE TABLE IF NOT EXISTS agent_identity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mode TEXT NOT NULL,
-    listen_addr TEXT,
-    agent_ip TEXT,
+    signing_key TEXT,
+    register_sequence INTEGER NOT NULL DEFAULT 0,
     agent_id TEXT,
-    cert_pem_enc TEXT,
-    key_pem_enc TEXT,
     veydeck_url TEXT,
-    enrollment_token TEXT,
     session_id TEXT,
     lease_id TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- 只保留已消费令牌的摘要，防止重启或 SSH 回滚旧配置时再次纳管。
+CREATE TABLE agent_consumed_enrollments (
+    token_hash TEXT PRIMARY KEY
 );
 
 CREATE TRIGGER IF NOT EXISTS set_agent_identity_updated_at
@@ -308,11 +310,12 @@ CREATE TABLE file_operation_task_items (
 );
 
 CREATE TABLE file_transfers (
+    download_generation INTEGER NOT NULL DEFAULT 0,
     id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
     direction TEXT NOT NULL CHECK (direction IN ('upload', 'download')),
     status TEXT NOT NULL CHECK (
-        status IN ('created', 'receiving', 'ready', 'streaming', 'completed', 'failed', 'cancelled', 'expired')
+        status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted', 'completed', 'failed', 'cancelled', 'expired')
     ),
     path TEXT NOT NULL,
     temporary_path TEXT,
@@ -331,7 +334,7 @@ CREATE TABLE file_transfers (
 
 CREATE INDEX idx_file_transfers_active_expires
     ON file_transfers (expires_at)
-    WHERE status IN ('created', 'receiving', 'ready', 'streaming');
+    WHERE status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted');
 
 -- 进程
 

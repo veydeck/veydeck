@@ -714,7 +714,7 @@ mod tests {
             ),
             (
                 "SELECT id FROM file_transfers WHERE expires_at <= unixepoch() \
-                 AND status IN ('created','receiving','ready','streaming')",
+                 AND status IN ('created','receiving','ready','streaming','interrupted')",
                 "idx_file_transfers_active_expires",
             ),
             (

@@ -21,7 +21,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
-use reqwest_websocket::{CloseCode, RequestBuilderExt};
+use reqwest_websocket::CloseCode;
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Arc};
 use veydeck_contracts::{
@@ -89,6 +89,7 @@ async fn websocket(
             "authenticated session contains an invalid client IP",
         )
     })?;
+    runtime_client.prepare_interactive().await?;
     let ticket = state
         .terminal_tickets
         .issue(TerminalTicketContext {
@@ -99,19 +100,19 @@ async fn websocket(
         })
         .map_err(|error| ApiError::internal(error.to_string()))?;
 
+    let mut ticket_headers = HeaderMap::new();
+    ticket_headers.insert(
+        TERMINAL_TICKET_HEADER,
+        ticket
+            .parse()
+            .map_err(|_| ApiError::internal("invalid ticket"))?,
+    );
     let upstream = runtime_client
-        .authorize_request(
-            runtime_client
-                .client
-                .get(runtime_client.build_ws_uri(AGENT_WS_PATH)),
-        )
-        .header(&TERMINAL_TICKET_HEADER, &ticket)
-        .upgrade()
-        .send()
+        .websocket(AGENT_WS_PATH, ticket_headers)
         .await;
     let upstream = match upstream {
         Ok(response) => {
-            if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            if !response.accepted() {
                 state.terminal_tickets.revoke(&ticket);
                 let rejection = AgentUpgradeRejection::from_response(response.into_inner()).await;
                 record_start_failure(
@@ -222,17 +223,17 @@ impl AgentUpgradeRejection {
 
 async fn bridge(
     client: axum::extract::ws::WebSocket,
-    upstream: reqwest_websocket::WebSocket,
+    upstream: veydeck_transport::BusinessSocket,
     audit: TerminalAuditContext,
 ) {
     let (mut client_sender, mut client_receiver) = client.split();
     let (mut upstream_sender, mut upstream_receiver) = upstream.split();
-    let client_to_agent = tokio::spawn(async move {
+    let client_to_agent = async move {
         while let Some(message) = client_receiver.next().await {
             let Ok(message) = message else { break };
             let (message, close) = client_to_upstream(message);
             if upstream_sender.send(message).await.is_err() || close {
-                break;
+                return;
             }
         }
         let _ = upstream_sender
@@ -241,9 +242,10 @@ async fn bridge(
                 reason: String::new(),
             })
             .await;
-    });
+    };
 
-    let agent_to_client = tokio::spawn(async move {
+    let agent_to_client = async move {
+        let mut can_close = true;
         let mut started = false;
         let mut ended = false;
         while let Some(message) = upstream_receiver.next().await {
@@ -251,6 +253,7 @@ async fn bridge(
             audit_control_message(&audit, &message, &mut started, &mut ended);
             let (message, close) = upstream_to_client(message);
             if client_sender.send(message).await.is_err() || close {
+                can_close = false;
                 break;
             }
         }
@@ -264,9 +267,11 @@ async fn bridge(
                 LogStatus::Failed,
             );
         }
-        let _ = client_sender.send(Message::Close(None)).await;
-    });
-    let _ = tokio::join!(client_to_agent, agent_to_client);
+        if can_close {
+            let _ = client_sender.send(Message::Close(None)).await;
+        }
+    };
+    veydeck_transport::relay(client_to_agent, agent_to_client).await;
 }
 
 fn audit_control_message(

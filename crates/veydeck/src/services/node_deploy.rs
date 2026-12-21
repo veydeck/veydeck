@@ -98,14 +98,12 @@ where
 }
 
 const DEFAULT_SSH_PORT: &str = crate::config::DEFAULT_SSH_PORT;
-const DEFAULT_LISTEN_PORT: &str = crate::config::DEFAULT_AGENT_PORT;
 const DEFAULT_INSTALL_DIR: &str = crate::config::DEFAULT_PRODUCTION_HOME;
 
 /// 节点部署接口请求载荷。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeDeployPayload {
-    pub listen_addr: Option<String>,
     pub veydeck_url: Option<String>,
 }
 
@@ -122,8 +120,6 @@ pub struct NodeDeployInput {
     pub private_key: Option<String>,
     pub private_key_passphrase: Option<String>,
     pub install_dir: String,
-    pub service_port: String,
-    pub listen_addr: String,
     pub veydeck_url: String,
     pub enrollment_token: String,
     pub allow_existing_agent: bool,
@@ -248,10 +244,6 @@ async fn operate_node(
         .ssh_port
         .map(|value| value.to_string())
         .unwrap_or_else(|| DEFAULT_SSH_PORT.to_string());
-    let service_port = record
-        .expected_listen_port
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| DEFAULT_LISTEN_PORT.to_string());
     let install_dir = if record.install_dir.is_empty() {
         DEFAULT_INSTALL_DIR.to_string()
     } else {
@@ -261,9 +253,6 @@ async fn operate_node(
         .ssh_auth_mode
         .unwrap_or_else(|| "password".to_string());
     let veydeck_url = resolve_veydeck_url_override(payload.veydeck_url.as_deref())?;
-    let listen_addr = payload
-        .listen_addr
-        .unwrap_or_else(|| format!("{}:{service_port}", crate::config::DEFAULT_AGENT_LISTEN_IP));
 
     let password = decrypt_optional(record.ssh_password_ciphertext).map_err(|_| {
         ApiError::Internal("failed to decrypt SSH password; check key configuration".to_string())
@@ -297,7 +286,6 @@ async fn operate_node(
             password: password.clone(),
             private_key: private_key.clone(),
             private_key_passphrase: private_key_passphrase.clone(),
-            service_port: Some(service_port.clone()),
             install_dir: Some(install_parent),
             veydeck_url: Some(veydeck_url.clone()),
             expected_node_id,
@@ -307,7 +295,7 @@ async fn operate_node(
     if !precheck.passed {
         return Err(ApiError::conflict(
             veydeck_contracts::api::ErrorCode::NodePrecheckFailed,
-            precheck.agent_status.message,
+            precheck.failure_message(),
         ));
     }
     let precheck_valid_until = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
@@ -342,8 +330,6 @@ async fn operate_node(
         private_key: private_key.clone(),
         private_key_passphrase: private_key_passphrase.clone(),
         install_dir: install_dir.clone(),
-        service_port: service_port.clone(),
-        listen_addr,
         veydeck_url: veydeck_url.clone(),
         enrollment_token: issued.token.clone(),
         allow_existing_agent: !matches!(operation, NodeOperation::Deploy),
@@ -379,7 +365,6 @@ async fn operate_node(
                 ssh_user: user.clone(),
                 auth_mode: auth_mode.clone(),
                 install_dir: install_dir.clone(),
-                service_port: service_port.clone(),
                 veydeck_url: veydeck_url.clone(),
             },
         )
@@ -408,8 +393,6 @@ async fn operate_node(
                 private_key: private_key.clone(),
                 private_key_passphrase: private_key_passphrase.clone(),
                 install_dir: install_dir.clone(),
-                service_port: service_port.clone(),
-                listen_addr: String::new(),
                 veydeck_url: veydeck_url.clone(),
                 enrollment_token: String::new(),
                 allow_existing_agent: !matches!(operation, NodeOperation::Deploy),
@@ -442,8 +425,6 @@ async fn operate_node(
             private_key,
             private_key_passphrase,
             install_dir,
-            service_port,
-            listen_addr: String::new(),
             veydeck_url,
             enrollment_token: String::new(),
             allow_existing_agent: !matches!(operation, NodeOperation::Deploy),
@@ -480,13 +461,17 @@ pub async fn wait_for_agent_registration(
         .await?;
         let session = get_active_session_by_node_id(pool, node_id).await?;
         let now = Utc::now();
-        if registration_is_complete(
-            enrollment_status.as_deref(),
-            session.as_ref(),
-            node_id,
-            registered_after,
-            now,
-        ) {
+        if session
+            .as_ref()
+            .is_some_and(|s| crate::services::node_connection::lookup(&s.session_id).is_some())
+            && registration_is_complete(
+                enrollment_status.as_deref(),
+                session.as_ref(),
+                node_id,
+                registered_after,
+                now,
+            )
+        {
             update_registration_progress(
                 &progress_sender,
                 100,
@@ -812,7 +797,6 @@ pub async fn deploy_node_with(
 
     let addr_clone = input.addr.clone();
     let user_clone = input.user.clone();
-    let listen_addr_clone = input.listen_addr.clone();
     let install_dir_clone = input.install_dir.clone();
     let agent_bin_clone = agent_bin.clone();
     let veydeckctl_path_clone = veydeckctl_path.clone();
@@ -1046,29 +1030,36 @@ pub async fn deploy_node_with(
                 update_status(&logs, 80);
 
                 let agent_config = format!(
-                    "mode = \"remote\"\nlistenAddr = \"{}\"\nagentId = \"{}\"\nagentIp = \"{}\"\nveydeckUrl = \"{}\"\nenrollmentToken = \"{}\"\n",
-                    listen_addr_clone,
+                    "mode = \"remote\"\nagentId = \"{}\"\nveydeckUrl = \"{}\"\nenrollmentToken = \"{}\"\n",
                     agent_id_clone,
-                    addr_clone,
                     veydeck_url_clone,
                     enrollment_token_clone
                 );
+                // 配置携带一次性纳管令牌，上传时即限制读取权限，并避免共用临时文件。
+                let config_tmp = format!("/tmp/veydeck-agent-{}.toml", new_uuid_v7());
                 let mut config_file = sftp
-                    .create(Path::new("/tmp/veydeck-agent.toml"))
+                    .open_mode(
+                        &config_tmp,
+                        ssh2::OpenFlags::WRITE | ssh2::OpenFlags::EXCLUSIVE,
+                        0o600,
+                        ssh2::OpenType::File,
+                    )
                     .map_err(map_ssh_err)?;
-                config_file
-                    .write_all(agent_config.as_bytes())
-                    .map_err(ApiError::Io)?;
-                config_file.flush().map_err(ApiError::Io)?;
+                let uploaded = config_file.write_all(agent_config.as_bytes())
+                    .and_then(|_| config_file.flush());
                 drop(config_file);
-                run_remote(
+                let installed = uploaded.map_err(ApiError::Io).and_then(|_| run_remote(
                     &session,
                     &format!(
-                        "{}mv /tmp/veydeck-agent.toml {}/agent.toml",
+                        "{}install -m 600 {} {}/agent.toml",
                         sudo_prefix(use_sudo),
+                        shell_escape(&config_tmp),
                         shell_escape(&config_dir)
                     ),
-                )?;
+                ));
+                let cleanup = sftp.unlink(Path::new(&config_tmp)).map_err(map_ssh_err);
+                installed?;
+                cleanup?;
                 update_status(&logs, 85);
                 let mut install_dir_file = sftp
                     .create(Path::new("/tmp/veydeck-agent.install_dir"))
@@ -1225,7 +1216,7 @@ fn compensate_new_remote_deploy(
          {sudo}rm -f /etc/systemd/system/veydeck-agent.service \
          /usr/local/bin/veydeck-agent /usr/bin/veydeck-agent \
          /usr/local/bin/veydeckctl /usr/bin/veydeckctl \
-         /tmp/veydeck-agent /tmp/veydeckctl /tmp/veydeck-agent.toml \
+         /tmp/veydeck-agent /tmp/veydeckctl \
          /tmp/veydeck-agent.install_dir; \
          {sudo}rm -f {config}/agent.toml {config}/agent.install_dir {config}/node.role; \
          {sudo}systemctl daemon-reload",
@@ -1243,7 +1234,7 @@ fn prepare_remote_reprovision_backup(
 ) -> ApiResult<()> {
     let config_dir = format!("{}/config", install_dir.trim_end_matches('/'));
     let command = format!(
-        "{sudo}rm -rf {artifact}; {sudo}mkdir -p {artifact}; \
+        "{sudo}rm -rf {artifact}; {sudo}mkdir -m 700 {artifact} || exit 1; \
          [ ! -e /usr/local/bin/veydeck-agent ] || {sudo}cp -a /usr/local/bin/veydeck-agent {artifact}/veydeck-agent; \
          [ ! -e /usr/local/bin/veydeckctl ] || {sudo}cp -a /usr/local/bin/veydeckctl {artifact}/veydeckctl; \
          [ ! -e /etc/systemd/system/veydeck-agent.service ] || {sudo}cp -a /etc/systemd/system/veydeck-agent.service {artifact}/service; \
@@ -1680,9 +1671,6 @@ mod tests {
             node_id: "node-1".to_string(),
             agent_id: "node-1".to_string(),
             lease_id: "lease-1".to_string(),
-            advertise_addr: None,
-            listen_addr: None,
-            listen_port: None,
             server_name: None,
             registered_at: now.to_rfc3339(),
             lease_expires_at: (now + Duration::seconds(20)).to_rfc3339(),

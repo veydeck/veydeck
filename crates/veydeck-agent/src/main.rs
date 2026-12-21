@@ -1,27 +1,22 @@
 //! 服务入口：加载配置、初始化依赖并启动 HTTP 服务。
 
 use crate::models::identity::{
-    clear_runtime_session, ensure_identity_certs, load_or_init_identity, update_runtime_session,
+    clear_runtime_session, load_or_init_identity, update_runtime_session,
 };
 use crate::state::DbPool;
 use crate::types::AgentMode;
-use axum_server::tls_rustls::RustlsConfig;
 use clap::{Parser, Subcommand};
 use ring::rand::{SecureRandom, SystemRandom};
 use routes::create_router;
 use rustls::crypto::ring::default_provider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::WebPkiClientVerifier;
 use semver::Version;
 use shadow_rs::{formatcp, shadow};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::{net::UnixListener, signal, sync::watch};
 use veydeck_api::response::ApiResponse;
 use veydeck_contracts::paths::agent_socket_path;
-use veydeck_security::certs::AGENT_CA_CERT_PEM;
 use veydeck_security::client::build_tls_client;
 
 pub mod api;
@@ -30,6 +25,7 @@ pub mod crypto;
 pub mod db;
 pub mod errors;
 pub mod models;
+mod reverse_connection;
 pub mod routes;
 pub mod services;
 pub mod state;
@@ -90,7 +86,7 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
-    let mut identity = match load_or_init_identity(&pools_for_shutdown, config::get()).await {
+    let identity = match load_or_init_identity(&pools_for_shutdown, config::get()).await {
         Ok(identity) => identity,
         Err(err) => {
             tracing::error!(error = %err, "Failed to load Agent identity");
@@ -98,144 +94,68 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
-    let use_uds = identity.mode == AgentMode::Local;
-
-    if identity.mode == AgentMode::Remote && identity.agent_ip.is_none() {
-        tracing::warn!("Agent address missing, TLS identity may not match");
-    }
-
-    let (runtime_stop_tx, runtime_stop_rx) = watch::channel(false);
-    let mut runtime_stop_rx = Some(runtime_stop_rx);
-
-    if use_uds {
-        let socket_path = agent_socket_path();
-        if let Err(err) = services::suite_lifecycle::prepare_socket(&socket_path).await {
-            tracing::error!(error = %err, "Agent socket path is unavailable");
-            return std::process::ExitCode::FAILURE;
-        }
-
-        // 创建目录（如果不存在）
-        if let Some(dir) = socket_path.parent() {
-            fs::create_dir_all(dir).unwrap();
-        }
-    }
-
-    if use_uds {
-        let socket_path = agent_socket_path();
-        let listener = match UnixListener::bind(&socket_path) {
-            Ok(l) => l,
-            Err(err) => {
-                if err.kind() == std::io::ErrorKind::AddrInUse {
-                    tracing::error!("Failed to bind Agent socket: address already in use");
-                } else {
-                    tracing::error!(error = %err, "Failed to bind Agent socket");
-                }
-                return std::process::ExitCode::FAILURE;
-            }
-        };
-
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .expect("Failed to set socket file permissions");
-
-        tracing::info!("Agent local listener ready");
-        let suite_handle =
-            services::suite_lifecycle::spawn(Arc::clone(&app_state), runtime_stop_tx.subscribe());
-        let runtime_handle = tokio::spawn(run_runtime_supervisor(
-            pools_for_shutdown.clone(),
-            runtime_stop_rx
-                .take()
-                .expect("runtime supervisor receiver is missing"),
-            Arc::clone(&controller_runtime),
-        ));
-        let runtime_stop_tx_for_signal = runtime_stop_tx.clone();
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(async move {
-                shutdown_signal().await;
-                let _ = runtime_stop_tx_for_signal.send(true);
-                tracing::info!("Agent local listener shutting down");
-            })
-            .await
-            .unwrap();
-        let _ = suite_handle.await;
-        wait_for_runtime_supervisor(runtime_handle).await;
-
-        pools_for_shutdown.close().await;
-        tracing::info!("Agent database connection pool closed");
-        if tokio::fs::metadata(&socket_path).await.is_ok()
-            && let Err(err) = tokio::fs::remove_file(&socket_path).await
-        {
-            tracing::warn!(error = %err, "Failed to remove Agent UDS socket during shutdown");
-        }
-        return std::process::ExitCode::SUCCESS;
-    }
-
-    let listen_addr: SocketAddr = identity
-        .listen_addr
-        .clone()
-        .unwrap_or_else(|| self::config::DEFAULT_AGENT_LISTEN_ADDR.to_string())
-        .parse()
-        .expect("Invalid listen_addr in agent_identity");
-    let tls_config = match build_tls_config(&mut identity, &pools_for_shutdown).await {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::error!(error = %err, "Failed to configure TLS");
+    let runtime_path = veydeck_contracts::paths::runtime_socket_path();
+    let command_path = agent_socket_path();
+    let local = identity.mode == AgentMode::Local;
+    let runtime_listener = match bind_socket(&runtime_path).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(%error,"Runtime socket unavailable");
             return std::process::ExitCode::FAILURE;
         }
     };
+    let command_listener = if local {
+        match bind_socket(&command_path).await {
+            Ok(listener) => Some(listener),
+            Err(error) => {
+                tracing::error!(%error,"Command socket unavailable");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let (stop, stopped) = watch::channel(false);
+    let suite_handle = services::suite_lifecycle::spawn(Arc::clone(&app_state), stopped.clone());
+    let mut listeners = tokio::task::JoinSet::new();
+    let runtime_app =
+        axum::Router::new().nest("/api/v1/agent", routes::suite_api_router(app_state));
+    listeners.spawn(async move { axum::serve(runtime_listener, runtime_app).await });
+    if let Some(listener) = command_listener {
+        let commands = app.clone();
+        listeners.spawn(async move { axum::serve(listener, commands).await });
+    }
     let runtime_handle = tokio::spawn(run_runtime_supervisor(
         pools_for_shutdown.clone(),
-        runtime_stop_rx
-            .take()
-            .expect("runtime supervisor receiver is missing"),
+        stopped,
         controller_runtime,
+        app,
     ));
-
-    let suite_handle =
-        services::suite_lifecycle::spawn(Arc::clone(&app_state), runtime_stop_tx.subscribe());
-    tracing::info!(port = listen_addr.port(), "Starting Agent TLS listener");
-    let handle = axum_server::Handle::new();
-    let shutdown_handle = handle.clone();
-    let runtime_stop_tx_for_signal = runtime_stop_tx.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!(
-            active_connections = shutdown_handle.connection_count(),
-            "Agent TLS listener shutting down"
-        );
-        let _ = runtime_stop_tx_for_signal.send(true);
-        shutdown_handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
-    });
-
-    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
-        .acceptor(axum_server::accept::NoDelayAcceptor::new());
-    let mut server = axum_server::Server::bind(listen_addr)
-        .acceptor(acceptor)
-        .handle(handle);
-    // 与 Master 使用相同的分块接收窗口，避免分布式上传逐帧等待流控更新。
-    server
-        .http_builder()
-        .http2()
-        .initial_stream_window_size(8 * 1024 * 1024)
-        .initial_connection_window_size(16 * 1024 * 1024);
-    if let Err(err) = server
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-    {
-        if err.kind() == std::io::ErrorKind::AddrInUse {
-            tracing::error!("Failed to start Agent: address already in use");
-        } else {
-            tracing::error!(error = %err, "Failed to bind Agent listener");
-        }
-        return std::process::ExitCode::FAILURE;
-    }
-
-    let _ = runtime_stop_tx.send(true);
+    let result = tokio::select! {
+        _=shutdown_signal()=>std::process::ExitCode::SUCCESS,
+        ended=listeners.join_next()=>{tracing::error!(?ended,"Agent listener stopped");std::process::ExitCode::FAILURE}
+    };
+    let _ = stop.send(true);
     let _ = suite_handle.await;
     wait_for_runtime_supervisor(runtime_handle).await;
-
+    listeners.shutdown().await;
     pools_for_shutdown.close().await;
-    tracing::info!("Agent database connection pool closed");
-    std::process::ExitCode::SUCCESS
+    let _ = fs::remove_file(runtime_path);
+    if local {
+        let _ = fs::remove_file(command_path);
+    }
+    result
+}
+
+/// 只回收失效的套接字，不覆盖仍在服务的监听器或普通文件。
+async fn bind_socket(path: &std::path::Path) -> std::io::Result<UnixListener> {
+    services::suite_lifecycle::prepare_socket(path).await?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 /// 等待 supervisor 完成注销和本地会话清理。
@@ -264,6 +184,7 @@ fn load_env() {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EnrollRequest {
+    signing_public_key: String,
     enrollment_token: String,
     node: RuntimeNode,
     certificate_request: CertificateRequest,
@@ -274,6 +195,8 @@ struct EnrollRequest {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterRequest {
+    sequence: i64,
+    signature: String,
     agent_id: String,
     node: RuntimeNode,
     compatibility: RuntimeAgentCompatibility,
@@ -287,7 +210,6 @@ struct HeartbeatRequest {
     session_id: String,
     lease_id: String,
     sequence: i64,
-    node: RuntimeNode,
     resource: Option<veydeck_contracts::types::HostSystemSummary>,
     compatibility: RuntimeAgentCompatibility,
 }
@@ -295,8 +217,6 @@ struct HeartbeatRequest {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeNode {
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
     command_transport: String,
 }
 
@@ -407,20 +327,20 @@ struct RotateCertificateResponse {
 
 #[derive(Debug, Clone)]
 struct RuntimeSessionState {
+    command_credential: String,
     veydeck_url: String,
     agent_id: String,
     session_id: String,
     lease_id: String,
     heartbeat_interval_seconds: u64,
     heartbeat_sequence: i64,
-    advertise_addr: Option<String>,
-    listen_port: Option<i64>,
 }
 
 async fn run_runtime_supervisor(
     pool: DbPool,
     mut stop_rx: watch::Receiver<bool>,
     controller_runtime: Arc<services::controller_runtime::ControllerRuntime>,
+    app: axum::Router,
 ) {
     let mut connection = veydeck_api::logging::FailureState::default();
     let mut retry_delay_seconds = RUNTIME_RETRY_INITIAL_DELAY_SECONDS;
@@ -440,7 +360,14 @@ async fn run_runtime_supervisor(
                 controller_runtime
                     .set_session(&session.veydeck_url, &session.agent_id, &session.session_id)
                     .await;
-                let result = maintain_runtime_session(&pool, &mut stop_rx, session).await;
+                let result = if session.agent_id == "local" {
+                    maintain_runtime_session(&pool, &mut stop_rx, session).await
+                } else {
+                    tokio::select! {
+                        result=maintain_runtime_session(&pool,&mut stop_rx,session.clone())=>result,
+                        result=reverse_connection::run(&session,app.clone())=>result,
+                    }
+                };
                 controller_runtime.clear_session().await;
                 if let Err(err) = result {
                     if connection.failed(&err) {
@@ -570,22 +497,29 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
             .clone()
             .ok_or_else(|| anyhow::anyhow!("missing veydeck_url"))?,
     };
+    anyhow::ensure!(
+        veydeck_url.starts_with("https://"),
+        "controller must use HTTPS"
+    );
     let client = build_tls_client()?;
     let node = build_runtime_node(&identity);
     let compatibility = runtime_agent_compatibility();
-    let clear_enrollment_token = identity.enrollment_token.is_some();
+    let consumed_token = (identity.mode == AgentMode::Remote)
+        .then_some(identity.enrollment_token.as_deref())
+        .flatten();
     let command_credential = generate_command_credential()?;
 
-    let session = if identity.mode == AgentMode::Remote
-        && let Some(token) = identity.enrollment_token.clone()
-    {
+    let session = if let Some(token) = consumed_token {
+        use ring::signature::KeyPair;
+        let (key, _) = reverse_connection::identity(pool).await?;
         let response = client
             .post(format!(
                 "{}/api/v1/runtime/enroll",
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&EnrollRequest {
-                enrollment_token: token,
+                signing_public_key: hex::encode(key.public_key().as_ref()),
+                enrollment_token: token.to_owned(),
                 node: node.clone(),
                 certificate_request: CertificateRequest {
                     public_key_algorithm: "ed25519".to_string(),
@@ -614,12 +548,22 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing agent_id"))?,
         };
+        let (sequence, signature) = if identity.mode == AgentMode::Remote {
+            let (key, seq) = reverse_connection::identity(pool).await?;
+            let statement =
+                veydeck_transport::registration_statement(&agent_id, seq, &command_credential);
+            (seq, hex::encode(key.sign(&statement).as_ref()))
+        } else {
+            (0, String::new())
+        };
         let response = client
             .post(format!(
                 "{}/api/v1/runtime/register",
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&RegisterRequest {
+                sequence,
+                signature,
                 agent_id,
                 node: node.clone(),
                 compatibility: compatibility.clone(),
@@ -651,19 +595,18 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
         &session.agent_id,
         &session.session_id,
         &session.lease_id,
-        clear_enrollment_token,
+        consumed_token,
     )
     .await?;
 
     Ok(RuntimeSessionState {
+        command_credential,
         veydeck_url,
         agent_id: session.agent_id,
         session_id: session.session_id,
         lease_id: session.lease_id,
         heartbeat_interval_seconds: session.heartbeat_interval_seconds.max(1) as u64,
         heartbeat_sequence: 1,
-        advertise_addr: node.advertise_addr,
-        listen_port: node.listen_port,
     })
 }
 
@@ -950,15 +893,6 @@ async fn maintain_runtime_session(
                         session_id: session.session_id.clone(),
                         lease_id: session.lease_id.clone(),
                         sequence: session.heartbeat_sequence,
-                        node: RuntimeNode {
-                            advertise_addr: session.advertise_addr.clone(),
-                            listen_port: session.listen_port,
-                            command_transport: if session.agent_id == "local" {
-                                "uds".to_string()
-                            } else {
-                                "https".to_string()
-                            },
-                        },
                         resource,
                         compatibility: runtime_agent_compatibility(),
                     })
@@ -991,7 +925,7 @@ async fn maintain_runtime_session(
                     &session.agent_id,
                     &session.session_id,
                     &session.lease_id,
-                    false,
+                    None,
                 )
                 .await?;
                 ticker = tokio::time::interval(std::time::Duration::from_secs(
@@ -1085,18 +1019,10 @@ async fn rotate_runtime_certificate(
 fn build_runtime_node(identity: &crate::models::identity::AgentIdentity) -> RuntimeNode {
     match identity.mode {
         AgentMode::Local => RuntimeNode {
-            advertise_addr: None,
-            listen_port: None,
             command_transport: "uds".to_string(),
         },
         AgentMode::Remote => RuntimeNode {
-            advertise_addr: identity.agent_ip.clone(),
-            listen_port: identity
-                .listen_addr
-                .as_deref()
-                .and_then(|value| value.rsplit(':').next())
-                .and_then(|value| value.parse::<i64>().ok()),
-            command_transport: "https".to_string(),
+            command_transport: "reverse".to_string(),
         },
     }
 }
@@ -1123,79 +1049,6 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-}
-
-async fn build_tls_config(
-    identity: &mut crate::models::identity::AgentIdentity,
-    pool: &DbPool,
-) -> anyhow::Result<RustlsConfig> {
-    let sans = derive_sans(identity);
-    ensure_identity_certs(pool, identity, &sans).await?;
-
-    let cert_pem = identity
-        .cert_pem
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Missing agent certificate"))?;
-    let key_pem = identity
-        .key_pem
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Missing agent private key"))?;
-
-    let mut chain_pem = Vec::new();
-    chain_pem.extend_from_slice(cert_pem);
-    chain_pem.extend_from_slice(AGENT_CA_CERT_PEM);
-
-    let certs = load_certs_from_bytes(&chain_pem)?;
-    let key = load_private_key_from_bytes(key_pem)?;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in load_certs_from_bytes(AGENT_CA_CERT_PEM)? {
-        roots.add(cert)?;
-    }
-
-    let client_auth = WebPkiClientVerifier::builder(roots.into())
-        .build()
-        .map_err(|err| anyhow::anyhow!("Failed to build client verifier: {}", err))?;
-    let config = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(client_auth)
-        .with_single_cert(certs, key)?;
-
-    Ok(RustlsConfig::from_config(std::sync::Arc::new(config)))
-}
-
-fn derive_sans(identity: &crate::models::identity::AgentIdentity) -> Vec<String> {
-    let mut sans = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "host.docker.internal".to_string(),
-    ];
-    if let Some(ip) = identity.agent_ip.as_ref() {
-        if !sans.contains(ip) {
-            sans.push(ip.clone());
-        }
-        return sans;
-    }
-    if let Some(listen) = identity.listen_addr.as_ref()
-        && let Some((host, _)) = listen.split_once(':')
-        && host != "0.0.0.0"
-        && host != "127.0.0.1"
-    {
-        let host = host.trim_matches(['[', ']']);
-        if !sans.iter().any(|value| value == host) {
-            sans.push(host.to_string());
-        }
-    }
-    sans
-}
-
-fn load_certs_from_bytes(data: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = std::io::Cursor::new(data);
-    Ok(rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?)
-}
-
-fn load_private_key_from_bytes(data: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let mut reader = std::io::Cursor::new(data);
-    rustls_pemfile::private_key(&mut reader)?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in embedded key"))
 }
 
 #[cfg(test)]

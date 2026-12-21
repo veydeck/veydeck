@@ -62,7 +62,11 @@ pub fn apply_node_state_transition(
             NodeStatus::AwaitingRegistration
         }
         (NodeStatus::Online, NodeStateEvent::DeploymentPrepared) => NodeStatus::Online,
-        (NodeStatus::Deploying, NodeStateEvent::RegisterSucceeded) => NodeStatus::Online,
+        // SSH 回滚可能在部署任务已经失败后才重启旧 Agent，签名注册成功即恢复在线。
+        (
+            NodeStatus::Deploying | NodeStatus::DeployFailed | NodeStatus::Unreachable,
+            NodeStateEvent::RegisterSucceeded,
+        ) => NodeStatus::Online,
         (NodeStatus::AwaitingRegistration, NodeStateEvent::RegisterSucceeded) => NodeStatus::Online,
         (NodeStatus::Registered, NodeStateEvent::RegisterSucceeded) => NodeStatus::Online,
         (NodeStatus::Offline, NodeStateEvent::RegisterSucceeded) => NodeStatus::Online,
@@ -171,6 +175,21 @@ mod tests {
     use crate::models::nodes::{NewNodeRecord, NodeStatus, get_node_by_id, insert_node};
     use crate::test_support::setup_test_db;
     use uuid::Uuid;
+
+    /// 失败任务不应阻止原身份重连，退役节点仍禁止重新上线。
+    #[test]
+    fn signed_registration_recovers_after_rollback() {
+        for status in [NodeStatus::DeployFailed, NodeStatus::Unreachable] {
+            assert_eq!(
+                apply_node_state_transition(status, NodeStateEvent::RegisterSucceeded).unwrap(),
+                NodeStatus::Online
+            );
+        }
+        assert!(
+            apply_node_state_transition(NodeStatus::Retired, NodeStateEvent::RegisterSucceeded)
+                .is_err()
+        );
+    }
 
     #[test]
     fn state_transition_matrix_covers_veydeck_paths() {

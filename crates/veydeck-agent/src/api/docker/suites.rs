@@ -12,7 +12,6 @@ use lifecycle::{apply_managed_suite, set_desired_state};
 
 use crate::api::suite_workloads;
 use crate::config;
-use crate::services::agent_runtime::CommandTransport;
 use crate::services::suite_lifecycle;
 use crate::state::AppState;
 use crate::types::{AgentError, ApiError, ApiResponse, ApiResult};
@@ -37,7 +36,6 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use veydeck_contracts::api::ErrorCode;
-use veydeck_security::certs::{AGENT_CA_CERT_PEM, issue_client_cert};
 
 const SUITE_NETWORK_NAME: &str = "veydeck-suite-network";
 const COMPOSE_FILE_NAME: &str = "compose.yaml";
@@ -196,12 +194,6 @@ enum SuiteRuntimeEndpoint {
     Unix {
         socket_path: String,
         base_url: String,
-    },
-    Https {
-        base_url: String,
-        ca_path: String,
-        client_cert_path: String,
-        client_key_path: String,
     },
 }
 
@@ -1104,7 +1096,7 @@ pub(crate) fn suite_project_dir(project: &str) -> PathBuf {
 }
 
 async fn prepare_suite_runtime_files(
-    state: &Arc<AppState>,
+    _state: &Arc<AppState>,
     payload: &SuiteInstallRequest,
     dir: &FsPath,
 ) -> ApiResult<Option<SuiteAgentGrant>> {
@@ -1113,14 +1105,6 @@ async fn prepare_suite_runtime_files(
     };
     let runtime_dir = dir.join(SUITE_RUNTIME_DIR_NAME);
     tokio::fs::create_dir_all(&runtime_dir).await?;
-    let cert = issue_client_cert(&format!(
-        "suite:{}:{}",
-        payload.suite_id, payload.instance_id
-    ))
-    .map_err(|err| ApiError::Internal(format!("failed to issue suite client cert: {err}")))?;
-    tokio::fs::write(runtime_dir.join("agent-client.crt"), &cert.cert_pem).await?;
-    tokio::fs::write(runtime_dir.join("agent-client.key"), &cert.key_pem).await?;
-    tokio::fs::write(runtime_dir.join("agent-ca.crt"), AGENT_CA_CERT_PEM).await?;
     let token = generate_suite_access_token()?;
     atomic_write(
         &runtime_dir.join(SUITE_RUNTIME_TOKEN_FILE),
@@ -1128,14 +1112,7 @@ async fn prepare_suite_runtime_files(
     )
     .await?;
     set_secret_file_permissions(&runtime_dir.join(SUITE_RUNTIME_TOKEN_FILE)).await?;
-    write_suite_runtime_descriptor(state, payload, dir, &runtime_dir, access).await?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let key_path = runtime_dir.join("agent-client.key");
-        tokio::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).await?;
-    }
+    write_suite_runtime_descriptor(payload, dir, &runtime_dir, access).await?;
 
     Ok(Some(SuiteAgentGrant {
         services: access.services.clone(),
@@ -1147,34 +1124,14 @@ async fn prepare_suite_runtime_files(
 }
 
 async fn write_suite_runtime_descriptor(
-    state: &Arc<AppState>,
     payload: &SuiteInstallRequest,
     dir: &FsPath,
     runtime_dir: &FsPath,
     access: &SuiteAgentAccess,
 ) -> ApiResult<()> {
-    let runtime = crate::services::agent_runtime::load(&state.metadata_db)
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to load agent identity: {err}")))?;
-    let endpoint = match runtime.command_transport {
-        CommandTransport::Uds => SuiteRuntimeEndpoint::Unix {
-            socket_path: format!(
-                "/run/veydeck-agent-socket/{}",
-                veydeck_contracts::paths::agent_socket_path()
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| ApiError::Internal("invalid socket filename".into()))?
-            ),
-            base_url: "http://local".to_string(),
-        },
-        CommandTransport::Https => SuiteRuntimeEndpoint::Https {
-            base_url: runtime.suite_command_base_url.clone().ok_or_else(|| {
-                ApiError::Internal("suite Agent HTTPS endpoint is unavailable".to_string())
-            })?,
-            ca_path: "/run/veydeck-agent/agent-ca.crt".to_string(),
-            client_cert_path: "/run/veydeck-agent/agent-client.crt".to_string(),
-            client_key_path: "/run/veydeck-agent/agent-client.key".to_string(),
-        },
+    let endpoint = SuiteRuntimeEndpoint::Unix {
+        socket_path: "/run/veydeck-agent-socket/runtime.sock".into(),
+        base_url: "http://local".into(),
     };
     let descriptor = SuiteRuntimeDescriptor {
         schema_version: 1,
@@ -1194,8 +1151,7 @@ async fn write_suite_runtime_descriptor(
         &descriptor,
     )
     .await?;
-    write_suite_runtime_override(dir, runtime_dir, payload, access, runtime.command_transport)
-        .await?;
+    write_suite_runtime_override(dir, runtime_dir, payload, access).await?;
     Ok(())
 }
 
@@ -1205,7 +1161,6 @@ async fn write_suite_runtime_override(
     runtime_dir: &FsPath,
     payload: &SuiteInstallRequest,
     access: &SuiteAgentAccess,
-    transport: CommandTransport,
 ) -> ApiResult<()> {
     let compose: serde_yaml::Value =
         serde_yaml::from_str(&tokio::fs::read_to_string(dir.join(COMPOSE_FILE_NAME)).await?)
@@ -1214,7 +1169,7 @@ async fn write_suite_runtime_override(
         .get("services")
         .and_then(serde_yaml::Value::as_mapping)
         .ok_or_else(|| ApiError::BadRequest("suite compose services are missing".into()))?;
-    let socket = veydeck_contracts::paths::agent_socket_path();
+    let socket = veydeck_contracts::paths::runtime_socket_path();
     let socket_dir = socket
         .parent()
         .ok_or_else(|| ApiError::Internal("socket directory is missing".into()))?;
@@ -1227,12 +1182,9 @@ async fn write_suite_runtime_override(
         if access.services.iter().any(|item| item == name) {
             let mut volumes = vec![json!({"type": "bind", "source": runtime_dir,
                 "target": "/run/veydeck-agent", "read_only": true, "bind": {"create_host_path": false}})];
-            if transport == CommandTransport::Uds {
-                volumes.push(json!({"type": "bind", "source": socket_dir,
+
+            volumes.push(json!({"type": "bind", "source": socket_dir,
                     "target": "/run/veydeck-agent-socket", "read_only": true, "bind": {"create_host_path": false}}));
-            } else {
-                service["extra_hosts"] = json!(["host.docker.internal:host-gateway"]);
-            }
             service["environment"] = json!({
                 "VEYDECK_SUITE_ID": payload.suite_id,
                 "VEYDECK_SUITE_INSTANCE_ID": payload.instance_id,

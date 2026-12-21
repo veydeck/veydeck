@@ -236,15 +236,9 @@ mod lifecycle_tests {
             services: vec!["app".into()],
             capabilities: vec!["workloads.manage".into()],
         };
-        write_suite_runtime_override(
-            &dir,
-            &dir.join("runtime"),
-            &payload,
-            &access,
-            CommandTransport::Uds,
-        )
-        .await
-        .unwrap();
+        write_suite_runtime_override(&dir, &dir.join("runtime"), &payload, &access)
+            .await
+            .unwrap();
         let output: Value = serde_json::from_slice(
             &tokio::fs::read(dir.join(SUITE_RUNTIME_OVERRIDE_FILE))
                 .await
@@ -258,7 +252,7 @@ mod lifecycle_tests {
         assert_eq!(
             mounts[1]["source"],
             json!(
-                veydeck_contracts::paths::agent_socket_path()
+                veydeck_contracts::paths::runtime_socket_path()
                     .parent()
                     .unwrap()
             )
@@ -267,28 +261,7 @@ mod lifecycle_tests {
             assert_eq!(mount["read_only"], true);
             assert_eq!(mount["bind"]["create_host_path"], false);
         }
-        write_suite_runtime_override(
-            &dir,
-            &dir.join("runtime"),
-            &payload,
-            &access,
-            CommandTransport::Https,
-        )
-        .await
-        .unwrap();
-        let output: Value = serde_json::from_slice(
-            &tokio::fs::read(dir.join(SUITE_RUNTIME_OVERRIDE_FILE))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            output["services"]["app"]["volumes"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert!(output["services"]["app"].get("extra_hosts").is_none());
         assert!(output["services"]["db"].get("volumes").is_none());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -394,7 +367,7 @@ mod docker_lifecycle_tests {
 
     /// 显式运行的真实 Docker/packet SDK 验证；使用独立的临时开发目录，不接触已有套件。
     #[tokio::test]
-    #[ignore = "requires Docker, packet image and isolated VEYDECK_DEV_HOME"]
+    #[ignore = "requires Docker, VEYDECK_TEST_PACKET_IMAGE and isolated VEYDECK_DEV_HOME"]
     async fn real_packet_sdk_reconnects_after_socket_replacement() {
         let home = PathBuf::from(
             std::env::var("VEYDECK_DEV_HOME").expect("set isolated VEYDECK_DEV_HOME"),
@@ -409,13 +382,13 @@ mod docker_lifecycle_tests {
         .unwrap();
         let state = Arc::new(crate::test_support::setup_test_state().await);
         ensure_suite_network(&state).await.unwrap();
-        let socket = veydeck_contracts::paths::agent_socket_path();
+        let socket = veydeck_contracts::paths::runtime_socket_path();
         tokio::fs::create_dir_all(socket.parent().unwrap())
             .await
             .unwrap();
         let app = axum::Router::new().nest(
             "/api/v1/agent",
-            crate::routes::state_api_router(state.clone()),
+            crate::routes::suite_api_router(state.clone()),
         );
         suite_lifecycle::prepare_socket(&socket).await.unwrap();
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -430,7 +403,8 @@ mod docker_lifecycle_tests {
                 .unwrap();
         });
         let project = format!("veydeck-lifecycle-test-{}", Uuid::new_v4().simple());
-        let compose = "services:\n  packet:\n    image: veydeck/packet:0.1.0-alpha.1\n    restart: unless-stopped\n";
+        // 此用例只需要镜像内的 SDK。没有声明 Web 入口时不能启动依赖入口证书的应用。
+        let compose = "services:\n  packet:\n    image: ${VEYDECK_TEST_PACKET_IMAGE:?set VEYDECK_TEST_PACKET_IMAGE}\n    entrypoint: [sleep, infinity]\n    restart: unless-stopped\n";
         let payload = SuiteInstallRequest {
             adopt_retained_data: false,
             resources: None,

@@ -413,6 +413,7 @@ fn transfer_status_text(status: FileTransferStatus) -> &'static str {
         FileTransferStatus::Receiving => "receiving",
         FileTransferStatus::Ready => "ready",
         FileTransferStatus::Streaming => "streaming",
+        FileTransferStatus::Interrupted => "interrupted",
         FileTransferStatus::Completed => "completed",
         FileTransferStatus::Failed => "failed",
         FileTransferStatus::Cancelled => "cancelled",

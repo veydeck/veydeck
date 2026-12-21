@@ -129,6 +129,7 @@ export type FileTransferStatus =
   | 'receiving'
   | 'ready'
   | 'streaming'
+  | 'interrupted'
   | 'completed'
   | 'failed'
   | 'cancelled'

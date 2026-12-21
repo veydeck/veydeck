@@ -69,7 +69,7 @@ pub fn spawn(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> tokio::ta
                 return;
             }
             let cycle = async {
-                if !listener_ready(&state).await? {
+                if !listener_ready().await? {
                     return Ok(());
                 }
                 crate::api::docker::suites::reconcile_projects(&state, &mut retries).await
@@ -93,38 +93,9 @@ pub fn spawn(state: Arc<AppState>, mut stop: watch::Receiver<bool>) -> tokio::ta
 }
 
 /// 通过本机健康接口确认监听器已就绪，不依赖 Master 会话。
-async fn listener_ready(state: &AppState) -> ApiResult<bool> {
-    use crate::services::agent_runtime::{self, CommandTransport};
-    let runtime = agent_runtime::load(&state.metadata_db)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
-    let client = match runtime.command_transport {
-        CommandTransport::Uds => {
-            reqwest::Client::builder().unix_socket(veydeck_contracts::paths::agent_socket_path())
-        }
-        CommandTransport::Https => {
-            // TLS 监听必须验证客户端证书，使用平台既有身份与 CA。
-            let client = veydeck_security::client::mtls_client_builder("suite-readiness")
-                .map_err(|error| ApiError::Internal(error.to_string()))?;
-            return Ok(client
-                .timeout(Duration::from_secs(2))
-                .build()
-                .map_err(|error| ApiError::Internal(error.to_string()))?
-                .get(format!(
-                    "https://127.0.0.1:{}/api/v1/agent/runtime/health",
-                    runtime
-                        .suite_command_base_url
-                        .as_deref()
-                        .unwrap_or("")
-                        .rsplit(':')
-                        .next()
-                        .unwrap_or("7311")
-                ))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success()));
-        }
-    };
+async fn listener_ready() -> ApiResult<bool> {
+    let client =
+        reqwest::Client::builder().unix_socket(veydeck_contracts::paths::runtime_socket_path());
     Ok(client
         .timeout(Duration::from_secs(2))
         .build()

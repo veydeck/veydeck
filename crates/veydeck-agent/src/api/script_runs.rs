@@ -26,7 +26,10 @@ pub fn script_run_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", post(start))
         .route("/{run_id}/cancel", post(cancel))
-        .route("/{run_id}/ws", get(terminal_websocket))
+        .route(
+            "/{run_id}/ws",
+            get(terminal_websocket).connect(terminal_websocket),
+        )
 }
 
 async fn terminal_websocket(

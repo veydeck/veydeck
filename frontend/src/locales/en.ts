@@ -3099,7 +3099,6 @@ const en = {
           systemd: 'Systemd availability',
           directory: 'Install Dir Permission',
           docker: 'Docker availability',
-          port: 'Port availability',
           callback: 'Controller Callback',
         },
       },
@@ -3130,7 +3129,6 @@ const en = {
         description: 'Description',
         installDir: 'Install Parent Dir',
         installDirPlaceholder: 'e.g. /opt, system will auto create veydeck subdirectory',
-        servicePort: 'Service Port',
         veydeckUrl: 'Controller Callback URL',
         veydeckUrlPlaceholder: 'e.g. https://controller.example.com:9443',
         veydeckUrlHint:

@@ -25,7 +25,6 @@ export interface NodeSummaryResponse {
   groupName: string
   description?: string
   address?: string
-  servicePort?: string
   status: string
   lifecycleStatus?: string
   runtimeStatus?: string
@@ -43,14 +42,12 @@ export interface NodeProvisioningResponse {
   sshAuthMode?: string
   installDir: string
   systemdServiceName: string
-  expectedListenPort?: number
   lastDeployResultStatus?: string
   lastDeployErrorSummary?: string
   lastDeployAt?: string
 }
 
 export interface NodeDeployPayload {
-  listenAddr?: string
   veydeckUrl?: string
 }
 
@@ -63,7 +60,6 @@ export interface NodePrecheckPayload {
   privateKey?: string
   privateKeyPassphrase?: string
   authMode?: string
-  servicePort?: string
   installDir?: string
   veydeckUrl?: string
 }
@@ -111,7 +107,6 @@ export interface NodePrecheckResponse {
   systemd: NodePrecheckDetail
   directory: NodePrecheckDetail
   docker: NodePrecheckDetail
-  port: NodePrecheckDetail
   callback: NodePrecheckDetail
 }
 
@@ -123,7 +118,6 @@ export interface NodeUpdatePayload {
   pwd?: string
   privateKey?: string
   privateKeyPassphrase?: string
-  servicePort?: string
   veydeckUrl?: string
 }
 
@@ -158,9 +152,6 @@ export interface NodeObservationResponse {
 export interface NodeSessionResponse {
   sessionId: string
   agentId: string
-  advertiseAddr?: string
-  listenAddr?: string
-  listenPort?: number
   registeredAt: string
   leaseExpiresAt: string
   lastHeartbeatAt?: string

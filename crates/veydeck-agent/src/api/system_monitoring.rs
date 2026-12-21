@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout};
 
 /// 只读订阅禁止传入任何主机路径或采集参数。
 pub fn system_monitoring_router() -> Router<Arc<AppState>> {
-    Router::new().route("/ws", get(subscribe))
+    Router::new().route("/ws", get(subscribe).connect(subscribe))
 }
 
 /// 握手成功后才启动采样。

@@ -174,7 +174,6 @@ CREATE TABLE IF NOT EXISTS node_provisioning (
     ssh_private_key_passphrase_ciphertext TEXT,
     install_dir TEXT NOT NULL DEFAULT '/opt/veydeck',
     systemd_service_name TEXT NOT NULL DEFAULT 'veydeck-agent.service',
-    expected_listen_port INTEGER,
     -- 节点实际回连主控使用的 URL，用于多网卡、跨网段和 NAT 场景下生成节点侧制品下载地址。
     veydeck_url TEXT,
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
@@ -228,6 +227,8 @@ BEGIN
 END;
 
 CREATE TABLE IF NOT EXISTS node_identities (
+    signing_public_key TEXT,
+    register_sequence INTEGER NOT NULL DEFAULT 0,
     identity_id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
@@ -262,9 +263,6 @@ CREATE TABLE IF NOT EXISTS node_sessions (
     node_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     lease_id TEXT NOT NULL,
-    advertise_addr TEXT,
-    listen_addr TEXT,
-    listen_port INTEGER,
     server_name TEXT,
     registered_at TEXT NOT NULL,
     lease_expires_at TEXT NOT NULL,
@@ -289,7 +287,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_node_sessions_active_node_id ON node_sessi
 
 CREATE TABLE IF NOT EXISTS node_session_command_access (
     session_id TEXT PRIMARY KEY,
-    transport TEXT NOT NULL CHECK (transport IN ('uds', 'https')),
+    transport TEXT NOT NULL CHECK (transport IN ('uds', 'reverse')),
     credential_ciphertext TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),

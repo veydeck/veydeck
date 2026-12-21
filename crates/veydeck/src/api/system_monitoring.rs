@@ -13,7 +13,7 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
-use reqwest_websocket::{Message as AgentMessage, RequestBuilderExt};
+use reqwest_websocket::Message as AgentMessage;
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 
@@ -38,12 +38,9 @@ async fn subscribe(
 
 /// 仅转发 Agent 快照，分别检测两段链路的存活状态；任何一端退出都释放另一端。
 async fn relay(mut socket: WebSocket, client: NodeRuntimeClient) {
-    let url = client.build_ws_uri("/api/v1/agent/system-monitoring/ws");
     let connect = async {
         let response = client
-            .authorize_request(client.client.get(url))
-            .upgrade()
-            .send()
+            .websocket("/api/v1/agent/system-monitoring/ws", Default::default())
             .await
             .ok()?;
         response.into_websocket().await.ok()

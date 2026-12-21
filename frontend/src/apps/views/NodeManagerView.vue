@@ -4,7 +4,6 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { upgradesApi, type UpgradeReleaseRecord } from '@/api/modules/upgrades'
-import { DEFAULT_AGENT_PORT } from '@/utils/constants'
 import {
   nodesApi,
   type NodeCheckResponse,
@@ -119,7 +118,6 @@ const createFormDefaults = () => ({
   privateKeyPassphrase: '',
   tags: '',
   installDir: '/opt',
-  servicePort: String(DEFAULT_AGENT_PORT),
   veydeckUrl: '',
 })
 const createForm = reactive(createFormDefaults())
@@ -136,7 +134,6 @@ const editForm = reactive({
   pwd: '',
   privateKey: '~/.ssh/id_ed25519',
   privateKeyPassphrase: '',
-  servicePort: '',
   veydeckUrl: '',
 })
 let originalFormJson = ''
@@ -644,7 +641,6 @@ const submitCreate = async () => {
           .filter(Boolean)
       : undefined,
     installDir: createForm.installDir || undefined,
-    servicePort: createForm.servicePort || undefined,
     veydeckUrl: createForm.veydeckUrl.trim() || undefined,
   }
   const precheckPayload = {
@@ -657,7 +653,6 @@ const submitCreate = async () => {
     privateKey: createForm.authMode === 'key' ? createForm.privateKey || undefined : undefined,
     privateKeyPassphrase:
       createForm.authMode === 'key' ? createForm.privateKeyPassphrase || undefined : undefined,
-    servicePort: createForm.servicePort || undefined,
     installDir: createForm.installDir || undefined,
     veydeckUrl: createForm.veydeckUrl.trim() || undefined,
   }
@@ -729,7 +724,6 @@ const startEdit = async (node: NodeSummary) => {
   editForm.pwd = ''
   editForm.privateKey = ''
   editForm.privateKeyPassphrase = ''
-  editForm.servicePort = node.servicePort ?? ''
   editForm.veydeckUrl = ''
 
   editDetailLoading.value = true
@@ -745,9 +739,6 @@ const startEdit = async (node: NodeSummary) => {
               editForm.port = prov.sshPort ? String(prov.sshPort) : parsed.port || '22'
               editForm.user = prov.sshUser || 'root'
               editForm.authMode = prov.sshAuthMode || 'password'
-              editForm.servicePort = prov.expectedListenPort
-                ? String(prov.expectedListenPort)
-                : (node.servicePort ?? '')
               if (prov.sshAuthMode === 'key') {
                 editForm.privateKey = '~/.ssh/id_ed25519'
               }
@@ -815,7 +806,6 @@ const submitEdit = async () => {
     privateKey: editForm.authMode === 'key' ? editForm.privateKey || undefined : undefined,
     privateKeyPassphrase:
       editForm.authMode === 'key' ? editForm.privateKeyPassphrase || undefined : undefined,
-    servicePort: editForm.servicePort || undefined,
     veydeckUrl: isVeydeckUrlChanged ? editForm.veydeckUrl || undefined : undefined,
   }
   try {
@@ -1526,9 +1516,6 @@ onMounted(() => {
         <div class="form-section">
           <div class="form-section-title">{{ t('app.nodes.sections.install') }}</div>
           <div class="form-grid-2col">
-            <VeyFormItem :label="t('app.nodes.create.servicePort')">
-              <VeyInput v-model="editForm.servicePort" />
-            </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.veydeckUrl')">
               <VeyInput
                 v-model="editForm.veydeckUrl"

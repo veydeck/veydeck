@@ -3030,7 +3030,6 @@ const zh: typeof en = {
           systemd: 'Systemd 可用性',
           directory: '安装目录权限',
           docker: 'Docker 可用性',
-          port: '端口可用性',
           callback: '主控回连',
         },
       },
@@ -3061,7 +3060,6 @@ const zh: typeof en = {
         description: '描述',
         installDir: '安装父目录',
         installDirPlaceholder: '例如 /opt，系统会自动在此目录下创建 veydeck 目录',
-        servicePort: '服务端口',
         veydeckUrl: '主控回连地址',
         veydeckUrlPlaceholder: '例如 https://controller.example.com:9443',
         veydeckUrlHint:

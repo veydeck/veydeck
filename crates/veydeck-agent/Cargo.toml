@@ -5,15 +5,18 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
-rcgen.workspace = true
-time = "0.3"
 veydeck-api = { workspace = true }
 veydeck-contracts = { workspace = true }
 veydeck-security = { workspace = true }
 veydeck-upgrade = { workspace = true }
+veydeck-transport = { path = "../veydeck-transport" }
 
+reqwest-websocket.workspace = true
+hyper = { version = "1", features = ["http2", "client", "server"] }
+hyper-util = { version = "0.1", features = ["service","tokio"] }
+rcgen.workspace = true
+time = "0.3"
 axum = { workspace = true, features = ["multipart", "json", "tracing", "ws"] }
-axum-server = { workspace = true, features = ["tls-rustls"] }
 tower-http = { workspace = true, features = ["trace", "cors", "limit", "timeout"] }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -54,4 +57,4 @@ anyhow = { workspace = true }
 shadow-rs = { workspace = true }
 
 [dev-dependencies]
-reqwest-websocket = { workspace = true }
+axum-server = { workspace = true, features = ["tls-rustls"] }

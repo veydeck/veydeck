@@ -39,8 +39,14 @@ use tokio::{
 /// 创建 WebSocket 路由，用于双向通信
 pub fn websocket_router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/events/ws", get(websocket_handler))
-        .route("/terminal/ws", get(terminal_websocket_handler))
+        .route(
+            "/events/ws",
+            get(websocket_handler).connect(websocket_handler),
+        )
+        .route(
+            "/terminal/ws",
+            get(terminal_websocket_handler).connect(terminal_websocket_handler),
+        )
 }
 
 /// WebSocket 升级入口

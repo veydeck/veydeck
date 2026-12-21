@@ -22,7 +22,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{SinkExt, StreamExt};
-use reqwest_websocket::{CloseCode, RequestBuilderExt};
+use reqwest_websocket::CloseCode;
 use serde::Deserialize;
 use serde_json::json;
 use std::{net::IpAddr, sync::Arc};
@@ -68,12 +68,7 @@ async fn terminal_websocket(
         }
     };
     let path = format!("/api/v1/agent/script-runs/{run_id}/ws");
-    let response = match client
-        .authorize_request(client.client.get(client.build_ws_uri(&path)))
-        .upgrade()
-        .send()
-        .await
-    {
+    let response = match client.websocket(&path, Default::default()).await {
         Ok(response) => response,
         Err(error) => {
             script_run_service::cancel_prepared_terminal(&client, &run_id).await;
@@ -86,7 +81,7 @@ async fn terminal_websocket(
             .with_detail(error.to_string()));
         }
     };
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+    if !response.accepted() {
         script_run_service::cancel_prepared_terminal(&client, &run_id).await;
         script_run_service::fail_terminal(
             &state,
@@ -120,11 +115,11 @@ async fn terminal_websocket(
 
 async fn bridge_terminal(
     client: axum::extract::ws::WebSocket,
-    upstream: reqwest_websocket::WebSocket,
+    upstream: veydeck_transport::BusinessSocket,
 ) {
     let (mut client_tx, mut client_rx) = client.split();
     let (mut agent_tx, mut agent_rx) = upstream.split();
-    let to_agent = tokio::spawn(async move {
+    let to_agent = async move {
         while let Some(Ok(message)) = client_rx.next().await {
             let (close, message) = match message {
                 Message::Text(v) => (false, reqwest_websocket::Message::Text(v.to_string())),
@@ -143,7 +138,7 @@ async fn bridge_terminal(
                 ),
             };
             if agent_tx.send(message).await.is_err() || close {
-                break;
+                return;
             }
         }
         let _ = agent_tx
@@ -152,8 +147,8 @@ async fn bridge_terminal(
                 reason: String::new(),
             })
             .await;
-    });
-    let to_client = tokio::spawn(async move {
+    };
+    let to_client = async move {
         while let Some(Ok(message)) = agent_rx.next().await {
             let (close, message) = match message {
                 reqwest_websocket::Message::Text(v) => (false, Message::Text(v.into())),
@@ -169,12 +164,12 @@ async fn bridge_terminal(
                 ),
             };
             if client_tx.send(message).await.is_err() || close {
-                break;
+                return;
             }
         }
         let _ = client_tx.send(Message::Close(None)).await;
-    });
-    let _ = tokio::join!(to_agent, to_client);
+    };
+    veydeck_transport::relay(to_agent, to_client).await;
 }
 
 #[derive(Debug, Deserialize)]

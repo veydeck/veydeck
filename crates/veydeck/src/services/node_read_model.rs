@@ -24,7 +24,6 @@ pub struct NodeSummaryView {
     pub group_name: String,
     pub description: Option<String>,
     pub address: Option<String>,
-    pub service_port: Option<String>,
     pub status: String,
     pub lifecycle_status: String,
     pub runtime_status: Option<String>,
@@ -45,7 +44,6 @@ pub struct NodeProvisioningView {
     pub ssh_auth_mode: Option<String>,
     pub install_dir: String,
     pub systemd_service_name: String,
-    pub expected_listen_port: Option<i64>,
     pub veydeck_url: Option<String>,
     pub last_deploy_result_status: Option<String>,
     pub last_deploy_error_summary: Option<String>,
@@ -58,9 +56,6 @@ pub struct NodeProvisioningView {
 pub struct NodeSessionView {
     pub session_id: String,
     pub agent_id: String,
-    pub advertise_addr: Option<String>,
-    pub listen_addr: Option<String>,
-    pub listen_port: Option<i64>,
     pub registered_at: String,
     pub lease_expires_at: String,
     pub last_heartbeat_at: Option<String>,
@@ -98,6 +93,7 @@ fn parse_json_value(raw: Option<String>) -> Option<serde_json::Value> {
 
 #[derive(Debug, Default)]
 struct RuntimeFacts {
+    session_id: Option<String>,
     session_status: Option<String>,
     lease_expires_at: Option<String>,
     session_last_seen_at: Option<String>,
@@ -111,6 +107,7 @@ impl RuntimeFacts {
         observation: Option<&NodeObservationRecord>,
     ) -> Self {
         Self {
+            session_id: session.map(|s| s.session_id.clone()),
             session_status: session.map(|item| item.status.clone()),
             lease_expires_at: session.map(|item| item.lease_expires_at.clone()),
             session_last_seen_at: session.and_then(|item| item.last_seen_at.clone()),
@@ -121,6 +118,7 @@ impl RuntimeFacts {
 
     fn from_joined_row(row: &sqlx::sqlite::SqliteRow) -> sqlx::Result<Self> {
         Ok(Self {
+            session_id: row.try_get("latest_session_id")?,
             session_status: row.try_get("latest_session_status")?,
             lease_expires_at: row.try_get("latest_lease_expires_at")?,
             session_last_seen_at: row.try_get("latest_session_last_seen_at")?,
@@ -181,6 +179,13 @@ fn compute_display_status(
     }
 
     if facts.has_live_session(now) {
+        if facts
+            .session_id
+            .as_deref()
+            .is_some_and(|id| crate::services::node_connection::lookup(id).is_none())
+        {
+            return "degraded".into();
+        }
         return match parse_health_status_from_facts(facts, now).as_deref() {
             Some("offline" | "degraded" | "unreachable") => "degraded".to_string(),
             _ => "online".to_string(),
@@ -223,9 +228,6 @@ fn map_node_summary_row(
         group_name: row.try_get("group_name")?,
         description: row.try_get("description")?,
         address,
-        service_port: row
-            .try_get::<Option<i64>, _>("expected_listen_port")?
-            .map(|value| value.to_string()),
         status,
         lifecycle_status,
         runtime_status,
@@ -259,8 +261,7 @@ async fn fetch_summary_components(
             n.metadata,
             n.last_seen_at,
             p.ssh_addr,
-            p.ssh_port,
-            p.expected_listen_port
+            p.ssh_port
         FROM nodes n
         LEFT JOIN node_provisioning p
           ON p.node_id = n.node_id
@@ -287,7 +288,7 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummaryV
     let rows = sqlx::query(
         r#"
         WITH latest_sessions AS (
-            SELECT
+            SELECT session_id,
                 node_id,
                 status,
                 lease_expires_at,
@@ -318,7 +319,7 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummaryV
             n.last_seen_at,
             p.ssh_addr,
             p.ssh_port,
-            p.expected_listen_port,
+            s.session_id AS latest_session_id,
             s.status AS latest_session_status,
             s.lease_expires_at AS latest_lease_expires_at,
             s.last_seen_at AS latest_session_last_seen_at,
@@ -365,7 +366,6 @@ pub async fn get_node_summary(
             group_name: "default".to_string(),
             description: Some("Local Controller".to_string()),
             address: Some("127.0.0.1".to_string()),
-            service_port: None,
             status: local_status.clone(),
             lifecycle_status: local_status.clone(),
             runtime_status: session.as_ref().map(|value| value.status.clone()),
@@ -396,7 +396,6 @@ pub async fn get_node_detail(pool: &DbPool, node_id: &str) -> sqlx::Result<Optio
             ssh_auth_mode: record.ssh_auth_mode,
             install_dir: record.install_dir,
             systemd_service_name: record.systemd_service_name,
-            expected_listen_port: record.expected_listen_port,
             veydeck_url: record.veydeck_url,
             last_deploy_result_status: record.last_deploy_result_status,
             last_deploy_error_summary: record.last_deploy_error_summary,
@@ -406,9 +405,6 @@ pub async fn get_node_detail(pool: &DbPool, node_id: &str) -> sqlx::Result<Optio
     let session = session_record.map(|record| NodeSessionView {
         session_id: record.session_id,
         agent_id: record.agent_id,
-        advertise_addr: record.advertise_addr,
-        listen_addr: record.listen_addr,
-        listen_port: record.listen_port,
         registered_at: record.registered_at,
         lease_expires_at: record.lease_expires_at,
         last_heartbeat_at: record.last_heartbeat_at,
@@ -472,9 +468,6 @@ pub async fn list_node_session_views(
         .map(|record| NodeSessionView {
             session_id: record.session_id,
             agent_id: record.agent_id,
-            advertise_addr: record.advertise_addr,
-            listen_addr: record.listen_addr,
-            listen_port: record.listen_port,
             registered_at: record.registered_at,
             lease_expires_at: record.lease_expires_at,
             last_heartbeat_at: record.last_heartbeat_at,
@@ -587,7 +580,6 @@ mod tests {
                 ssh_private_key_passphrase_ciphertext: None,
                 install_dir: crate::config::DEFAULT_PRODUCTION_HOME.to_string(),
                 systemd_service_name: "veydeck-agent.service".to_string(),
-                expected_listen_port: Some(7311),
                 veydeck_url: Some("https://controller.example.com:7310".to_string()),
                 revision: 1,
                 validated_revision: None,
@@ -629,6 +621,7 @@ mod tests {
     fn lifecycle_and_freshness_control_display_state() {
         let now = Utc::now();
         let live = RuntimeFacts {
+            session_id: None,
             session_status: Some("active".to_string()),
             lease_expires_at: Some((now + Duration::minutes(1)).to_rfc3339()),
             session_last_seen_at: Some(now.to_rfc3339()),
@@ -683,9 +676,6 @@ mod tests {
                 node_id: node_id.clone(),
                 agent_id: node_id.clone(),
                 lease_id: Uuid::new_v4().to_string(),
-                advertise_addr: Some("10.8.0.11".to_string()),
-                listen_addr: None,
-                listen_port: Some(7311),
                 server_name: None,
                 registered_at: (now - Duration::minutes(5)).to_rfc3339(),
                 lease_expires_at: (now + Duration::minutes(1)).to_rfc3339(),
@@ -710,9 +700,6 @@ mod tests {
                 node_id: node_id.clone(),
                 agent_id: node_id.clone(),
                 lease_id: Uuid::new_v4().to_string(),
-                advertise_addr: Some("10.8.0.12".to_string()),
-                listen_addr: None,
-                listen_port: Some(9443),
                 server_name: None,
                 registered_at: now.to_rfc3339(),
                 lease_expires_at: (now + Duration::minutes(5)).to_rfc3339(),
@@ -773,9 +760,6 @@ mod tests {
                 node_id: node_id.clone(),
                 agent_id: node_id.clone(),
                 lease_id: Uuid::new_v4().to_string(),
-                advertise_addr: Some("10.8.0.21".to_string()),
-                listen_addr: None,
-                listen_port: Some(7311),
                 server_name: None,
                 registered_at: now.to_rfc3339(),
                 lease_expires_at: (now + Duration::minutes(5)).to_rfc3339(),
@@ -814,7 +798,7 @@ mod tests {
             .unwrap()
             .expect("detail should exist");
         assert_eq!(detail.node.node_id, node_id);
-        assert_eq!(detail.node.status, "online");
+        assert_eq!(detail.node.status, "degraded");
         assert_eq!(detail.node.lifecycle_status, "online");
         assert_eq!(detail.node.health_status.as_deref(), Some("online"));
         assert_eq!(
@@ -825,11 +809,9 @@ mod tests {
 
         let provisioning = detail.provisioning.expect("provisioning should exist");
         assert_eq!(provisioning.deploy_method, "ssh_push");
-        assert_eq!(provisioning.expected_listen_port, Some(7311));
 
         let session = detail.session.expect("session should exist");
         assert_eq!(session.status, "active");
-        assert_eq!(session.listen_port, Some(7311));
 
         let observation = detail
             .latest_observation
