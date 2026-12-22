@@ -1,6 +1,6 @@
 <!-- 节点管理视图：卡片摘要、独立详情及节点生命周期操作。 -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { upgradesApi, type UpgradeReleaseRecord } from '@/api/modules/upgrades'
@@ -12,8 +12,12 @@ import {
 } from '@/api/modules/nodes'
 import { useNodeStore, type NodeStatus, type NodeSummary } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
+import VeyIcon from '@/components/icons/VeyIcon.vue'
+import NodeMetrics from './node-manager/NodeMetrics.vue'
 import NodeContextMenu from './node-manager/NodeContextMenu.vue'
 import {
+  VeyGlassSurface,
+  VeyEmpty,
   VeyButton,
   VeyCard,
   VeyTag,
@@ -23,7 +27,6 @@ import {
   VeyFormItem,
   VeyDescriptions,
   VeyCheckbox,
-  VeyLoading,
 } from '@/components/ui'
 import { useToastStore } from '@/stores/toast'
 import { formatDateTime } from '@/utils/time'
@@ -137,6 +140,7 @@ const editForm = reactive({
   veydeckUrl: '',
 })
 let originalFormJson = ''
+let editRequest = 0
 const checkingIds = ref<Set<string>>(new Set())
 const deletingIds = ref<Set<string>>(new Set())
 const refreshInterval = ref(5000)
@@ -180,34 +184,96 @@ const statusTagType = (status: NodeStatus): 'success' | 'danger' | 'warning' | '
   if (status === 'deploying' || status === 'awaiting_registration') return 'warning'
   if (status === 'online') return 'success'
   if (status === 'degraded') return 'warning'
-  if (status === 'offline') return 'danger'
+  if (['offline', 'conflict', 'deploy_failed'].includes(status)) return 'danger'
   return 'info'
 }
 
-const formatBytes = (bytes?: number) => {
-  if (bytes === undefined || !Number.isFinite(bytes)) return '--'
-  if (bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
-  const value = bytes / Math.pow(1024, index)
-  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[index]}`
+/** 清除搜索和导航条件，重新展示全部节点。 */
+function resetFilters() {
+  filter.value = 'all'
+  search.value = ''
 }
-
-const formatPercent = (value?: number) => {
-  if (value === undefined || !Number.isFinite(value)) return '--'
-  return `${value.toFixed(1)}%`
+const search = ref('')
+const filter = ref('all')
+const refreshDelayed = ref(false)
+const refreshActive = ref(false)
+let feedbackTimer: number | undefined
+/** 状态筛选只将需要处理的异常归为一组，草稿和部署任务保留在全部节点。 */
+function category(status: NodeStatus) {
+  return ['degraded', 'conflict', 'deploy_failed', 'unknown'].includes(status) ? 'abnormal' : status
 }
-
-const resourceLabel = (node: NodeSummary) => {
-  if (!['online', 'degraded'].includes(node.status)) return '--'
-  const resource = node.metadata?.resource as Record<string, unknown> | undefined
-  if (!resource) return 'CPU -- · MEM --'
-  const cpu = resource.cpuPercent as number | undefined
-  const memUsed = resource.memoryUsedBytes as number | undefined
-  const memTotal = resource.memoryTotalBytes as number | undefined
-  return `CPU ${formatPercent(cpu)} · MEM ${formatBytes(memUsed)}/${formatBytes(memTotal)}`
+const filters = computed(() =>
+  [
+    { id: 'all', icon: 'network', label: t('app.nodes.browser.all') },
+    { id: 'online', icon: 'activity', label: t('app.nodes.status.online') },
+    { id: 'abnormal', icon: 'shield-check', label: t('app.nodes.browser.abnormal') },
+    { id: 'offline', icon: 'server', label: t('app.nodes.status.offline') },
+  ].map((item) => ({
+    ...item,
+    count:
+      item.id === 'all'
+        ? nodes.value.length
+        : nodes.value.filter((n) => category(n.status) === item.id).length,
+  })),
+)
+/** 分组使用独立前缀，避免与内置状态同名。 */
+function groupKey(node: NodeSummary) {
+  return 'group:' + (node.groupId || 'default')
 }
-
+const groups = computed(() => {
+  const counts = new Map<string, number>()
+  for (const node of nodes.value) counts.set(groupKey(node), (counts.get(groupKey(node)) ?? 0) + 1)
+  return Array.from(counts, ([id, count]) => ({
+    id,
+    count,
+    label: id === 'group:default' ? t('app.nodes.create.groupDefault') : id.slice(6),
+  }))
+})
+const visibleNodes = computed(() => {
+  const term = search.value.trim().toLowerCase()
+  return nodes.value.filter(
+    (node) =>
+      (filter.value === 'all' ||
+        filter.value === category(node.status) ||
+        filter.value === groupKey(node)) &&
+      (!term ||
+        [nodeDisplayName(node), node.address, ...node.tags].some((value) =>
+          value?.toLowerCase().includes(term),
+        )),
+  )
+})
+/** 仅展示当前快照中存在的 Agent 版本。 */
+function agentVersion(node: NodeSummary) {
+  const version = (node.metadata?.resource as { version?: unknown } | undefined)?.version
+  return typeof version === 'string' ? version : ''
+}
+/** 地址复制不触发查看详情或切换节点。 */
+async function copyAddress(address: string) {
+  try {
+    await navigator.clipboard.writeText(address)
+    toastStore.success(t('fileProperties.copied'))
+  } catch {
+    toastStore.error(t('app.nodes.browser.copyFailed'))
+  }
+}
+/** 快速刷新保持静默，慢请求仅旋转工具栏原有图标。 */
+async function manualRefresh() {
+  if (refreshActive.value) return
+  refreshActive.value = true
+  feedbackTimer = window.setTimeout(() => {
+    refreshDelayed.value = true
+  }, 300)
+  try {
+    if ((await nodeStore.refreshNodes()) === false)
+      toastStore.error(t('app.nodes.browser.refreshFailed'))
+  } catch {
+    toastStore.error(t('app.nodes.browser.refreshFailed'))
+  } finally {
+    window.clearTimeout(feedbackTimer)
+    refreshActive.value = false
+    refreshDelayed.value = false
+  }
+}
 const checkDetailItems = computed(() => {
   if (!checkDetail.value) return []
   return [
@@ -244,8 +310,9 @@ const checkStatusLabel = computed(() => {
 
 /** 详情概览只显示有实际意义的版本、分组与最近在线时间。 */
 const detailVersion = computed(() => {
-  const resource = detailNode.value?.metadata?.resource as Record<string, unknown> | undefined
-  const version = selectedNodeDetail.value?.node.metadata?.resource?.version ?? resource?.version
+  const version =
+    selectedNodeDetail.value?.node.metadata?.resource?.version ??
+    (detailNode.value && agentVersion(detailNode.value))
   return typeof version === 'string' && version ? version : t('app.nodes.status.unknown')
 })
 const detailGroup = computed(() => {
@@ -344,7 +411,15 @@ const exitSelection = () => {
   selectedNodeIds.value = []
 }
 
-/** 是否展示精细化升级引导 */
+/** 筛选范围变化后清除旧选择，避免提交当前不可见的节点。 */
+watch([filter, search], () => {
+  selectedNodeIds.value = []
+  menu.value = null
+})
+watch(groups, (list) => {
+  if (filter.value.startsWith('group:') && !list.some((item) => item.id === filter.value))
+    filter.value = 'all'
+})
 const showUpgradeGuide = ref(!!props.payload?.highlightUpgrade)
 
 watch(
@@ -364,7 +439,7 @@ const isNodeUpgradable = (node: NodeSummary) => {
 
 /** 是否全部在线可升级节点均已选中 */
 const isAllSelected = computed(() => {
-  const upgradableNodes = nodes.value.filter(isNodeUpgradable)
+  const upgradableNodes = visibleNodes.value.filter(isNodeUpgradable)
   if (upgradableNodes.length === 0) return false
   return upgradableNodes.every((n) => selectedNodeIds.value.includes(n.id))
 })
@@ -372,7 +447,7 @@ const isAllSelected = computed(() => {
 /** 全选/全取消 */
 const handleSelectAll = (val: boolean) => {
   if (val) {
-    const upgradableNodes = nodes.value.filter(isNodeUpgradable)
+    const upgradableNodes = visibleNodes.value.filter(isNodeUpgradable)
     selectedNodeIds.value = upgradableNodes.map((n) => n.id)
   } else {
     selectedNodeIds.value = []
@@ -382,7 +457,7 @@ const handleSelectAll = (val: boolean) => {
 /** 单选/取消单选 */
 const handleSelectChange = (nodeId: string, val: boolean) => {
   if (val) {
-    if (!nodes.value.some((node) => node.id === nodeId && isNodeUpgradable(node))) return
+    if (!visibleNodes.value.some((node) => node.id === nodeId && isNodeUpgradable(node))) return
     if (!selectedNodeIds.value.includes(nodeId)) {
       selectedNodeIds.value.push(nodeId)
     }
@@ -422,8 +497,8 @@ const loadSelectedNodeDetail = async (silent = false) => {
   try {
     const res = await nodesApi.detail(nodeId)
     if (request !== detailRequest || detailNodeId.value !== nodeId) return
-    selectedNodeDetail.value = res.success && res.data ? res.data : null
-    detailError.value = !selectedNodeDetail.value
+    detailError.value = !res.success || !res.data
+    if (res.success && res.data) selectedNodeDetail.value = res.data
   } catch {
     if (request === detailRequest) detailError.value = true
   } finally {
@@ -469,10 +544,11 @@ const openNodeMenu = (event: MouseEvent | KeyboardEvent, node: NodeSummary) => {
   const card = event.currentTarget as HTMLElement
   card.focus()
   const rect = card.getBoundingClientRect()
+  const anchor = event.type === 'click'
   menu.value = {
     nodeId: node.id,
-    x: 'clientX' in event ? event.clientX : rect.left + 16,
-    y: 'clientY' in event ? event.clientY : rect.top + 32,
+    x: anchor ? rect.left : 'clientX' in event ? event.clientX : rect.left + 16,
+    y: anchor ? rect.bottom + 4 : 'clientY' in event ? event.clientY : rect.top + 32,
   }
 }
 
@@ -490,7 +566,6 @@ const handleCardKeydown = (event: KeyboardEvent, node: NodeSummary) => {
 const fetchNodes = async () => {
   try {
     await nodeStore.refreshNodes()
-    await loadSelectedNodeDetail()
   } catch {
     return
   }
@@ -703,6 +778,7 @@ const startEdit = async (node: NodeSummary) => {
   activeView.value = 'list'
   isEditActive.value = true
   editTarget.value = node
+  const request = ++editRequest
   editError.value = ''
   const parsed = parseAddress(node.address)
 
@@ -726,13 +802,21 @@ const startEdit = async (node: NodeSummary) => {
   editForm.privateKeyPassphrase = ''
   editForm.veydeckUrl = ''
 
+  // 名称、分组和描述来自列表，等待连接配置期间允许编辑这些字段。
+  const initial = {
+    name: editForm.name,
+    groupId: editForm.groupId,
+    groupCustom: editForm.groupCustom,
+    tags: editForm.tags,
+    description: editForm.description,
+  }
   editDetailLoading.value = true
   try {
     await Promise.all([
       (async () => {
         try {
           const res = await nodesApi.detail(node.id)
-          if (editTarget.value?.id === node.id && res.success && res.data) {
+          if (request === editRequest && res.success && res.data) {
             const prov = res.data.provisioning
             if (prov) {
               editForm.addr = prov.sshAddr || parsed.addr
@@ -751,7 +835,7 @@ const startEdit = async (node: NodeSummary) => {
       (async () => {
         try {
           const res = await nodesApi.about(node.id)
-          if (editTarget.value?.id === node.id && res.success && res.data) {
+          if (request === editRequest && res.success && res.data) {
             editForm.veydeckUrl = res.data.veydeckUrl || ''
           }
         } catch {
@@ -760,22 +844,23 @@ const startEdit = async (node: NodeSummary) => {
       })(),
     ])
   } finally {
-    editDetailLoading.value = false
-    if (editTarget.value?.id === node.id) {
-      // 在所有异步详情数据填充后，保存表单初始状态快照
-      originalFormJson = JSON.stringify(editForm)
+    if (request === editRequest) {
+      editDetailLoading.value = false
+      originalFormJson = JSON.stringify({ ...editForm, ...initial })
     }
   }
 }
 
 const cancelEdit = () => {
+  editRequest++
+  editDetailLoading.value = false
   editTarget.value = null
   editError.value = ''
   isEditActive.value = false
 }
 
 const submitEdit = async () => {
-  if (!editTarget.value?.id || editTarget.value.id === 'local') return
+  if (editDetailLoading.value || !editTarget.value?.id || editTarget.value.id === 'local') return
 
   // 检查表单是否有改动。如果没有改动，直接关闭弹窗返回，不发送请求
   if (JSON.stringify(editForm) === originalFormJson) {
@@ -941,9 +1026,13 @@ const getNodeActions = (node: NodeSummary) => {
 
 const startPollingProgress = (nodeId: string) => {
   stopPollingProgress()
-  deployPollInterval = window.setInterval(async () => {
+  let pending = false
+  const timer = window.setInterval(async () => {
+    if (pending) return
+    pending = true
     try {
       const res = await nodesApi.getDeployProgress(nodeId)
+      if (deployPollInterval !== timer) return
       if (res.success && res.data) {
         deployLogs.value = res.data.logs ?? []
         deployProgressPercent.value = res.data.progressPercent ?? 0
@@ -966,9 +1055,12 @@ const startPollingProgress = (nodeId: string) => {
         }
       }
     } catch {
-      // Ignore poll failures
+      // 暂时断连时保留进度，由下一次轮询继续获取。
+    } finally {
+      pending = false
     }
   }, 1500)
+  deployPollInterval = timer
 }
 
 const stopPollingProgress = () => {
@@ -1003,6 +1095,7 @@ const startDeploy = async (payload: Record<string, unknown>) => {
       return false
     }
     const nodeId = res.data.node.nodeId
+    deployTarget.value.id = nodeId
     deployLogs.value = res.data.logs ?? []
     deployOperationId = `node-deploy:${nodeId}`
     windowStore.registerGlobalOperation({
@@ -1027,6 +1120,17 @@ const startDeploy = async (payload: Record<string, unknown>) => {
   }
 }
 
+const deployedNode = computed(() => nodes.value.find((node) => node.id === deployTarget.value?.id))
+/** 仅在列表已确认目标后提供详情或切换，沿用窗口保护。 */
+async function afterDeploy(action: 'detail' | 'switch' | 'another') {
+  const node = deployedNode.value
+  finishDeploy()
+  // 列表视图会清理上一个阶段的详情和选择，等它完成后再打开新节点。
+  await nextTick()
+  if (action === 'another') startCreate()
+  else if (node && action === 'detail') activateCard(node)
+  else if (node?.status === 'online') void switchCurrentNode(node.id)
+}
 const showDeployProgress = () => {
   if (deployRunning.value || deployFinished.value) activeView.value = 'deploy'
 }
@@ -1134,9 +1238,10 @@ watch(
   () => nodeStore.nodes,
   () => {
     selectedNodeIds.value = selectedNodeIds.value.filter((id) =>
-      nodes.value.some((node) => node.id === id && isNodeUpgradable(node)),
+      visibleNodes.value.some((node) => node.id === id && isNodeUpgradable(node)),
     )
-    if (menu.value && !menuNode.value) menu.value = null
+    if (menu.value && !visibleNodes.value.some((node) => node.id === menu.value?.nodeId))
+      menu.value = null
     if (detailNodeId.value && !detailNode.value) closeNodeDetail()
     else void loadSelectedNodeDetail(true)
   },
@@ -1144,6 +1249,8 @@ watch(
 )
 
 onUnmounted(() => {
+  window.clearTimeout(feedbackTimer)
+  editRequest++
   nodeStore.startAutoRefresh(10000)
   stopPollingProgress()
   closeNodeDetail()
@@ -1265,71 +1372,253 @@ onMounted(() => {
       {{ t('app.nodes.upgradeGuideDesc') }}
     </VeyAlert>
 
-    <VeyCard v-if="activeView === 'list'" shadow="never" class="toolbar-card">
-      <div class="toolbar" data-ui="toolbar">
-        <div class="toolbar-left">
-          <VeyButton
-            type="primary"
-            :disabled="hasDeploySession"
-            data-ui="node-create"
-            @click="startCreate"
+    <div v-if="activeView === 'list'" class="browser" data-ui="node-browser">
+      <VeyGlassSurface as="aside" profile="control" class="sidebar" data-ui="node-sidebar">
+        <nav :aria-label="t('app.nodes.appName')">
+          <h3>{{ t('app.nodes.appName') }}</h3>
+          <button
+            v-for="item in filters"
+            :key="item.id"
+            type="button"
+            :data-slot="item.id"
+            :aria-pressed="filter === item.id"
+            @click="filter = item.id"
           >
-            {{ t('app.nodes.create.action') }}
-          </VeyButton>
-          <VeyButton
-            v-if="hasDeploySession"
-            type="secondary"
-            data-ui="node-deploy-resume"
-            @click="showDeployProgress"
+            <VeyIcon :name="item.icon" :size="16" decorative /><span>{{ item.label }}</span
+            ><small>{{ item.count }}</small>
+          </button>
+          <h3>{{ t('app.nodes.browser.groups') }}</h3>
+          <button
+            v-for="group in groups"
+            :key="group.id"
+            type="button"
+            data-ui="node-group"
+            :title="group.label"
+            :aria-pressed="filter === group.id"
+            @click="filter = group.id"
           >
-            {{
-              deployFinished ? t('app.nodes.deploy.viewResult') : t('app.nodes.deploy.viewProgress')
-            }}
-          </VeyButton>
-          <VeyButton
-            v-if="!selectionMode"
-            type="secondary"
-            :class="{ 'upgrade-btn-highlight': showUpgradeGuide }"
-            data-ui="node-select-mode"
-            @click="selectionMode = true"
-          >
-            {{ t('app.nodes.batchUpgrade') }}
-          </VeyButton>
-          <template v-else>
-            <VeyCheckbox
-              :model-value="isAllSelected"
-              :disabled="nodes.filter(isNodeUpgradable).length === 0"
-              data-ui="node-select-all"
-              @change="handleSelectAll"
-              >{{ t('app.nodes.selectAll') }}</VeyCheckbox
-            >
-            <VeyButton
-              type="primary"
-              :disabled="selectedNodeIds.length === 0"
-              data-ui="node-upgrade-selected"
-              @click="openUpgradeDialog"
-            >
-              {{ t('app.nodes.upgradeSelected') }} ({{ selectedNodeIds.length }})
-            </VeyButton>
-            <VeyButton type="secondary" data-ui="node-exit-selection" @click="exitSelection">{{
-              t('app.nodes.exitSelection')
-            }}</VeyButton>
-          </template>
-        </div>
-
-        <div class="toolbar-right">
+            <VeyIcon name="folder" :size="16" decorative /><span>{{ group.label }}</span
+            ><small>{{ group.count }}</small>
+          </button>
+        </nav>
+        <div class="refresh-settings">
+          <h3>
+            <VeyIcon name="settings" :size="15" decorative />{{ t('app.nodes.browser.auto') }}
+          </h3>
           <VeySelect
             v-model="refreshInterval"
-            class="refresh-select"
-            style="width: 150px"
             :options="refreshOptions"
+            data-ui="node-refresh-interval"
+            :aria-label="t('app.nodes.browser.auto')"
           />
-
-          <VeyButton @click="fetchNodes">{{ t('app.nodes.refresh.manual') }}</VeyButton>
+        </div>
+      </VeyGlassSurface>
+      <div class="content">
+        <VeyGlassSurface as="header" profile="control" class="toolbar" data-ui="toolbar">
+          <VeyInput
+            class="search"
+            v-model="search"
+            clearable
+            :placeholder="t('app.nodes.browser.search')"
+            :aria-label="t('app.nodes.browser.search')"
+            data-ui="node-search"
+          />
+          <div class="toolbar-actions">
+            <template v-if="!selectionMode">
+              <VeyButton
+                type="secondary"
+                :title="t('app.nodes.refresh.manual')"
+                :aria-label="t('app.nodes.refresh.manual')"
+                :disabled="refreshDelayed"
+                data-ui="node-refresh"
+                @click="manualRefresh"
+                ><VeyIcon
+                  name="refresh"
+                  :class="{ rotating: refreshDelayed }"
+                  :size="16"
+                  decorative
+              /></VeyButton>
+              <VeyButton
+                v-if="hasDeploySession"
+                type="secondary"
+                data-ui="node-deploy-resume"
+                @click="showDeployProgress"
+                >{{
+                  deployFinished
+                    ? t('app.nodes.deploy.viewResult')
+                    : t('app.nodes.deploy.viewProgress') + ' ' + deployProgressPercent + '%'
+                }}</VeyButton
+              >
+              <VeyButton
+                type="secondary"
+                :class="{ 'upgrade-btn-highlight': showUpgradeGuide }"
+                data-ui="node-select-mode"
+                @click="selectionMode = true"
+                >{{ t('app.nodes.batchUpgrade') }}</VeyButton
+              >
+              <VeyButton
+                type="primary"
+                :disabled="hasDeploySession"
+                data-ui="node-create"
+                @click="startCreate"
+                >{{ t('app.nodes.create.action') }}</VeyButton
+              >
+            </template>
+            <template v-else>
+              <VeyCheckbox
+                :model-value="isAllSelected"
+                :disabled="visibleNodes.filter(isNodeUpgradable).length === 0"
+                data-ui="node-select-all"
+                @change="handleSelectAll"
+                >{{ t('app.nodes.selectAll') }}</VeyCheckbox
+              >
+              <VeyButton
+                type="primary"
+                :disabled="selectedNodeIds.length === 0"
+                data-ui="node-upgrade-selected"
+                @click="openUpgradeDialog"
+              >
+                {{ t('app.nodes.upgradeSelected') }} ({{ selectedNodeIds.length }})
+              </VeyButton>
+              <VeyButton type="secondary" data-ui="node-exit-selection" @click="exitSelection">{{
+                t('app.nodes.exitSelection')
+              }}</VeyButton>
+            </template>
+          </div>
+        </VeyGlassSurface>
+        <div class="node-grid-scroll" data-ui="node-grid">
+          <div class="node-grid">
+            <article
+              v-for="node in visibleNodes"
+              :key="node.id"
+              class="node-card"
+              :class="{
+                'is-current': node.id === currentNodeId,
+                'is-selected': selectedNodeIds.includes(node.id),
+              }"
+              data-ui="node-card"
+              :data-node-id="node.id"
+              :data-current="node.id === currentNodeId"
+              @click="activateCard(node)"
+              @contextmenu="openNodeMenu($event, node)"
+              @keydown="handleCardKeydown($event, node)"
+              tabindex="0"
+              role="button"
+              :aria-label="
+                [
+                  nodeDisplayName(node),
+                  statusLabel(node.status),
+                  node.id === currentNodeId ? t('app.nodes.current') : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              "
+              :aria-pressed="selectionMode ? selectedNodeIds.includes(node.id) : undefined"
+              :aria-disabled="selectionMode && !isNodeUpgradable(node) ? true : undefined"
+            >
+              <div class="card-heading">
+                <span class="device-icon"
+                  ><VeyIcon
+                    :name="node.id === 'local' ? 'desktop' : 'server'"
+                    :size="23"
+                    decorative
+                /></span>
+                <div class="identity">
+                  <strong :title="nodeDisplayName(node)">{{ nodeDisplayName(node) }}</strong>
+                  <div class="address">
+                    <span :title="node.address">{{ node.address || '—' }}</span
+                    ><button
+                      v-if="node.address && !selectionMode"
+                      data-ui="node-copy"
+                      :title="t('app.nodes.browser.copy')"
+                      :aria-label="t('app.nodes.browser.copy')"
+                      @click.stop="copyAddress(node.address)"
+                    >
+                      <VeyIcon name="copy" :size="13" decorative />
+                    </button>
+                  </div>
+                </div>
+                <div v-if="selectionMode" @click.stop @keydown.stop>
+                  <VeyCheckbox
+                    :model-value="selectedNodeIds.includes(node.id)"
+                    :disabled="!isNodeUpgradable(node)"
+                    :aria-label="nodeDisplayName(node)"
+                    @change="(value) => handleSelectChange(node.id, value)"
+                  />
+                </div>
+                <button
+                  v-else
+                  class="more"
+                  data-ui="node-more"
+                  :title="t('app.nodes.browser.more')"
+                  :aria-label="t('app.nodes.browser.more') + ' · ' + nodeDisplayName(node)"
+                  aria-haspopup="menu"
+                  @click.stop="openNodeMenu($event, node)"
+                >
+                  <VeyIcon name="more-horizontal" :size="18" decorative />
+                </button>
+              </div>
+              <div class="card-main">
+                <div v-if="node.id === deployTarget?.id && deployRunning" class="deployment">
+                  {{ t('app.nodes.status.deploying') }} · {{ deployProgressPercent }}%<progress
+                    max="100"
+                    :value="deployProgressPercent"
+                  />
+                </div>
+                <NodeMetrics
+                  v-else-if="['online', 'degraded'].includes(node.status)"
+                  :node="node"
+                />
+                <div
+                  v-else-if="node.status === 'deploying' || node.status === 'awaiting_registration'"
+                  class="deployment"
+                >
+                  {{ statusLabel(node.status) }}<progress :aria-label="statusLabel(node.status)" />
+                </div>
+                <div v-else class="last-seen">
+                  {{ t('app.nodes.detail.lastSeenAt')
+                  }}<strong>{{ formatDateTime(node.lastSeenAt) }}</strong>
+                </div>
+              </div>
+              <div class="card-footer">
+                <span class="state" :data-tone="statusTagType(node.status)">{{
+                  statusLabel(node.status)
+                }}</span>
+                <span class="version" :title="agentVersion(node)">{{ agentVersion(node) }}</span>
+                <VeyTag
+                  v-if="node.id === currentNodeId"
+                  type="primary"
+                  effect="light"
+                  data-ui="node-current"
+                  >{{ t('app.nodes.current') }}</VeyTag
+                >
+                <button
+                  v-else-if="node.status === 'online' && !selectionMode"
+                  class="switch"
+                  data-ui="node-switch"
+                  @click.stop="switchCurrentNode(node.id)"
+                >
+                  {{ t('app.nodes.browser.switch') }}
+                </button>
+              </div>
+            </article>
+          </div>
+          <VeyEmpty
+            v-if="!visibleNodes.length"
+            icon="server"
+            :description="
+              t(nodes.length ? 'app.nodes.browser.noMatch' : 'app.nodes.messages.empty')
+            "
+          >
+            <template v-if="nodes.length" #extra
+              ><VeyButton data-ui="node-reset" type="secondary" @click="resetFilters">{{
+                t('app.nodes.browser.reset')
+              }}</VeyButton>
+            </template></VeyEmpty
+          >
         </div>
       </div>
-    </VeyCard>
-
+    </div>
     <ApplicationDialog
       :visible="detailNodeId !== null"
       :title="`${t('app.nodes.detail.title')} · ${selectedNodeName}`"
@@ -1337,7 +1626,12 @@ onMounted(() => {
       data-ui="node-detail-dialog"
       @close="closeNodeDetail"
     >
-      <div :key="detailNodeId || 'closed'" class="detail-body node-detail" data-slot="detail">
+      <div
+        :key="detailNodeId || 'closed'"
+        class="detail-body node-detail"
+        :aria-busy="nodeDetailLoading"
+        data-slot="detail"
+      >
         <div v-if="detailNode" class="node-overview" data-ui="node-detail-overview">
           <div class="node-overview-line">
             <VeyTag :type="statusTagType(detailNode.status)">{{
@@ -1350,7 +1644,7 @@ onMounted(() => {
             v-if="detailNode.status === 'online' || detailNode.status === 'degraded'"
             class="node-overview-resource"
           >
-            {{ resourceLabel(detailNode) }}
+            <NodeMetrics :node="detailNode" detailed />
           </div>
           <div v-if="detailLastSeen">
             {{ t('app.nodes.detail.lastSeenAt') }}: {{ detailLastSeen }}
@@ -1402,7 +1696,6 @@ onMounted(() => {
             <VeyDescriptions :items="nodeDiagnosticItems" :column="1" :glass="false" />
           </div>
         </details>
-        <VeyLoading :loading="nodeDetailLoading" cover />
       </div>
     </ApplicationDialog>
 
@@ -1416,7 +1709,7 @@ onMounted(() => {
       data-ui="node-edit-dialog"
       @close="cancelEdit"
     >
-      <form class="node-edit-form" style="position: relative" @submit.prevent>
+      <form class="node-edit-form" :aria-busy="editDetailLoading" @submit.prevent>
         <!-- 基础配置 -->
         <div class="form-section">
           <div class="form-section-title">{{ t('app.nodes.sections.basic') }}</div>
@@ -1425,19 +1718,23 @@ onMounted(() => {
               <VeyInput v-model="editForm.name" data-ui="node-edit-name" />
             </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.addr')">
-              <VeyInput v-model="editForm.addr" />
+              <VeyInput :disabled="editDetailLoading" v-model="editForm.addr" />
             </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.port')">
-              <VeyInput v-model="editForm.port" />
+              <VeyInput :disabled="editDetailLoading" v-model="editForm.port" />
             </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.user')">
-              <VeyInput v-model="editForm.user" autocomplete="username" />
+              <VeyInput
+                :disabled="editDetailLoading"
+                v-model="editForm.user"
+                autocomplete="username"
+              />
             </VeyFormItem>
           </div>
         </div>
 
         <!-- 认证配置 -->
-        <div class="form-section">
+        <div class="form-section" :inert="editDetailLoading">
           <div class="form-section-title">{{ t('app.nodes.sections.auth') }}</div>
           <div class="form-grid-2col">
             <VeyFormItem :label="t('app.nodes.create.authMode')">
@@ -1516,8 +1813,9 @@ onMounted(() => {
         <div class="form-section">
           <div class="form-section-title">{{ t('app.nodes.sections.install') }}</div>
           <div class="form-grid-2col">
-            <VeyFormItem :label="t('app.nodes.create.veydeckUrl')">
+            <VeyFormItem class="grid-col-2" :label="t('app.nodes.create.veydeckUrl')">
               <VeyInput
+                :disabled="editDetailLoading"
                 v-model="editForm.veydeckUrl"
                 :placeholder="t('app.nodes.create.veydeckUrlPlaceholder')"
               />
@@ -1526,7 +1824,6 @@ onMounted(() => {
         </div>
 
         <VeyAlert v-if="editError" :title="editError" type="error" show-icon />
-        <VeyLoading :loading="editDetailLoading" cover />
       </form>
 
       <template #footer>
@@ -1544,63 +1841,6 @@ onMounted(() => {
       </template>
     </ApplicationDialog>
 
-    <div v-if="activeView === 'list'" class="node-grid-scroll" data-ui="node-grid">
-      <div class="node-grid">
-        <VeyCard
-          v-for="node in nodes"
-          :key="node.id"
-          shadow="never"
-          :glass="false"
-          :content-style="{ background: 'transparent' }"
-          :style="{
-            backgroundColor:
-              node.id === currentNodeId
-                ? 'color-mix(in srgb, var(--vdl-primary) 5%, var(--vdl-bg-panel))'
-                : 'var(--vdl-bg-panel)',
-          }"
-          class="node-card"
-          :class="{
-            'is-current': node.id === currentNodeId,
-            'is-selected': selectedNodeIds.includes(node.id),
-          }"
-          role="button"
-          tabindex="0"
-          :aria-label="`${nodeDisplayName(node)} · ${statusLabel(node.status)}${node.id === currentNodeId ? ` · ${t('app.nodes.current')}` : ''}`"
-          :aria-pressed="selectionMode ? selectedNodeIds.includes(node.id) : undefined"
-          :aria-disabled="selectionMode && !isNodeUpgradable(node) ? true : undefined"
-          data-ui="node-card"
-          :data-node-id="node.id"
-          :data-current="node.id === currentNodeId"
-          @click="activateCard(node)"
-          @keydown="handleCardKeydown($event, node)"
-          @contextmenu="openNodeMenu($event, node)"
-        >
-          <div class="node-card-heading">
-            <div v-if="selectionMode" @click.stop @keydown.stop>
-              <VeyCheckbox
-                :model-value="selectedNodeIds.includes(node.id)"
-                :disabled="!isNodeUpgradable(node)"
-                :aria-label="nodeDisplayName(node)"
-                @change="(value) => handleSelectChange(node.id, value)"
-              />
-            </div>
-            <strong class="node-card-name">{{ nodeDisplayName(node) }}</strong>
-            <VeyTag v-if="node.id === currentNodeId" type="primary" data-ui="node-current">{{
-              t('app.nodes.current')
-            }}</VeyTag>
-          </div>
-          <div class="node-card-address">{{ node.address || '--' }}</div>
-          <VeyTag :type="statusTagType(node.status)">{{ statusLabel(node.status) }}</VeyTag>
-          <div v-if="node.status === 'online' || node.status === 'degraded'" class="resource-text">
-            {{ resourceLabel(node) }}
-          </div>
-          <div v-else class="resource-text">
-            {{ t('app.nodes.detail.lastSeenAt') }}: {{ formatDateTime(node.lastSeenAt) }}
-          </div>
-        </VeyCard>
-      </div>
-      <div v-if="nodes.length === 0" class="empty-state">{{ t('app.nodes.messages.empty') }}</div>
-    </div>
     <NodeContextMenu
       v-if="menu && menuNode"
       :key="menu.nodeId"
@@ -1671,6 +1911,8 @@ onMounted(() => {
       :deploy-launching="deployLaunching"
       :deploy-running="deployRunning"
       :deploy-finished="deployFinished"
+      :deployed-node="deployedNode"
+      @result="afterDeploy"
       :deploy-target-name="deployTarget?.name || ''"
       :deploy-progress-percent="deployProgressPercent"
       :deploy-logs="deployLogs"
@@ -1764,8 +2006,8 @@ onMounted(() => {
   </div>
 </template>
 
+<style scoped src="./node-manager/nodeBrowser.css"></style>
 <style scoped>
-/* 确保表格最后一列操作栏下拉菜单能够正常弹出越界显示 */
 .node-manager {
   display: flex;
   flex-direction: column;
@@ -1777,86 +2019,6 @@ onMounted(() => {
   box-sizing: border-box;
 }
 
-.toolbar-card {
-  flex-shrink: 0;
-  position: relative;
-  z-index: 10;
-}
-
-.toolbar {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--vdl-space-3);
-}
-
-.toolbar-right {
-  flex: 0 0 auto;
-  max-width: 100%;
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  min-width: 0;
-  align-items: center;
-  gap: var(--vdl-space-2);
-}
-
-.refresh-select {
-  width: 150px;
-}
-.node-grid-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-.node-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
-  gap: var(--vdl-space-3);
-  align-items: start;
-}
-.node-card {
-  min-width: 0;
-  cursor: pointer;
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-panel);
-}
-.node-card.is-current {
-  border-color: var(--vdl-border-brand);
-  background: color-mix(in srgb, var(--vdl-primary) 5%, var(--vdl-bg-panel));
-}
-.node-card.is-selected {
-  outline: 2px dashed var(--vdl-border-brand);
-  outline-offset: -4px;
-}
-.node-card:focus-visible {
-  outline: 2px solid var(--vdl-primary);
-  outline-offset: -2px;
-}
-.node-card-heading {
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-2);
-  min-width: 0;
-  margin-bottom: var(--vdl-space-2);
-}
-.node-card-name {
-  min-width: 0;
-  flex: 1;
-  overflow-wrap: anywhere;
-}
-.node-card-address {
-  font-family: var(--vdl-font-mono);
-  font-size: var(--vdl-font-body-sm);
-  overflow-wrap: anywhere;
-  margin-bottom: var(--vdl-space-2);
-}
-.node-card .resource-text {
-  margin-top: var(--vdl-space-3);
-  overflow-wrap: anywhere;
-}
 .node-detail {
   container-type: inline-size;
 }
@@ -1865,8 +2027,15 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-3);
-  padding-bottom: var(--vdl-space-4);
+  padding: var(--vdl-space-4);
+  border: 1px solid var(--vdl-border-default);
+  border-radius: var(--vdl-radius-lg);
+  background: var(--vdl-bg-card);
   overflow-wrap: anywhere;
+}
+
+html[data-theme='light'] .node-overview {
+  background: color-mix(in srgb, var(--vdl-bg-muted) 38%, transparent);
 }
 
 .node-overview-line {
@@ -1933,11 +2102,6 @@ onMounted(() => {
   }
 }
 
-.resource-text {
-  color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-caption);
-}
-
 .tag-list {
   display: flex;
   flex-wrap: wrap;
@@ -1982,6 +2146,10 @@ onMounted(() => {
   color: var(--vdl-text-muted);
 }
 
+.node-edit-form {
+  display: grid;
+  gap: var(--vdl-space-3);
+}
 .form-section {
   background-color: var(--vdl-bg-card);
   border: 1px solid var(--vdl-border-default);
@@ -1989,6 +2157,9 @@ onMounted(() => {
   padding: var(--vdl-space-4);
 }
 
+.form-section[inert] {
+  opacity: 0.6;
+}
 .form-section-title {
   font-size: var(--vdl-font-body);
   font-weight: 700;
@@ -2001,37 +2172,11 @@ onMounted(() => {
 
 .form-grid-2col {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--vdl-space-3) var(--vdl-space-4);
 }
 
 .grid-col-2 {
   grid-column: span 2;
-}
-
-.toolbar-left {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  min-width: 0;
-  gap: var(--vdl-space-3);
-  align-items: center;
-}
-
-@keyframes pulse-border {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--vdl-primary) 70%, transparent);
-  }
-  70% {
-    box-shadow: 0 0 0 6px transparent;
-  }
-  100% {
-    box-shadow: 0 0 0 0 transparent;
-  }
-}
-
-.upgrade-btn-highlight {
-  animation: pulse-border 1.5s infinite;
-  border: 1px solid var(--vdl-primary);
 }
 </style>

@@ -150,6 +150,12 @@ button:disabled {
   cursor: default;
 }
 
+button:first-child,
+button:has(+ .btn-stop) {
+  border-bottom: 1px solid var(--vdl-border-subtle);
+  border-radius: 0;
+  margin-bottom: var(--vdl-space-1);
+}
 .btn-delete,
 .btn-stop {
   color: var(--vdl-danger);

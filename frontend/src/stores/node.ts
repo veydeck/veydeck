@@ -119,9 +119,10 @@ export const useNodeStore = defineStore('node', () => {
     isFetching.value = true
     try {
       const response = await nodesApi.list()
-      if (!response.success || !response.data) return
+      if (!response.success || !response.data) return false
       const mapped = response.data.map(mapNodeSummary)
       setNodes(mapped)
+      return true
     } finally {
       isFetching.value = false
     }

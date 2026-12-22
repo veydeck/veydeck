@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { NodeSummary } from '@/stores/node'
 import type { NodePrecheckResponse } from '@/api/modules/nodes'
 import {
+  VeyGlassSurface,
   VeyAlert,
   VeyButton,
   VeyDescriptions,
@@ -39,6 +41,7 @@ interface Props {
   deployLaunching: boolean
   deployRunning: boolean
   deployFinished: boolean
+  deployedNode?: NodeSummary
   deployTargetName: string
   deployProgressPercent: number
   deployLogs: string[]
@@ -52,10 +55,36 @@ const emit = defineEmits<{
   precheck: []
   edit: []
   deploy: []
+  result: [action: 'detail' | 'switch' | 'another']
   background: []
 }>()
 
 const { t } = useI18n()
+const step = computed(() =>
+  props.phase === 'create'
+    ? 0
+    : props.phase === 'precheck'
+      ? 1
+      : props.deployFinished && !props.deployError
+        ? 3
+        : 2,
+)
+const stages = computed(() => [
+  t('app.nodes.browser.connect'),
+  t('app.nodes.browser.precheck'),
+  t('app.nodes.browser.deploy'),
+  t('app.nodes.browser.finish'),
+])
+const targetLabel = computed(() =>
+  [
+    ...new Set(
+      [
+        props.deployedNode?.name || props.deployTargetName,
+        props.deployedNode?.address || props.form.addr,
+      ].filter(Boolean),
+    ),
+  ].join(' · '),
+)
 const form = computed(() => props.form)
 const titleElement = ref<HTMLHeadingElement | null>(null)
 
@@ -66,7 +95,14 @@ async function focusTitle() {
 }
 
 onMounted(() => void focusTitle())
-watch(() => props.phase, focusTitle)
+const body = ref<HTMLElement | null>(null)
+watch(
+  () => props.phase,
+  async () => {
+    await focusTitle()
+    if (body.value) body.value.scrollTop = 0
+  },
+)
 
 /** 离开工作台后将焦点恢复到列表中的对应入口。 */
 onBeforeUnmount(() => {
@@ -160,6 +196,23 @@ const precheckItems = computed<PrecheckItem[]>(() => {
   ]
 })
 
+/** 只把服务端明确给出的处置方式转换为提示，避免根据错误文本猜测。 */
+const agentAdvice = computed(() => {
+  const agent = props.precheckResult?.agentStatus
+  if (!agent?.blocking) return ''
+  switch (agent.requiredAction) {
+    case 'view_existing_node':
+      return t('app.nodes.browser.existing')
+    case 'repair':
+      return t('app.nodes.browser.repair')
+    case 'uninstall':
+      return t('app.nodes.browser.residual')
+    case 'abort':
+      return t('app.nodes.browser.conflict')
+    default:
+      return ''
+  }
+})
 const precheckPrimaryFailureMessage = computed(() => {
   if (props.precheckResult?.passed) return ''
   const serviceMessage = props.precheckResult?.service?.message || ''
@@ -197,7 +250,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
 
 <template>
   <section class="node-provision-workspace" :data-ui="`node-${phase}-view`" :data-phase="phase">
-    <header class="workspace-header" data-slot="header">
+    <VeyGlassSurface as="header" profile="control" class="workspace-header" data-slot="header">
       <VeyButton
         type="secondary"
         :disabled="precheckSubmitting || deployLaunching"
@@ -209,10 +262,26 @@ function precheckStatusText(status: PrecheckItemStatus) {
         {{ t('common.back') }}
       </VeyButton>
       <h2 ref="titleElement" tabindex="-1">{{ title }}</h2>
-    </header>
+      <ol class="steps" data-ui="node-deploy-steps">
+        <li
+          v-for="(stage, index) in stages"
+          :key="stage"
+          :aria-current="index === step ? 'step' : undefined"
+          :class="{ passed: index < step }"
+        >
+          <span>{{ index < step ? '✓' : index + 1 }}</span
+          >{{ stage }}
+        </li>
+      </ol>
+    </VeyGlassSurface>
 
-    <div class="workspace-body" data-slot="body">
-      <form v-if="phase === 'create'" class="node-create-form" @submit.prevent>
+    <div ref="body" class="workspace-body" data-slot="body">
+      <form
+        v-if="phase === 'create'"
+        class="node-create-form"
+        :inert="precheckSubmitting"
+        @submit.prevent
+      >
         <section class="form-section">
           <h3>{{ t('app.nodes.sections.basic') }}</h3>
           <div class="form-grid-2col">
@@ -278,8 +347,8 @@ function precheckStatusText(status: PrecheckItemStatus) {
           </div>
         </section>
 
-        <section class="form-section">
-          <h3>{{ t('app.nodes.sections.group') }}</h3>
+        <details class="form-section">
+          <summary>{{ t('app.nodes.sections.group') }}</summary>
           <div class="form-grid-2col">
             <VeyFormItem :label="t('app.nodes.create.groupId')">
               <VeySelect
@@ -303,7 +372,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
               <VeyInput v-model="form.description" />
             </VeyFormItem>
           </div>
-        </section>
+        </details>
 
         <section class="form-section">
           <h3>{{ t('app.nodes.sections.install') }}</h3>
@@ -327,7 +396,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
 
       <div v-else-if="phase === 'precheck'" class="precheck-content">
         <div class="section-heading">
-          <span>{{ t('app.nodes.precheck.title') }}</span>
+          <span>{{ form.user }}@{{ form.addr }} · SSH {{ form.port }}</span>
           <VeyTag :type="precheckResult?.passed ? 'success' : 'danger'">
             {{
               precheckResult?.passed
@@ -345,17 +414,32 @@ function precheckStatusText(status: PrecheckItemStatus) {
         />
         <VeyDescriptions :items="precheckItems" border>
           <template v-for="detail in precheckItems" :key="detail.key" #[detail.slot]>
-            <div class="precheck-item-row">
+            <div class="precheck-item-row" :data-status="detail.status">
               <VeyTag :type="precheckStatusTagType(detail.status)">
                 {{ precheckStatusText(detail.status) }}
               </VeyTag>
-              <span>{{ detail.message || '-' }}</span>
+              <span
+                >{{ detail.message || '-'
+                }}<strong
+                  v-if="detail.key === 'agentStatus' && agentAdvice"
+                  class="advice"
+                  data-ui="node-precheck-advice"
+                  >{{ agentAdvice }}</strong
+                ></span
+              >
             </div>
           </template>
         </VeyDescriptions>
       </div>
 
       <div v-else class="deploy-content">
+        <progress
+          v-if="deployRunning"
+          :aria-label="t('app.nodes.browser.deploy')"
+          :value="deployProgressPercent || undefined"
+          max="100"
+        />
+
         <VeyDescriptions
           :items="[
             { label: t('app.nodes.deploy.target'), slot: 'target' },
@@ -363,14 +447,18 @@ function precheckStatusText(status: PrecheckItemStatus) {
           ]"
           border
         >
-          <template #target>{{ deployTargetName || '-' }}</template>
+          <template #target>{{ targetLabel }}</template>
           <template #status>
             <VeyTag :type="deployStatusType">{{ deployStatusText }}</VeyTag>
           </template>
         </VeyDescriptions>
         <VeyAlert v-if="deployError" :title="deployError" type="error" show-icon />
-        <div class="logs-container" data-ui="node-deploy-logs">
-          <div v-if="deployLogs.length === 0" class="deploy-empty">
+        <div
+          v-if="deployLogs.length || !deployFinished"
+          class="logs-container"
+          data-ui="node-deploy-logs"
+        >
+          <div v-if="!deployFinished && deployLogs.length === 0" class="deploy-empty">
             {{ deployError ? t('app.nodes.deploy.noLogs') : t('app.nodes.deploy.deploying') }}
           </div>
           <div v-for="(line, index) in deployLogs" :key="index" class="deploy-line">
@@ -381,7 +469,11 @@ function precheckStatusText(status: PrecheckItemStatus) {
     </div>
 
     <footer
-      v-if="phase !== 'deploy' || (deployRunning && !deployLaunching)"
+      v-if="
+        phase !== 'deploy' ||
+        (deployRunning && !deployLaunching) ||
+        (deployFinished && !deployError)
+      "
       class="workspace-footer"
       data-slot="footer"
     >
@@ -408,6 +500,25 @@ function precheckStatusText(status: PrecheckItemStatus) {
           {{ t('app.nodes.precheck.confirmDeploy') }}
         </VeyButton>
       </template>
+      <template v-else-if="deployFinished && !deployError">
+        <VeyButton type="secondary" data-ui="node-add-another" @click="emit('result', 'another')">{{
+          t('app.nodes.browser.another')
+        }}</VeyButton>
+        <VeyButton
+          v-if="deployedNode"
+          type="secondary"
+          data-ui="node-view-created"
+          @click="emit('result', 'detail')"
+          >{{ t('app.nodes.browser.detail') }}</VeyButton
+        >
+        <VeyButton
+          v-if="deployedNode?.status === 'online'"
+          type="primary"
+          data-ui="node-switch-created"
+          @click="emit('result', 'switch')"
+          >{{ t('app.nodes.switchToNode') }}</VeyButton
+        >
+      </template>
       <template v-else>
         <VeyButton
           v-if="deployRunning && !deployLaunching"
@@ -429,9 +540,9 @@ function precheckStatusText(status: PrecheckItemStatus) {
   flex: 1;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-panel);
+  container-type: inline-size;
+  gap: var(--vdl-space-3);
+  color: var(--vdl-text-primary);
 }
 
 .workspace-header,
@@ -444,7 +555,8 @@ function precheckStatusText(status: PrecheckItemStatus) {
 }
 
 .workspace-header {
-  border-bottom: 1px solid var(--vdl-border-subtle);
+  border-radius: var(--vdl-radius-lg);
+  flex-wrap: wrap;
 }
 
 .workspace-header h2,
@@ -461,8 +573,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--vdl-space-4);
-  scrollbar-gutter: stable;
+  padding: 0 var(--vdl-space-1);
 }
 
 .workspace-footer {
@@ -474,7 +585,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
   display: grid;
   max-width: 960px;
   margin: 0 auto;
-  gap: var(--vdl-space-5);
+  gap: var(--vdl-space-3);
 }
 
 .form-section,
@@ -484,9 +595,24 @@ function precheckStatusText(status: PrecheckItemStatus) {
   gap: var(--vdl-space-3);
 }
 
+.form-section,
+.precheck-content,
+.deploy-content {
+  border-radius: var(--vdl-radius-lg);
+  padding: var(--vdl-space-4);
+  border: 1px solid var(--vdl-border-default);
+  background: var(--vdl-bg-card);
+}
+.form-section summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+details[open] summary {
+  margin-bottom: var(--vdl-space-3);
+}
 .form-section h3 {
-  padding-bottom: var(--vdl-space-2);
-  border-bottom: 1px solid var(--vdl-border-subtle);
+  border-left: 3px solid var(--vdl-primary);
+  padding-left: var(--vdl-space-2);
   font-size: var(--vdl-font-body);
 }
 
@@ -518,6 +644,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
 }
 
 .section-heading {
+  overflow-wrap: anywhere;
   justify-content: space-between;
   color: var(--vdl-text-primary);
   font-weight: 600;
@@ -530,14 +657,14 @@ function precheckStatusText(status: PrecheckItemStatus) {
 
 .logs-container {
   min-height: 240px;
-  max-height: 100%;
+  max-height: 24rem;
   overflow: auto;
   padding: var(--vdl-space-3);
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
   background: var(--vdl-bg-muted);
   color: var(--vdl-text-secondary);
-  font-family: var(--vdl-font-mono);
+  font-family: var(--vdl-font-mono), var(--vdl-font-family);
   font-size: var(--vdl-font-caption);
   line-height: 1.6;
 }
@@ -547,7 +674,58 @@ function precheckStatusText(status: PrecheckItemStatus) {
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 760px) {
+.steps,
+.steps li,
+.steps span {
+  display: flex;
+  align-items: center;
+  gap: var(--vdl-space-2);
+}
+.steps {
+  margin: 0 0 0 auto;
+  padding: 0;
+  list-style: none;
+  font-size: var(--vdl-font-caption);
+  color: var(--vdl-text-secondary);
+  flex-wrap: wrap;
+}
+.steps li + li:before {
+  content: '';
+  width: 1.5rem;
+  height: 1px;
+  background: var(--vdl-border-default);
+}
+.steps span {
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  background: var(--vdl-bg-muted);
+  border-radius: 50%;
+}
+.steps [aria-current] {
+  color: var(--vdl-primary);
+  font-weight: 600;
+}
+.steps [aria-current] span {
+  background: var(--vdl-bg-active);
+}
+.steps .passed span {
+  color: var(--vdl-success);
+}
+.advice {
+  display: block;
+  font-weight: 500;
+  margin-top: var(--vdl-space-1);
+  color: var(--vdl-text-primary);
+}
+.precheck-item-row[data-status='failed'] {
+  color: var(--vdl-danger);
+}
+.deploy-content progress {
+  width: 100%;
+  accent-color: var(--vdl-primary);
+}
+@container (max-width: 620px) {
   .form-grid-2col {
     grid-template-columns: 1fr;
   }

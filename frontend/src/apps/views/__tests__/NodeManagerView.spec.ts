@@ -74,7 +74,11 @@ const precheckResult = (passed: boolean) => {
   }
   return {
     passed,
-    agentStatus: { blocking: !passed, message: passed ? '正常' : '冲突' },
+    agentStatus: {
+      requiredAction: passed ? 'deploy' : 'view_existing_node',
+      blocking: !passed,
+      message: passed ? '正常' : '冲突',
+    },
     versionCompatibility: { status: 'passed', message: '正常', requiredAction: '' },
     ssh: detail,
     os: detail,
@@ -262,6 +266,7 @@ describe('NodeManagerView', () => {
 
     expect(wrapper.find('[data-ui="node-precheck-view"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('未通过')
+    expect(wrapper.get('[data-ui=node-precheck-advice]').text()).toContain('已有节点')
     await wrapper.get('[data-ui="node-precheck-edit"]').trigger('click')
     expect(
       (wrapper.get('[data-ui="node-create-address"] input').element as HTMLInputElement).value,
@@ -394,6 +399,85 @@ describe('NodeManagerView', () => {
       document.querySelectorAll<HTMLButtonElement>('[data-ui="node-context-menu"] button'),
     ).find((button) => button.textContent === label)!
   }
+
+  it('按分组、状态与标签检索，只同步筛选范围内的在线节点', async () => {
+    addNodes()
+    nodeStore.nodes[1]!.groupId = '测试环境'
+    nodeStore.nodes.push({
+      id: 'node-c',
+      name: '开发',
+      address: '192.0.2.3',
+      status: 'online',
+      tags: [],
+      groupId: '开发环境',
+    })
+    const wrapper = mountView()
+    const search = wrapper.get('[data-ui=node-search] input')
+    await search.setValue('no-match-999')
+    expect(wrapper.text()).toContain(zh.app.nodes.browser.noMatch)
+    await wrapper.get('[data-ui=node-reset]').trigger('click')
+    expect(wrapper.findAll('[data-ui=node-card]')).toHaveLength(4)
+    await search.setValue('PRODUCTION')
+    expect(wrapper.findAll('[data-ui=node-card]')).toHaveLength(1)
+    await search.setValue('')
+    await wrapper
+      .findAll('[data-ui=node-group]')
+      .find((item) => item.text().includes('测试环境'))!
+      .trigger('click')
+    expect(wrapper.findAll('[data-ui=node-card]')).toHaveLength(1)
+    await wrapper.get('[data-ui=node-select-mode]').trigger('click')
+    await wrapper.get('[data-ui=node-select-all] input').setValue(true)
+    expect(wrapper.get('[data-ui=node-upgrade-selected]').text()).toContain('(1)')
+    await wrapper.get('[data-slot=offline]').trigger('click')
+    expect(wrapper.get('[data-ui=node-upgrade-selected]').text()).toContain('(0)')
+    expect(wrapper.find('[data-node-id=node-b]').exists()).toBe(true)
+    expect(wrapper.find('[data-ui=node-metrics]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('刷新保留卡片，快捷菜单和切换入口不会误触详情', async () => {
+    addNodes()
+    const wrapper = mountView()
+    await flushPromises()
+    const card = wrapper.get('[data-node-id=node-a]')
+    nodeStore.refreshNodes.mockResolvedValueOnce(false)
+    await wrapper.get('[data-ui=node-refresh]').trigger('click')
+    await flushPromises()
+    expect(toast.error).toHaveBeenCalledWith(zh.app.nodes.browser.refreshFailed)
+    expect(wrapper.get('[data-node-id=node-a]').element).toBe(card.element)
+    await card.get('[data-ui=node-more]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-ui=node-context-menu]')).not.toBeNull()
+    await card.get('[data-ui=node-switch]').trigger('click')
+    expect(nodeStore.requestSwitchCurrentNode).toHaveBeenCalledWith('node-a')
+    expect(nodesApi.detail).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('完成部署后可以直接打开新节点详情', async () => {
+    vi.useFakeTimers()
+    nodeStore.nodes.push({
+      id: 'node-1',
+      name: '新节点',
+      address: '192.0.2.10',
+      status: 'online',
+      tags: [],
+    })
+    const wrapper = mountView()
+    await openCreateAndSetAddress(wrapper)
+    await wrapper.get('[data-ui=node-run-precheck]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-ui=node-start-deploy]').trigger('click')
+    await flushPromises()
+    vi.mocked(nodesApi.getDeployProgress).mockResolvedValue(
+      response({ progressPercent: 100, logs: [], isFinished: true }) as never,
+    )
+    await vi.advanceTimersByTimeAsync(1500)
+    await wrapper.get('[data-ui=node-view-created]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-ui=node-detail-dialog]')?.textContent).toContain('新节点')
+    wrapper.unmount()
+  })
 
   it('点击查看独立详情，本地节点不请求远端信息且当前标记保持不变', async () => {
     addNodes()
