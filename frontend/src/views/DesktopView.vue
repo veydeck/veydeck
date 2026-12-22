@@ -5,7 +5,6 @@ import type { AppId } from '@/apps/registry'
 import ApplicationWindow from '../components/layout/ApplicationWindow.vue'
 import AppContextMenu from '../components/AppContextMenu.vue'
 import AppIcon from '../components/icons/AppIcon.vue'
-import { VeyGlassSurface } from '@/components/ui'
 
 const store = useWindowManagerStore()
 const desktopContextMenu = ref({
@@ -26,8 +25,6 @@ const dragState = ref({
   initialIconX: 0,
   initialIconY: 0,
 })
-const hoveredShortcutId = ref<AppId | null>(null)
-const focusedShortcutId = ref<AppId | null>(null)
 
 const HEADER_HEIGHT = 40
 const GRID_SIZE_X = 100
@@ -243,18 +240,6 @@ function handleDragEnd() {
 }
 
 /**
- * @description 判断桌面图标是否应显示交互态玻璃材质。
- * @param id 目标应用 ID。
- */
-function isDesktopGlassActive(id: AppId) {
-  return (
-    hoveredShortcutId.value === id ||
-    focusedShortcutId.value === id ||
-    dragState.value.draggingId === id
-  )
-}
-
-/**
  * @file DesktopView.vue
  * @description 桌面背景视图，包含应用图标和所有活动的窗口实例。
  */
@@ -270,17 +255,13 @@ function isDesktopGlassActive(id: AppId) {
       @dragover="handleDragOver"
       @drop="handleLayerDrop"
     >
-      <VeyGlassSurface
+      <button
         v-for="shortcut in displayedShortcuts"
         :key="shortcut.appId"
         class="desktop-icon"
-        as="button"
-        profile="control"
-        :glass="isDesktopGlassActive(shortcut.appId) ? undefined : false"
         type="button"
         :class="{
           'is-dragging': dragState.draggingId === shortcut.appId,
-          'is-glass-idle': !isDesktopGlassActive(shortcut.appId),
         }"
         :style="{
           left: shortcut.x + 'px',
@@ -288,10 +269,6 @@ function isDesktopGlassActive(id: AppId) {
         }"
         data-ui="desktop-icon"
         :data-slot="shortcut.appId"
-        @mouseenter="hoveredShortcutId = shortcut.appId"
-        @mouseleave="hoveredShortcutId = null"
-        @focus="focusedShortcutId = shortcut.appId"
-        @blur="focusedShortcutId = null"
         @dblclick="openDesktopApp(shortcut.appId)"
         @keydown.enter.prevent="openDesktopApp(shortcut.appId)"
         @contextmenu.prevent.stop="handleDesktopIconContextMenu($event, shortcut.appId)"
@@ -317,7 +294,7 @@ function isDesktopGlassActive(id: AppId) {
             ? store.resolveAppTitle(store.availableApps[shortcut.appId])
             : shortcut.appId
         }}</span>
-      </VeyGlassSurface>
+      </button>
     </div>
 
     <ApplicationWindow v-for="window in store.openWindows" :key="window.id" :window-data="window" />
@@ -376,7 +353,7 @@ function isDesktopGlassActive(id: AppId) {
   z-index: 1; /* 确保图标可以被点击 */
 }
 
-.desktop-icon.desktop-icon {
+.desktop-icon {
   position: absolute;
   width: 90px;
   height: 80px;
@@ -389,29 +366,22 @@ function isDesktopGlassActive(id: AppId) {
   transition:
     border-color 0.1s,
     transform 0.05s;
-  border-color: transparent;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: 8px;
 }
 
-.desktop-icon.desktop-icon.is-glass-idle {
-  background-color: transparent;
-  background-image: none;
-  border-color: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-
-.desktop-icon.desktop-icon.is-dragging {
+.desktop-icon.is-dragging {
   opacity: 0.55;
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
-.desktop-icon.desktop-icon:hover {
-  border-color: var(--vdl-glass-border-hover);
+.desktop-icon:hover {
+  border-color: var(--vdl-border-brand);
 }
 
-.desktop-icon.desktop-icon:focus-visible {
-  border-color: var(--vdl-glass-border-hover);
+.desktop-icon:focus-visible {
+  border-color: var(--vdl-border-brand);
   outline: none;
   box-shadow: var(--vdl-focus-ring);
 }

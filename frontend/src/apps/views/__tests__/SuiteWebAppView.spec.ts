@@ -99,7 +99,7 @@ describe('SuiteWebAppView material sync', () => {
     })
   })
 
-  it('sends the initial preference and resends after it changes', async () => {
+  it('切换主题时通知原有套件窗口', async () => {
     const pinia = createPinia()
     shallowMount(SuiteWebAppView, {
       props: {
@@ -116,13 +116,13 @@ describe('SuiteWebAppView material sync', () => {
     expect(options?.theme()).toEqual({
       theme: 'light',
       resolvedTheme: 'light',
-      glassEnabled: true,
     })
     const initialCalls = sdk.bridge.sendTheme.mock.calls.length
 
-    useThemeStore(pinia).setGlassEnabled(false)
+    useThemeStore(pinia).setTheme('dark')
     await flushPromises()
-    expect(options?.theme().glassEnabled).toBe(false)
+    expect(options?.theme()).toEqual({ theme: 'dark', resolvedTheme: 'dark' })
+    expect(sdk.createSuiteHostBridge).toHaveBeenCalledTimes(1)
     expect(sdk.bridge.sendTheme.mock.calls.length).toBeGreaterThan(initialCalls)
   })
 })

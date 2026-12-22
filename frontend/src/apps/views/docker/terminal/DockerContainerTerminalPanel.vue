@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { VeyButton, VeySelect, VeyGlassSurface } from '@/components/ui'
+import { VeyButton, VeySelect } from '@/components/ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useToastStore } from '@/stores/toast'
 import { buildTerminalTheme, useThemeStore } from '@/stores/theme'
@@ -242,7 +242,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="container-terminal-panel">
-    <VeyGlassSurface profile="control" class="terminal-toolbar" data-ui="terminal-toolbar">
+    <div class="terminal-toolbar" data-ui="terminal-toolbar">
       <div class="terminal-actions">
         <span
           class="terminal-status-dot"
@@ -269,7 +269,7 @@ onBeforeUnmount(() => {
           {{ t('app.docker.containers.terminalPanel.disconnect') }}
         </VeyButton>
       </div>
-    </VeyGlassSurface>
+    </div>
     <div
       class="terminal-host-container"
       :class="{ 'is-inactive': !isConnected }"
@@ -297,6 +297,8 @@ onBeforeUnmount(() => {
 }
 
 .terminal-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: var(--vdl-space-2);
   border-radius: var(--vdl-radius-md);
   display: flex;

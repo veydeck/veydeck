@@ -2,7 +2,6 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerListEmpty from './DockerListEmpty.vue'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { computed, ref, watch } from 'vue'
@@ -284,7 +283,7 @@ useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
 <template>
   <div class="volume-page" data-page="docker-volumes">
     <template v-if="!createVisible">
-      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+      <div class="list-toolbar" data-ui="toolbar">
         <div class="toolbar-filters single-filter" data-slot="filters">
           <label class="sr-only" for="docker-volume-search">
             {{ t('app.docker.volumes.filters.searchPlaceholder') }}
@@ -311,7 +310,7 @@ useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
             {{ t('app.docker.volumes.actions.create') }}
           </VeyButton>
         </div>
-      </VeyGlassSurface>
+      </div>
 
       <div class="volume-table-shell" data-ui="table">
         <DockerLoadFailure

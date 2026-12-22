@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import { useThemeStore } from '@/stores/theme'
 import RefreshButton from '@/components/RefreshButton.vue'
@@ -238,7 +237,7 @@ useErrorToast(() => processError.value)
 
 <template>
   <div class="container-detail" data-page="docker-container-detail">
-    <VeyGlassSurface profile="control" class="detail-toolbar" data-ui="toolbar">
+    <div class="detail-toolbar" data-ui="toolbar">
       <VeyButton size="small" type="secondary" data-ui="back" @click="emit('back')">
         {{ t('app.docker.containers.backToList') }}
       </VeyButton>
@@ -249,7 +248,7 @@ useErrorToast(() => processError.value)
       <VeyTag :type="summary?.state === 'running' ? 'success' : 'info'" effect="light">
         {{ stateLabel(summary?.state) }}
       </VeyTag>
-    </VeyGlassSurface>
+    </div>
 
     <VeyTabs v-model="activeTab" :tabs="tabs" class="detail-tabs" data-ui="detail-tabs" />
 
@@ -410,6 +409,8 @@ useErrorToast(() => processError.value)
 }
 
 .detail-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   flex-shrink: 0;
   gap: var(--vdl-space-3);
   padding: var(--vdl-space-3) var(--vdl-space-4);
@@ -422,7 +423,7 @@ useErrorToast(() => processError.value)
   display: flex;
   align-items: baseline;
   gap: var(--vdl-space-2);
-  font-weight: var(--vdl-font-weight-semibold);
+  font-weight: 600;
 }
 
 .detail-id,
@@ -469,7 +470,7 @@ useErrorToast(() => processError.value)
 .block-title {
   color: var(--vdl-text-secondary);
   font-size: var(--vdl-font-body-sm);
-  font-weight: var(--vdl-font-weight-semibold);
+  font-weight: 600;
 }
 
 .label-list {

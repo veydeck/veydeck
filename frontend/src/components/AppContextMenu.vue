@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
-import { VeyGlassSurface } from '@/components/ui'
 
 // 负责渲染桌面应用的右键菜单容器，并处理点击外部关闭。
 const props = withDefaults(
@@ -57,9 +56,9 @@ onUnmounted(() => {
       :style="{ top: `${y}px`, left: `${x}px`, zIndex }"
       @click.stop
     >
-      <VeyGlassSurface class="app-context-menu-inner" data-ui="app-context-menu">
+      <div class="app-context-menu-inner" data-ui="app-context-menu">
         <slot />
-      </VeyGlassSurface>
+      </div>
     </div>
   </Teleport>
 </template>
@@ -70,10 +69,11 @@ onUnmounted(() => {
 }
 
 .app-context-menu-inner {
-  border-color: var(--vdl-glass-border);
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
   padding: var(--vdl-space-2);
-  box-shadow: var(--vdl-glass-shadow);
+  box-shadow: var(--vdl-shadow-panel);
   max-width: 260px;
   width: max-content;
   display: inline-flex;
@@ -104,6 +104,6 @@ onUnmounted(() => {
 }
 
 :deep(.context-menu-btn:not(:disabled):hover) {
-  background-color: var(--vdl-glass-control-tint);
+  background-color: var(--vdl-bg-hover);
 }
 </style>

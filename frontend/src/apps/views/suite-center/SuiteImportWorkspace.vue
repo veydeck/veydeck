@@ -2,7 +2,7 @@
 /** 多文件导入工作台，单包独立请求，批次结束只刷新一次目录。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyGlassSurface, VeyTag } from '@/components/ui'
+import { VeyButton, VeyTag } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { validateSuitePackage } from './useSuiteCenter'
 
@@ -106,12 +106,7 @@ async function submit(retry = false) {
 </script>
 <template>
   <section class="import-workspace" data-ui="suite-import-view">
-    <VeyGlassSurface
-      as="header"
-      profile="control"
-      class="workspace-toolbar"
-      data-ui="suite-import-toolbar"
-    >
+    <header class="workspace-toolbar" data-ui="suite-import-toolbar">
       <VeyButton
         type="secondary"
         :disabled="busy"
@@ -120,7 +115,7 @@ async function submit(retry = false) {
         >{{ t('common.back') }}</VeyButton
       >
       <h2 ref="titleElement" tabindex="-1">{{ t('app.suiteCenter.importTitle') }}</h2>
-    </VeyGlassSurface>
+    </header>
     <div
       class="workspace-list"
       data-slot="body"
@@ -128,8 +123,7 @@ async function submit(retry = false) {
       @dragleave.self="dragging = false"
       @drop.prevent="append($event.dataTransfer?.files)"
     >
-      <VeyGlassSurface
-        profile="control"
+      <div
         class="picker"
         :class="{ dragging, standalone: !rows.length }"
         data-slot="package-picker"
@@ -161,7 +155,7 @@ async function submit(retry = false) {
             t(rows.length ? 'app.suiteCenter.importAnother' : 'app.suiteCenter.selectPackage')
           }}</VeyButton
         >
-      </VeyGlassSurface>
+      </div>
       <div
         v-for="row in rows"
         :key="row.id"
@@ -229,6 +223,7 @@ async function submit(retry = false) {
 <style scoped src="./suiteWorkspace.css"></style>
 <style scoped>
 .picker {
+  background: var(--vdl-bg-panel);
   display: flex;
   align-items: center;
   gap: var(--vdl-space-3);

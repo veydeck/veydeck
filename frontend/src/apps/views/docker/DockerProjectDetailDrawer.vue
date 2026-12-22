@@ -286,12 +286,12 @@ useErrorToast(() => (visible.value ? store.projectDetailError : null), {
 }
 .block-title {
   color: var(--vdl-text-secondary);
-  font-size: var(--vdl-font-size-sm);
-  font-weight: var(--vdl-font-weight-semibold);
+  font-size: var(--vdl-font-body-sm);
+  font-weight: 600;
 }
 .mono-text {
   font-family: var(--vdl-font-mono);
-  font-size: var(--vdl-font-size-xs);
+  font-size: var(--vdl-font-caption);
   overflow-wrap: anywhere;
 }
 </style>

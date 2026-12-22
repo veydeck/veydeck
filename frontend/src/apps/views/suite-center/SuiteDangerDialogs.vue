@@ -117,7 +117,7 @@ watch(
   display: grid;
   gap: var(--vdl-space-4);
   color: var(--vdl-text-secondary);
-  font: var(--vdl-font-body);
+  font-size: var(--vdl-font-body);
 }
 
 .danger-dialog p {

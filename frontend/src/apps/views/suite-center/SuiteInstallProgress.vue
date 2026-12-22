@@ -96,14 +96,14 @@ function stepLabel() {
 
 .install-task__step {
   color: var(--vdl-text-primary);
-  font: var(--vdl-font-body);
+  font-size: var(--vdl-font-body);
 }
 
 .install-task__image {
   overflow: hidden;
   max-width: 34rem;
   color: var(--vdl-text-muted);
-  font: var(--vdl-font-code);
+  font-size: var(--vdl-font-code);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -125,7 +125,7 @@ function stepLabel() {
 .install-task__error {
   align-items: flex-start;
   color: var(--vdl-danger);
-  font: var(--vdl-font-body-sm);
+  font-size: var(--vdl-font-body-sm);
 }
 
 .install-task__actions {

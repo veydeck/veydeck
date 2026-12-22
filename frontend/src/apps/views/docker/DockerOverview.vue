@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 /**
  * @file DockerOverview.vue
  * @description Docker 概览与资源趋势视图。
@@ -407,7 +406,7 @@ function retryHistory() {
           </div>
         </VeyCard>
         <VeyCard shadow="never" class="resource-card resource-wide">
-          <VeyGlassSurface profile="control" class="resource-toolbar" data-ui="trend-toolbar">
+          <div class="resource-toolbar" data-ui="trend-toolbar">
             <VeyTabs
               :model-value="metricType"
               :tabs="metricTabs.map((tab) => ({ label: tab.label, name: tab.type }))"
@@ -463,7 +462,7 @@ function retryHistory() {
                 <VeyEmpty v-else :description="t('app.docker.overview.noContainers')" />
               </div>
             </div>
-          </VeyGlassSurface>
+          </div>
 
           <div class="trend-body">
             <DockerLoadFailure
@@ -596,6 +595,8 @@ function retryHistory() {
   height: clamp(210px, 31cqi, 320px);
 }
 .resource-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: var(--vdl-space-2);
   border-radius: var(--vdl-radius-md);
   position: relative;

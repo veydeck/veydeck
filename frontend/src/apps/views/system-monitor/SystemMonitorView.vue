@@ -435,7 +435,7 @@ nav {
   overflow: auto;
   padding: 10px;
   border-right: 1px solid var(--vdl-border-default);
-  background: var(--vdl-bg-sunken);
+  background: var(--vdl-bg-muted);
 }
 button {
   font: inherit;
@@ -619,7 +619,7 @@ section {
   display: flex;
   padding: 2px;
   margin-left: auto;
-  background: var(--vdl-bg-sunken);
+  background: var(--vdl-bg-muted);
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
 }

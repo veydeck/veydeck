@@ -171,14 +171,14 @@ describe('SuiteCenterView', () => {
     wrapper.unmount()
   })
 
-  it('导航和工具栏继承全局玻璃偏好，套件卡片保持实体背景', () => {
+  it('目录导航与工具栏分别提供分类、搜索和操作区', () => {
     const wrapper = mountView()
     const sidebar = wrapper.get('[data-slot=category-navigation]')
     const toolbar = wrapper.get('[data-ui=suite-toolbar]')
     expect(sidebar.element.tagName).toBe('ASIDE')
-    expect(sidebar.attributes('data-glass-profile')).toBe('surface')
-    expect(toolbar.attributes('data-glass-profile')).toBe('control')
-    expect(wrapper.get('[data-ui=suite-card]').attributes('data-glass-profile')).toBeUndefined()
+    expect(sidebar.find('[data-ui=suite-category-list]').exists()).toBe(true)
+    expect(toolbar.find('[data-slot=search] [data-slot=suite-search]').exists()).toBe(true)
+    expect(toolbar.find('[data-slot=actions] [data-ui=suite-import]').exists()).toBe(true)
     wrapper.unmount()
   })
 

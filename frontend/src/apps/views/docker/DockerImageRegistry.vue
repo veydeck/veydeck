@@ -687,9 +687,9 @@ useErrorToast(() =>
   justify-content: space-between;
   gap: var(--vdl-space-4);
   padding: var(--vdl-space-3);
-  border: 1px solid var(--vdl-color-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: 8px;
-  background: var(--vdl-color-bg-container);
+  background: var(--vdl-bg-panel);
 }
 
 .image-main {
@@ -700,7 +700,7 @@ useErrorToast(() =>
   display: flex;
   align-items: center;
   gap: var(--vdl-space-2);
-  color: var(--vdl-color-text);
+  color: var(--vdl-text-primary);
   font-size: 14px;
   font-weight: 600;
 }
@@ -708,7 +708,7 @@ useErrorToast(() =>
 .image-description {
   margin: var(--vdl-space-1) 0;
   overflow: hidden;
-  color: var(--vdl-color-text-secondary);
+  color: var(--vdl-text-secondary);
   font-size: 12px;
   line-height: 1.5;
   text-overflow: ellipsis;
@@ -718,7 +718,7 @@ useErrorToast(() =>
 .image-meta {
   display: flex;
   gap: var(--vdl-space-3);
-  color: var(--vdl-color-text-secondary);
+  color: var(--vdl-text-secondary);
   font-size: 12px;
 }
 
@@ -740,7 +740,7 @@ useErrorToast(() =>
 }
 
 .download-field-label {
-  color: var(--vdl-color-text-secondary);
+  color: var(--vdl-text-secondary);
   font-size: 13px;
   text-align: right;
 }
@@ -749,12 +749,12 @@ useErrorToast(() =>
   min-width: 0;
   overflow: hidden;
   padding: var(--vdl-space-2) var(--vdl-space-3);
-  color: var(--vdl-color-text);
+  color: var(--vdl-text-primary);
   font-size: 14px;
   font-weight: 600;
-  border: 1px solid var(--vdl-color-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: 6px;
-  background: var(--vdl-color-fill-tertiary);
+  background: var(--vdl-bg-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -782,7 +782,7 @@ useErrorToast(() =>
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: var(--vdl-color-primary);
+  background: var(--vdl-primary);
   animation: tag-loading-pulse 0.9s ease-in-out infinite;
 }
 
@@ -812,7 +812,7 @@ useErrorToast(() =>
   justify-content: space-between;
   gap: var(--vdl-space-3);
   min-width: 180px;
-  color: var(--vdl-color-text-secondary);
+  color: var(--vdl-text-secondary);
   font-size: 12px;
 }
 
@@ -821,27 +821,27 @@ useErrorToast(() =>
   height: 8px;
   overflow: hidden;
   border-radius: 999px;
-  background: var(--vdl-color-fill-secondary);
+  background: var(--vdl-bg-hover);
 }
 
 .progress-fill {
   height: 100%;
   min-width: 2px;
   border-radius: inherit;
-  background: var(--vdl-color-primary);
+  background: var(--vdl-primary);
   transition: width 0.2s ease;
 }
 
 .progress-fill.success {
-  background: var(--vdl-color-success);
+  background: var(--vdl-success);
 }
 
 .progress-fill.failed {
-  background: var(--vdl-color-danger);
+  background: var(--vdl-danger);
 }
 
 .progress-fill.cancelled {
-  background: var(--vdl-color-warning);
+  background: var(--vdl-warning);
 }
 
 @container docker-content (max-width: 720px) {

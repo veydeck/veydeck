@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import type { AuthBody } from '@/api/interface'
 import http from '@/api'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
-import { VeyButton, VeyGlassSurface, VeyInput, VeySelect } from '@/components/ui'
+import { VeyButton, VeyInput, VeySelect } from '@/components/ui'
 import { markAuthState } from '@/router'
 import { useThemeStore } from '@/stores/theme'
 import { versionStaticAsset } from '@/utils/static-assets'
@@ -132,9 +132,7 @@ onMounted(() => {
 <template>
   <div class="login-container" data-page="login">
     <div class="login-preferences" data-ui="login-preferences">
-      <VeyGlassSurface
-        as="a"
-        profile="control"
+      <a
         class="preference-button github-link"
         href="https://github.com/veydeck/veydeck"
         target="_blank"
@@ -144,10 +142,8 @@ onMounted(() => {
         data-ui="login-github-link"
       >
         <VeyIcon name="github" :size="20" decorative />
-      </VeyGlassSurface>
-      <VeyGlassSurface
-        as="button"
-        profile="control"
+      </a>
+      <button
         type="button"
         class="preference-button theme-toggle"
         :aria-label="themeButtonLabel"
@@ -157,7 +153,7 @@ onMounted(() => {
         @click="toggleTheme"
       >
         <VeyIcon :name="themeIcon" :size="18" decorative />
-      </VeyGlassSurface>
+      </button>
       <VeySelect
         class="language-select"
         :model-value="locale"
@@ -168,7 +164,7 @@ onMounted(() => {
       />
     </div>
 
-    <VeyGlassSurface class="login-card" data-ui="login-card" aria-labelledby="login-title">
+    <div class="login-card" data-ui="login-card" aria-labelledby="login-title">
       <div class="login-header" data-slot="header">
         <h1 id="login-title" class="visually-hidden">{{ $t('login.brand') }}</h1>
         <img
@@ -232,16 +228,10 @@ onMounted(() => {
                 required
               />
             </div>
-            <VeyGlassSurface
-              as="button"
-              profile="control"
-              type="button"
-              class="captcha-image-button"
-              @click="refreshCaptcha"
-            >
+            <button type="button" class="captcha-image-button" @click="refreshCaptcha">
               <img v-if="captchaImage" :src="captchaImage" alt="" class="captcha-image" />
               <span v-else>{{ $t('login.refreshCaptcha') }}</span>
-            </VeyGlassSurface>
+            </button>
           </div>
         </div>
 
@@ -264,7 +254,7 @@ onMounted(() => {
       <div class="login-footer" data-slot="footer">
         <p class="copyright">© 2026 Veydeck. All Rights Reserved.</p>
       </div>
-    </VeyGlassSurface>
+    </div>
   </div>
 </template>
 
@@ -276,16 +266,6 @@ onMounted(() => {
   min-height: 560px;
   overflow: hidden;
   background-color: var(--vdl-bg-canvas);
-  background-image:
-    linear-gradient(var(--vdl-border-subtle) 1px, transparent 1px),
-    linear-gradient(90deg, var(--vdl-border-subtle) 1px, transparent 1px),
-    radial-gradient(circle at 50% 26%, rgba(0, 200, 255, 0.14), transparent 34%),
-    radial-gradient(circle at 18% 82%, rgba(0, 212, 180, 0.08), transparent 28%);
-  background-size:
-    48px 48px,
-    48px 48px,
-    100% 100%,
-    100% 100%;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -309,6 +289,7 @@ onMounted(() => {
 }
 
 .preference-button {
+  background: var(--vdl-bg-panel);
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -316,7 +297,7 @@ onMounted(() => {
   height: 36px;
   flex: none;
   color: var(--vdl-text-secondary);
-  border-color: var(--vdl-glass-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
   font-family: var(--vdl-font-family);
   font-size: var(--vdl-font-body-sm);
@@ -331,7 +312,7 @@ onMounted(() => {
 .preference-button:hover {
   color: var(--vdl-text-primary);
   background: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 .preference-button:focus-visible {
@@ -351,9 +332,10 @@ onMounted(() => {
 }
 
 .login-card {
+  background: var(--vdl-bg-panel);
   width: min(100%, 420px);
   padding: 44px 40px 36px;
-  border-color: var(--vdl-glass-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-lg);
   box-shadow: var(--vdl-shadow-window);
   display: flex;
@@ -468,7 +450,7 @@ onMounted(() => {
 .captcha-image-button {
   height: 44px;
   padding: 0;
-  border: 1px solid var(--vdl-glass-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
   background: var(--vdl-bg-input);
   color: var(--vdl-text-secondary);

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 /** 节点卡片菜单：处理视口避让、键盘导航和关闭。 */
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { VeyGlassSurface } from '@/components/ui'
 
 const props = defineProps<{
   x: number
@@ -91,7 +90,7 @@ onBeforeUnmount(() => {
       @keydown="navigate"
       @contextmenu.prevent
     >
-      <VeyGlassSurface class="node-menu-surface">
+      <div class="node-menu-surface">
         <button
           v-for="(action, index) in actions"
           :key="index"
@@ -102,7 +101,7 @@ onBeforeUnmount(() => {
         >
           {{ action.label }}
         </button>
-      </VeyGlassSurface>
+      </div>
     </div>
   </Teleport>
 </template>
@@ -117,6 +116,8 @@ onBeforeUnmount(() => {
 }
 
 .node-menu-surface {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   display: flex;
   flex-direction: column;
   padding: var(--vdl-space-1);

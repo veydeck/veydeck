@@ -14,7 +14,8 @@ import type {
 import {
   VeyButton,
   VeyEmpty,
-  VeyGlassSurface,
+  VeySidebar,
+  VeyToolbar,
   VeyInput,
   VeyLoading,
   VeySelect,
@@ -399,101 +400,97 @@ watch(currentNodeId, () => {
 
 <template>
   <div class="suite-center" data-page="suite-center">
-    <VeyGlassSurface as="aside" class="suite-categories" data-slot="category-navigation">
-      <div class="suite-categories__scroll">
-        <div class="suite-categories__title">{{ t('app.suiteCenter.appName') }}</div>
-        <div class="suite-categories__list">
-          <button
-            v-for="mode in [false, true]"
-            :key="String(mode)"
-            type="button"
-            class="suite-category suite-category--page"
-            :data-ui="mode ? 'suite-library' : 'suite-catalog'"
-            :aria-pressed="viewMode !== 'storage' && libraryMode === mode"
-            :class="{ 'is-active': viewMode !== 'storage' && libraryMode === mode }"
-            :disabled="navigationLocked"
-            @click="switchLibrary(mode)"
-          >
-            <VeyIcon :name="mode ? 'package' : 'app-library'" :size="16" decorative />
-            {{ t(mode ? 'app.suiteCenter.library' : 'app.suiteCenter.catalog') }}
-          </button>
-          <button
-            class="suite-category suite-category--page"
-            type="button"
-            data-ui="suite-data"
-            :class="{ 'is-active': viewMode === 'storage' }"
-            :aria-pressed="viewMode === 'storage'"
-            :disabled="navigationLocked"
-            @click="openStorage"
-          >
-            <VeyIcon name="database" :size="16" decorative />
-            {{ t('app.suiteCenter.data') }}
-          </button>
-        </div>
-        <div class="suite-categories__title">
-          {{ t('app.suiteCenter.categoryTitle') }}
-        </div>
-        <div class="suite-categories__list" role="list" data-ui="suite-category-list">
-          <button
-            v-for="category in categoryItems"
-            :key="category.key"
-            type="button"
-            class="suite-category"
-            :class="{ 'is-active': viewMode !== 'storage' && activeCategory === category.key }"
-            :aria-pressed="viewMode !== 'storage' && activeCategory === category.key"
-            :disabled="navigationLocked"
-            :data-slot="category.key"
-            @click="selectCategory(category.key)"
-          >
-            <span>{{ category.label }}</span>
-            <span class="suite-category__count">{{ category.count }}</span>
-          </button>
-        </div>
+    <VeySidebar class="suite-categories" data-slot="category-navigation">
+      <div class="suite-categories__title">{{ t('app.suiteCenter.appName') }}</div>
+      <div class="suite-categories__list">
+        <button
+          v-for="mode in [false, true]"
+          :key="String(mode)"
+          type="button"
+          class="suite-category suite-category--page"
+          :data-ui="mode ? 'suite-library' : 'suite-catalog'"
+          :aria-pressed="viewMode !== 'storage' && libraryMode === mode"
+          :class="{ 'is-active': viewMode !== 'storage' && libraryMode === mode }"
+          :disabled="navigationLocked"
+          @click="switchLibrary(mode)"
+        >
+          <VeyIcon :name="mode ? 'package' : 'app-library'" :size="16" decorative />
+          {{ t(mode ? 'app.suiteCenter.library' : 'app.suiteCenter.catalog') }}
+        </button>
+        <button
+          class="suite-category suite-category--page"
+          type="button"
+          data-ui="suite-data"
+          :class="{ 'is-active': viewMode === 'storage' }"
+          :aria-pressed="viewMode === 'storage'"
+          :disabled="navigationLocked"
+          @click="openStorage"
+        >
+          <VeyIcon name="database" :size="16" decorative />
+          {{ t('app.suiteCenter.data') }}
+        </button>
       </div>
-      <VeyButton
-        class="suite-settings-button"
-        type="secondary"
-        :aria-label="settingsLabel"
-        :title="settingsLabel"
-        data-ui="suite-channel"
-        :disabled="importing"
-        @click="openSettings"
-      >
-        <VeyIcon name="settings" :size="18" decorative />
-      </VeyButton>
-    </VeyGlassSurface>
+      <div class="suite-categories__title">
+        {{ t('app.suiteCenter.categoryTitle') }}
+      </div>
+      <div class="suite-categories__list" role="list" data-ui="suite-category-list">
+        <button
+          v-for="category in categoryItems"
+          :key="category.key"
+          type="button"
+          class="suite-category"
+          :class="{ 'is-active': viewMode !== 'storage' && activeCategory === category.key }"
+          :aria-pressed="viewMode !== 'storage' && activeCategory === category.key"
+          :disabled="navigationLocked"
+          :data-slot="category.key"
+          @click="selectCategory(category.key)"
+        >
+          <span>{{ category.label }}</span>
+          <span class="suite-category__count">{{ category.count }}</span>
+        </button>
+      </div>
+      <template #footer
+        ><VeyButton
+          type="secondary"
+          :aria-label="settingsLabel"
+          :title="settingsLabel"
+          data-ui="suite-channel"
+          :disabled="importing"
+          @click="openSettings"
+        >
+          <VeyIcon name="settings" :size="18" decorative /> </VeyButton
+      ></template>
+    </VeySidebar>
 
     <main class="suite-main">
       <template v-if="viewMode === 'list'">
-        <VeyGlassSurface
-          profile="control"
-          class="suite-toolbar"
-          :class="{ library: libraryMode }"
-          data-ui="suite-toolbar"
+        <VeyToolbar class="suite-toolbar" data-ui="suite-toolbar">
+          <template #search
+            ><VeyInput
+              v-model="searchQuery"
+              :placeholder="t('app.suiteCenter.searchPlaceholder')"
+              :aria-label="t('app.suiteCenter.searchPlaceholder')"
+              data-slot="suite-search"
+            /> </template
+          ><template v-if="!libraryMode" #filters
+            ><VeySelect
+              v-model="statusFilter"
+              :options="statusOptions"
+              :aria-label="t('app.suiteCenter.statusFilterLabel')"
+              data-slot="suite-status-filter"
+            /> </template
+          ><template #actions
+            ><RefreshButton
+              :busy="syncing"
+              :disabled="refreshing"
+              data-ui="suite-refresh"
+              @click="syncOnline()"
+            />
+            <VeyButton type="primary" data-ui="suite-import" @click="openImport">
+              {{ t('common.import') }}
+            </VeyButton>
+          </template></VeyToolbar
         >
-          <VeyInput
-            v-model="searchQuery"
-            :placeholder="t('app.suiteCenter.searchPlaceholder')"
-            :aria-label="t('app.suiteCenter.searchPlaceholder')"
-            data-slot="suite-search"
-          />
-          <VeySelect
-            v-if="!libraryMode"
-            v-model="statusFilter"
-            :options="statusOptions"
-            :aria-label="t('app.suiteCenter.statusFilterLabel')"
-            data-slot="suite-status-filter"
-          />
-          <RefreshButton
-            :busy="syncing"
-            :disabled="refreshing"
-            data-ui="suite-refresh"
-            @click="syncOnline()"
-          />
-          <VeyButton type="primary" data-ui="suite-import" @click="openImport">
-            {{ t('common.import') }}
-          </VeyButton>
-        </VeyGlassSurface>
 
         <div
           v-if="currentNodeUnavailable && !libraryMode"
@@ -722,16 +719,13 @@ watch(currentNodeId, () => {
   grid-column: 1/-1;
   margin: 0;
   grid-row: 2;
-  font-size: var(--vdl-font-size-sm);
+  font-size: var(--vdl-font-body-sm);
 }
 
 .notice {
   padding: var(--vdl-space-3) var(--vdl-space-4) 0;
-  font: var(--vdl-font-body-sm);
+  font-size: var(--vdl-font-body-sm);
   color: var(--vdl-text-secondary);
-}
-.suite-toolbar.library {
-  grid-template-columns: minmax(0, 1fr) auto auto;
 }
 .suite-center {
   container-type: inline-size;
@@ -757,17 +751,13 @@ watch(currentNodeId, () => {
   border-radius: var(--vdl-radius-lg);
 }
 
-.suite-categories__scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
+.suite-categories :deep([data-slot='body']) {
+  gap: 0;
 }
-.suite-settings-button {
-  align-self: flex-start;
-}
+
 .suite-categories__title {
   padding: var(--vdl-space-1) var(--vdl-space-3) var(--vdl-space-2);
-  font-size: var(--vdl-font-size-xs, 0.75rem);
+  font-size: var(--vdl-font-caption);
   line-height: 1.5;
   color: var(--vdl-text-muted);
   font-weight: 600;
@@ -792,7 +782,7 @@ watch(currentNodeId, () => {
   border: 0;
   border-radius: var(--vdl-radius-md);
   color: var(--vdl-text-primary);
-  font: var(--vdl-font-body-sm);
+  font-size: var(--vdl-font-body-sm);
   text-align: left;
   background: transparent;
   cursor: pointer;
@@ -826,13 +816,13 @@ watch(currentNodeId, () => {
 }
 
 .suite-category:focus-visible {
-  outline: 2px solid var(--vdl-focus-ring);
+  outline: 2px solid var(--vdl-primary);
   outline-offset: 1px;
 }
 
 .suite-category__count {
   color: var(--vdl-text-muted);
-  font: var(--vdl-font-caption);
+  font-size: var(--vdl-font-caption);
 }
 
 .suite-main {
@@ -843,21 +833,8 @@ watch(currentNodeId, () => {
 }
 
 .suite-toolbar {
-  display: grid;
-  grid-template-columns: minmax(12rem, 1fr) minmax(9rem, 12rem) auto auto;
-  gap: var(--vdl-space-3);
-  align-items: center;
   margin: var(--vdl-space-3) var(--vdl-space-3) 0;
-  padding: var(--vdl-space-3);
-  border-radius: var(--vdl-radius-lg);
 }
-
-.suite-toolbar[data-glass-mode='solid'],
-.suite-categories[data-glass-mode='solid'] {
-  border-color: var(--vdl-border-subtle);
-  box-shadow: none;
-}
-
 .suite-results {
   position: relative;
   min-height: 0;
@@ -894,15 +871,6 @@ watch(currentNodeId, () => {
     gap: var(--vdl-space-1);
     overflow-wrap: anywhere;
   }
-  .suite-toolbar,
-  .suite-toolbar.library {
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    padding: var(--vdl-space-3);
-  }
-  .suite-toolbar:not(.library) > :first-child {
-    grid-column: 1 / -1;
-  }
-
   .suite-grid {
     grid-template-columns: minmax(0, 1fr);
   }

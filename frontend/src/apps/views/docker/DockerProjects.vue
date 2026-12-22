@@ -2,7 +2,6 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerListEmpty from './DockerListEmpty.vue'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 /** Docker Compose 项目管理页：查询、配置、部署进度与节点变化均在模块内处理。 */
@@ -503,7 +502,7 @@ useErrorToast(() => store.projectDeploymentProgressError, {
 <template>
   <div class="project-page" data-page="docker-projects">
     <template v-if="viewMode === 'list'">
-      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+      <div class="list-toolbar" data-ui="toolbar">
         <div class="toolbar-filters" data-slot="filters">
           <VeyInput
             class="search-input"
@@ -550,7 +549,7 @@ useErrorToast(() => store.projectDeploymentProgressError, {
             {{ t('app.docker.projects.actions.create') }}
           </VeyButton>
         </div>
-      </VeyGlassSurface>
+      </div>
 
       <div class="project-content" data-slot="content">
         <DockerLoadFailure
@@ -934,11 +933,11 @@ useErrorToast(() => store.projectDeploymentProgressError, {
   display: block;
   padding: 0;
   border: 0;
-  color: var(--vdl-text-link);
+  color: var(--vdl-primary);
   background: transparent;
   cursor: pointer;
   font: inherit;
-  font-weight: var(--vdl-font-weight-medium);
+  font-weight: 500;
 }
 .project-pagination {
   display: flex;
@@ -979,7 +978,7 @@ useErrorToast(() => store.projectDeploymentProgressError, {
 .compose-field-label {
   color: var(--vdl-text-primary);
   font-size: var(--vdl-font-body-sm);
-  font-weight: var(--vdl-font-weight-medium);
+  font-weight: 500;
 }
 .compose-yaml-error {
   margin: 0;

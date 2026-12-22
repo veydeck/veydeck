@@ -2,7 +2,7 @@
 /** 读取当前节点实际分配的目录和卷，用户请求时才统计占用。 */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyEmpty, VeyGlassSurface, VeyTag } from '@/components/ui'
+import { VeyButton, VeyEmpty, VeyTag } from '@/components/ui'
 import RefreshButton from '@/components/RefreshButton.vue'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
@@ -216,12 +216,7 @@ function browse(path: string) {
 
 <template>
   <section class="storage" data-ui="suite-storage" :aria-busy="busy">
-    <VeyGlassSurface
-      as="header"
-      profile="control"
-      class="workspace-toolbar"
-      data-ui="suite-storage-toolbar"
-    >
+    <header class="workspace-toolbar" data-ui="suite-storage-toolbar">
       <h2>{{ t('app.suiteCenter.data') }}</h2>
       <div class="workspace-actions">
         <VeyButton
@@ -247,7 +242,7 @@ function browse(path: string) {
           >{{ t('app.suiteCenter.measure') }}</VeyButton
         >
       </div>
-    </VeyGlassSurface>
+    </header>
     <div class="workspace-list" data-slot="suite-storage-list">
       <div role="status" v-if="offline">{{ t('app.suiteCenter.nodeUnavailable') }}</div>
       <div role="alert" v-else-if="error || partial">

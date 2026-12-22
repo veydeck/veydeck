@@ -198,7 +198,7 @@ async function requestClose() {
           <FileEntryIcon :entry="detail" :size="48" />
           <div class="name">{{ detail.name }}</div>
         </div>
-        <VeyDescriptions :items="basicItems" :column="1" :glass="false" data-slot="basic">
+        <VeyDescriptions :items="basicItems" :column="1" data-slot="basic">
           <template #path>
             <div class="copy-path">
               <VeyButton
@@ -261,7 +261,7 @@ async function requestClose() {
           <div v-if="statistics?.status === 'failed'" role="alert">
             {{ t('fileProperties.scanFailed') }}
           </div>
-          <VeyDescriptions v-if="statistics" :items="statisticsItems" :column="1" :glass="false" />
+          <VeyDescriptions v-if="statistics" :items="statisticsItems" :column="1" />
           <div v-if="statistics?.partial" class="warning" data-slot="partial">
             {{ t('fileProperties.partial') }}
             {{
@@ -282,7 +282,7 @@ async function requestClose() {
           <div v-if="statisticsError" role="alert">{{ statisticsError }}</div>
         </div>
         <div v-if="linkItems.length" class="section" data-slot="link">
-          <VeyDescriptions :items="linkItems" :column="1" :glass="false">
+          <VeyDescriptions :items="linkItems" :column="1">
             <template #target>
               <VeyTooltip
                 v-if="detail.symlinkTarget"
@@ -298,7 +298,7 @@ async function requestClose() {
           </VeyDescriptions>
         </div>
         <div class="section" data-slot="permissions">
-          <VeyDescriptions :items="ownerItems" :column="1" :glass="false" />
+          <VeyDescriptions :items="ownerItems" :column="1" />
         </div>
       </template>
     </div>

@@ -1,28 +1,30 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { applyGlassPreference, getStoredGlassEnabled, useThemeStore } from '@/stores/theme'
+import { getStoredTheme, useThemeStore } from '@/stores/theme'
 
-describe('Liquid Glass preference', () => {
+describe('主控明暗主题', () => {
   beforeEach(() => {
     localStorage.clear()
-    document.documentElement.removeAttribute('data-glass')
     setActivePinia(createPinia())
   })
 
-  it('defaults missing and invalid values to enabled', () => {
-    expect(getStoredGlassEnabled()).toBe(true)
-    localStorage.setItem('veydeck_glass_enabled', 'invalid')
-    expect(getStoredGlassEnabled()).toBe(true)
+  it('缺少偏好或值无效时使用浅色', () => {
+    expect(getStoredTheme()).toBe('light')
+    localStorage.setItem('veydeck_theme', 'invalid')
+    expect(getStoredTheme()).toBe('light')
   })
 
-  it('persists the preference and applies it to the document root', () => {
-    expect(applyGlassPreference(false)).toBe(false)
-    expect(localStorage.getItem('veydeck_glass_enabled')).toBe('false')
-    expect(document.documentElement.dataset.glass).toBe('disabled')
-
+  it('从本地恢复主题并同步文档、原生控件和存储', () => {
+    localStorage.setItem('veydeck_theme', 'dark')
     const store = useThemeStore()
-    store.setGlassEnabled(true)
-    expect(store.glassEnabled).toBe(true)
-    expect(document.documentElement.dataset.glass).toBe('enabled')
+    store.initializeTheme()
+    expect(store.isDark).toBe(true)
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(document.documentElement.style.colorScheme).toBe('dark')
+    store.toggleTheme()
+    expect(store.currentTheme).toBe('light')
+    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(document.documentElement.style.colorScheme).toBe('light')
+    expect(getStoredTheme()).toBe('light')
   })
 })

@@ -38,7 +38,6 @@ declare module 'vue' {
     VeyDrawer: typeof import('./components/ui/VeyDrawer.vue')['default']
     VeyEmpty: typeof import('./components/ui/VeyEmpty.vue')['default']
     VeyFormItem: typeof import('./components/ui/VeyFormItem.vue')['default']
-    VeyGlassSurface: typeof import('./components/ui/VeyGlassSurface.vue')['default']
     VeyIcon: typeof import('./components/icons/VeyIcon.vue')['default']
     VeyInput: typeof import('./components/ui/VeyInput.vue')['default']
     VeyLoading: typeof import('./components/ui/VeyLoading.vue')['default']

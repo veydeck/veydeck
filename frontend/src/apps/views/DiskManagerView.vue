@@ -870,7 +870,7 @@ const formSubmitDisabled = computed(() => {
   overflow-wrap: anywhere;
   font-family: var(--vdl-font-mono);
   color: var(--vdl-text-primary);
-  background: var(--vdl-bg-sunken);
+  background: var(--vdl-bg-muted);
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-sm);
 }

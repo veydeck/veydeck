@@ -191,7 +191,7 @@ function openProject() {
 .diagnostics {
   display: grid;
   gap: var(--vdl-space-3);
-  font: var(--vdl-font-body-sm);
+  font-size: var(--vdl-font-body-sm);
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }

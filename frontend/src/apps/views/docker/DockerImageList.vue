@@ -2,7 +2,6 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerListEmpty from './DockerListEmpty.vue'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 /**
@@ -250,7 +249,7 @@ useErrorToast(() => store.imageListError, {
 <template>
   <div class="image-list-page" data-page="docker-image-list">
     <template v-if="viewMode === 'list'">
-      <VeyGlassSurface profile="control" class="image-toolbar" data-ui="toolbar">
+      <div class="image-toolbar" data-ui="toolbar">
         <VeyInput
           id="docker-local-image-search"
           v-model="searchQuery"
@@ -276,7 +275,7 @@ useErrorToast(() => store.imageListError, {
             {{ t('app.docker.images.archiveImport.action') }}
           </VeyButton>
         </div>
-      </VeyGlassSurface>
+      </div>
 
       <div class="image-table-shell" data-ui="table">
         <DockerLoadFailure
@@ -445,6 +444,8 @@ useErrorToast(() => store.imageListError, {
 }
 
 .image-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   flex-wrap: wrap;
   padding: var(--vdl-space-3);
   border-radius: var(--vdl-radius-lg);

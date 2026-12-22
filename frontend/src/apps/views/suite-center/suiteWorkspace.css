@@ -20,6 +20,8 @@
 }
 
 .workspace-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   margin: var(--vdl-space-3) var(--vdl-space-3) 0;
   padding: var(--vdl-space-3);
   border-radius: var(--vdl-radius-lg);

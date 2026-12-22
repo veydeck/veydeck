@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { useErrorToast } from '@/composables/useErrorToast'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { VeyButton, VeyEmpty, VeyInput, VeyTabs, VeyTag } from '@/components/ui'
@@ -100,7 +99,7 @@ useErrorToast(() => logError.value)
 
 <template>
   <div class="container-logs-panel" data-ui="container-runtime-logs">
-    <VeyGlassSurface profile="control" class="logs-header" data-ui="toolbar">
+    <div class="logs-header" data-ui="toolbar">
       <div class="logs-title">
         <span class="logs-name">{{ t('app.docker.containers.logsPanel.title') }}</span>
         <span class="logs-subtitle">{{ props.containerName || props.containerId || '' }}</span>
@@ -149,7 +148,7 @@ useErrorToast(() => logError.value)
           {{ t('app.docker.containers.logsPanel.clear') }}
         </VeyButton>
       </div>
-    </VeyGlassSurface>
+    </div>
 
     <div class="logs-body" data-slot="log-output">
       <DockerInitialLoading :loading="isLoading && !logLines.length" />
@@ -181,6 +180,8 @@ useErrorToast(() => logError.value)
 }
 
 .logs-header {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: var(--vdl-space-3);
   border-radius: var(--vdl-radius-lg);
   display: flex;

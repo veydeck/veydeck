@@ -5,7 +5,6 @@ import DesktopView from '../DesktopView.vue'
 
 const mocks = vi.hoisted(() => ({ store: {} as Record<string, unknown> }))
 vi.mock('@/stores/window-manager', () => ({ useWindowManagerStore: () => mocks.store }))
-vi.mock('@/components/ui', () => ({ VeyGlassSurface: { template: '<button><slot /></button>' } }))
 vi.mock('@/components/icons/AppIcon.vue', () => ({ default: { template: '<span />' } }))
 vi.mock('@/components/layout/ApplicationWindow.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/components/AppContextMenu.vue', () => ({ default: { template: '<div />' } }))

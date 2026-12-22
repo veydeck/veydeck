@@ -132,7 +132,7 @@ defineEmits<{
 }
 
 .suite-card__main:focus-visible {
-  outline: 2px solid var(--vdl-focus-ring);
+  outline: 2px solid var(--vdl-primary);
   outline-offset: var(--vdl-space-2);
 }
 
@@ -171,7 +171,7 @@ defineEmits<{
   align-items: center;
   gap: var(--vdl-space-2);
   color: var(--vdl-text-primary);
-  font: var(--vdl-font-subtitle);
+  font-size: var(--vdl-font-subtitle);
   font-weight: 600;
 }
 .suite-card__title > span:first-child {
@@ -184,7 +184,7 @@ defineEmits<{
 .suite-card__error {
   overflow: hidden;
   color: var(--vdl-text-muted);
-  font: var(--vdl-font-body-sm);
+  font-size: var(--vdl-font-body-sm);
   text-overflow: ellipsis;
 }
 

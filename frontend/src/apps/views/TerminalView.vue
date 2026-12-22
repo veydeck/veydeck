@@ -235,7 +235,7 @@ watch(
 }
 .terminal-tab-close:hover,
 .terminal-tab-add:hover {
-  background: var(--vdl-bg-surface);
+  background: var(--vdl-bg-panel);
   color: var(--vdl-text-primary);
 }
 .terminal-tab-select:focus-visible,

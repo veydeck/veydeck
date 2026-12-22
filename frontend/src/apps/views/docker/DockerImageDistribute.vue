@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 /**
  * @file DockerImageDistribute.vue
@@ -296,7 +295,7 @@ useErrorToast(() => store.imageDistributionActionError)
 
 <template>
   <div class="distribution-page" data-page="docker-image-distribution">
-    <VeyGlassSurface profile="control" class="distribution-toolbar" data-ui="toolbar">
+    <div class="distribution-toolbar" data-ui="toolbar">
       <div class="toolbar-field image-field">
         <span class="field-label">{{ t('app.docker.images.distribute.selectLocal.title') }}</span>
         <VeySelect
@@ -332,7 +331,7 @@ useErrorToast(() => store.imageDistributionActionError)
       >
         {{ t('app.docker.images.distribute.actions.submit') }}
       </VeyButton>
-    </VeyGlassSurface>
+    </div>
 
     <DockerLoadFailure
       v-if="store.controllerImageError && !store.controllerImages.length"
@@ -480,7 +479,6 @@ useErrorToast(() => store.imageDistributionActionError)
 }
 
 .distribution-toolbar {
-  border-radius: var(--vdl-radius-lg);
   display: grid;
   grid-template-columns: minmax(180px, 1fr) auto;
   align-items: end;
@@ -488,7 +486,7 @@ useErrorToast(() => store.imageDistributionActionError)
   padding: var(--vdl-space-3);
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-input);
+  background: var(--vdl-bg-panel);
 }
 
 .image-field {
@@ -520,7 +518,7 @@ useErrorToast(() => store.imageDistributionActionError)
 
 .field-label {
   color: var(--vdl-text-secondary);
-  font-size: var(--vdl-font-body-xs);
+  font-size: var(--vdl-font-caption);
   font-weight: 600;
 }
 

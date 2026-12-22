@@ -355,7 +355,7 @@ useErrorToast(() => store.containerCreateError)
   justify-content: space-between;
   color: var(--vdl-text-secondary);
   font-size: var(--vdl-font-body-sm);
-  font-weight: var(--vdl-font-weight-semibold);
+  font-weight: 600;
 }
 
 .repeat-row {

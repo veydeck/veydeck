@@ -430,7 +430,7 @@ function deploymentStageState(key: string) {
 }
 .deployment-stage-step.is-active {
   color: var(--vdl-text-primary);
-  font-weight: var(--vdl-font-weight-medium);
+  font-weight: 500;
 }
 .deployment-stage-step.is-active .deployment-stage-dot {
   border-color: var(--vdl-primary);
@@ -463,7 +463,7 @@ function deploymentStageState(key: string) {
 .deployment-phase-title {
   color: var(--vdl-text-secondary);
   font-size: var(--vdl-font-body-sm);
-  font-weight: var(--vdl-font-weight-medium);
+  font-weight: 500;
 }
 .deployment-item-list {
   border-top: 1px solid var(--vdl-border-subtle);

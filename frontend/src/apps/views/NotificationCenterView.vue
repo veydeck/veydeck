@@ -909,7 +909,7 @@ onBeforeUnmount(() => {
   padding: var(--vdl-space-3);
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-surface);
+  background: var(--vdl-bg-panel);
 }
 
 .advanced-filters :deep(.vl-form-item) {

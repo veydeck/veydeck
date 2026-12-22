@@ -261,7 +261,7 @@ const openOutput = (run: ScheduledTaskRun) => {
   word-break: break-word;
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-subtle);
+  background: var(--vdl-bg-muted);
   color: var(--vdl-text-primary);
   font-family: var(--vdl-font-mono);
 }

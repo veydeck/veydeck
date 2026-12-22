@@ -34,19 +34,9 @@ function unlockHost(host: HTMLElement) {
 </script>
 
 <script setup lang="ts">
-import {
-  computed,
-  nextTick,
-  onBeforeUnmount,
-  onMounted,
-  ref,
-  useAttrs,
-  watch,
-  type ComponentPublicInstance,
-} from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useAttrs, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
-import { VeyGlassSurface } from '@/components/ui'
 
 /**
  * 应用窗口级对话框。
@@ -104,7 +94,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const attrs = useAttrs()
 const anchorElement = ref<HTMLElement | null>(null)
-const dialogElement = ref<HTMLElement | ComponentPublicInstance | null>(null)
+const dialogElement = ref<HTMLElement | null>(null)
 const hostElement = ref<HTMLElement | null>(null)
 const titleId = `application-dialog-title-${Math.random().toString(36).slice(2)}`
 const dialogId = Symbol('application-dialog')
@@ -123,16 +113,9 @@ const focusableSelector = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',')
 
-/** 获取玻璃表面的实际对话框元素。 */
-function getDialogElement() {
-  const current = dialogElement.value
-  if (current instanceof HTMLElement) return current
-  return current?.$el instanceof HTMLElement ? current.$el : null
-}
-
 /** 获取当前对话框内可参与键盘循环的元素。 */
 function getFocusableElements() {
-  const dialog = getDialogElement()
+  const dialog = dialogElement.value
   if (!dialog) return []
   return Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector)).filter(
     (element) => !element.hidden && element.getAttribute('aria-hidden') !== 'true',
@@ -164,7 +147,7 @@ function handleKeydown(event: KeyboardEvent) {
   const focusable = getFocusableElements()
   if (focusable.length === 0) {
     event.preventDefault()
-    getDialogElement()?.focus()
+    dialogElement.value?.focus()
     return
   }
 
@@ -172,7 +155,7 @@ function handleKeydown(event: KeyboardEvent) {
   const last = focusable[focusable.length - 1]
   const current = document.activeElement
 
-  if (event.shiftKey && (current === first || !getDialogElement()?.contains(current))) {
+  if (event.shiftKey && (current === first || !dialogElement.value?.contains(current))) {
     event.preventDefault()
     last.focus()
   } else if (!event.shiftKey && current === last) {
@@ -192,7 +175,7 @@ async function activateDialog() {
   document.addEventListener('keydown', handleKeydown)
 
   await nextTick()
-  const dialog = getDialogElement()
+  const dialog = dialogElement.value
   const requestedFocus = props.initialFocusSelector
     ? dialog?.querySelector<HTMLElement>(props.initialFocusSelector)
     : null
@@ -253,7 +236,7 @@ onBeforeUnmount(() => {
         data-slot="overlay"
         @click.self="handleOverlayClick"
       >
-        <VeyGlassSurface
+        <div
           ref="dialogElement"
           v-bind="attrs"
           class="application-dialog"
@@ -283,7 +266,7 @@ onBeforeUnmount(() => {
           <footer v-if="$slots.footer" class="application-dialog__footer" data-slot="footer">
             <slot name="footer" />
           </footer>
-        </VeyGlassSurface>
+        </div>
       </div>
     </Transition>
   </Teleport>
@@ -307,6 +290,7 @@ onBeforeUnmount(() => {
 }
 
 .application-dialog {
+  background: var(--vdl-bg-panel);
   display: flex;
   flex-direction: column;
   max-width: 100%;

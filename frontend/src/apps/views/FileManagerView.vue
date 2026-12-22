@@ -768,7 +768,6 @@ onUnmounted(() => {
         <div v-if="editingAddress" ref="addressElement" class="address-input">
           <VeyInput
             v-model="address"
-            :glass="false"
             autocomplete="off"
             :aria-label="t('app.fileManager.path')"
             @keydown.enter.stop="navigate(address)"

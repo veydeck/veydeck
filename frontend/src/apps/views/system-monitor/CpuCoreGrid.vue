@@ -198,7 +198,7 @@ svg {
   right: 0;
   padding-inline: 1px;
   pointer-events: none;
-  background: var(--vdl-bg-sunken);
+  background: var(--vdl-bg-muted);
   color: var(--vdl-text-primary);
   text-align: center;
 }

@@ -13,7 +13,6 @@ const { t } = useI18n()
   <VeyCard
     class="channel-notice"
     :class="{ 'channel-notice--compact': compact }"
-    :glass="false"
     :content-style="{ padding: '0' }"
     shadow="never"
     data-ui="hidden-prereleases"

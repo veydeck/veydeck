@@ -2,7 +2,6 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerListEmpty from './DockerListEmpty.vue'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 /**
@@ -292,7 +291,7 @@ useErrorToast(() => store.containerStatsError, {
 
 <template>
   <div class="container-list" data-page="docker-container-list">
-    <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+    <div class="list-toolbar" data-ui="toolbar">
       <div class="toolbar-filters" data-slot="filters">
         <VeyInput
           id="docker-container-search"
@@ -336,7 +335,7 @@ useErrorToast(() => store.containerStatsError, {
           </VeyButton>
         </div>
       </div>
-    </VeyGlassSurface>
+    </div>
 
     <div class="container-table-wrapper" data-ui="table">
       <DockerLoadFailure
@@ -474,9 +473,9 @@ useErrorToast(() => store.containerStatsError, {
   border: 0;
   padding: 0;
   background: transparent;
-  color: var(--vdl-accent-primary);
+  color: var(--vdl-primary);
   font: inherit;
-  font-weight: var(--vdl-font-weight-semibold);
+  font-weight: 600;
   cursor: pointer;
 }
 

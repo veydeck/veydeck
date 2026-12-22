@@ -603,10 +603,9 @@ onUnmounted(() => {
   max-width: 860px;
   max-height: calc(100vh - var(--vdl-space-6) * 2);
   min-height: 0;
-  background: var(--vdl-bg-glass);
+  background: var(--vdl-bg-panel);
   border: 1px solid var(--vdl-border-default);
   box-shadow: var(--vdl-shadow-window);
-  backdrop-filter: blur(16px);
   border-radius: var(--vdl-radius-lg);
   padding: var(--vdl-space-8);
   display: flex;

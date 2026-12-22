@@ -16,7 +16,6 @@ import VeyIcon from '@/components/icons/VeyIcon.vue'
 import NodeMetrics from './node-manager/NodeMetrics.vue'
 import NodeContextMenu from './node-manager/NodeContextMenu.vue'
 import {
-  VeyGlassSurface,
   VeyEmpty,
   VeyButton,
   VeyCard,
@@ -1373,7 +1372,7 @@ onMounted(() => {
     </VeyAlert>
 
     <div v-if="activeView === 'list'" class="browser" data-ui="node-browser">
-      <VeyGlassSurface as="aside" profile="control" class="sidebar" data-ui="node-sidebar">
+      <aside class="sidebar" data-ui="node-sidebar">
         <nav :aria-label="t('app.nodes.appName')">
           <h3>{{ t('app.nodes.appName') }}</h3>
           <button
@@ -1412,9 +1411,9 @@ onMounted(() => {
             :aria-label="t('app.nodes.browser.auto')"
           />
         </div>
-      </VeyGlassSurface>
+      </aside>
       <div class="content">
-        <VeyGlassSurface as="header" profile="control" class="toolbar" data-ui="toolbar">
+        <header class="toolbar" data-ui="toolbar">
           <VeyInput
             class="search"
             v-model="search"
@@ -1485,7 +1484,7 @@ onMounted(() => {
               }}</VeyButton>
             </template>
           </div>
-        </VeyGlassSurface>
+        </header>
         <div class="node-grid-scroll" data-ui="node-grid">
           <div class="node-grid">
             <article
@@ -1683,7 +1682,7 @@ onMounted(() => {
               show-icon
               data-ui="node-deployment-error"
             />
-            <VeyDescriptions :items="nodeDeployDetailItems" :column="1" :glass="false" />
+            <VeyDescriptions :items="nodeDeployDetailItems" :column="1" />
           </div>
         </details>
         <details
@@ -1693,7 +1692,7 @@ onMounted(() => {
         >
           <summary>{{ t('app.nodes.detail.diagnostics') }}</summary>
           <div class="node-detail-section-body">
-            <VeyDescriptions :items="nodeDiagnosticItems" :column="1" :glass="false" />
+            <VeyDescriptions :items="nodeDiagnosticItems" :column="1" />
           </div>
         </details>
       </div>

@@ -17,7 +17,7 @@ import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
 
-import { VeyGlassSurface, VeyAlert } from '@/components/ui'
+import { VeyAlert, VeySidebar } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import DockerAbout from './DockerAbout.vue'
 import { useErrorToast } from '@/composables/useErrorToast'
@@ -273,7 +273,7 @@ useErrorToast(() => (overviewActive.value ? store.overviewHistoryError : undefin
 
 <template>
   <div class="docker-manager" data-page="docker-manager">
-    <VeyGlassSurface as="aside" class="sidebar" data-ui="docker-sidebar">
+    <VeySidebar class="sidebar" data-ui="docker-sidebar">
       <strong>{{ t('app.docker.appName') }}</strong>
       <nav class="nav">
         <button
@@ -289,7 +289,7 @@ useErrorToast(() => (overviewActive.value ? store.overviewHistoryError : undefin
           <span class="nav-item-label">{{ item.label }}</span>
         </button>
       </nav>
-    </VeyGlassSurface>
+    </VeySidebar>
 
     <div class="content-area">
       <VeyAlert v-if="wrongNode" type="error" :title="t('app.docker.nodeMismatch')" />

@@ -4,7 +4,6 @@ import { useI18n } from 'vue-i18n'
 import type { NodeSummary } from '@/stores/node'
 import type { NodePrecheckResponse } from '@/api/modules/nodes'
 import {
-  VeyGlassSurface,
   VeyAlert,
   VeyButton,
   VeyDescriptions,
@@ -250,7 +249,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
 
 <template>
   <section class="node-provision-workspace" :data-ui="`node-${phase}-view`" :data-phase="phase">
-    <VeyGlassSurface as="header" profile="control" class="workspace-header" data-slot="header">
+    <header class="workspace-header" data-slot="header">
       <VeyButton
         type="secondary"
         :disabled="precheckSubmitting || deployLaunching"
@@ -273,7 +272,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
           >{{ stage }}
         </li>
       </ol>
-    </VeyGlassSurface>
+    </header>
 
     <div ref="body" class="workspace-body" data-slot="body">
       <form
@@ -555,6 +554,8 @@ function precheckStatusText(status: PrecheckItemStatus) {
 }
 
 .workspace-header {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-lg);
   flex-wrap: wrap;
 }

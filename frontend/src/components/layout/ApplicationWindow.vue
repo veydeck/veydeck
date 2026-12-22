@@ -5,7 +5,6 @@ import { VeyIcon } from '@veydeck/vue'
 import { useWindowManagerStore, type WindowInstance } from '../../stores/window-manager'
 import { useToastStore } from '../../stores/toast'
 import AppIcon from '../icons/AppIcon.vue'
-import { VeyGlassSurface } from '@/components/ui'
 
 const props = defineProps<{
   windowData: WindowInstance // 从 Store 传递进来的窗口数据
@@ -358,8 +357,6 @@ onUnmounted(() => {
     @mousedown="handleFocus"
     @contextmenu.capture="handleWindowContextMenu"
   >
-    <VeyGlassSurface class="window-glass-layer" aria-hidden="true" data-slot="glass-layer" />
-
     <div
       class="window-header"
       data-slot="header"
@@ -471,6 +468,7 @@ onUnmounted(() => {
 
 <style scoped>
 .window-container {
+  background: var(--vdl-bg-base);
   position: absolute;
   min-width: 300px;
   min-height: 200px;
@@ -488,18 +486,8 @@ onUnmounted(() => {
   position: absolute;
   inset: 0;
   z-index: 2;
-  border: 1px solid var(--vdl-glass-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: inherit;
-  pointer-events: none;
-}
-
-.window-container .window-glass-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  border-radius: inherit;
-  border: none;
-  box-shadow: none;
   pointer-events: none;
 }
 
@@ -526,7 +514,7 @@ onUnmounted(() => {
 .window-header {
   height: var(--vdl-window-header-height);
   flex-shrink: 0;
-  background: color-mix(in srgb, var(--vdl-bg-muted) var(--vdl-glass-header-opacity), transparent);
+  background: var(--vdl-bg-muted);
   border-bottom: 1px solid var(--vdl-border-subtle);
   display: flex;
   align-items: center;
@@ -612,10 +600,6 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   background: var(--vdl-bg-panel);
-}
-
-:global([data-glass='disabled']) .window-header {
-  background: var(--vdl-bg-muted);
 }
 
 .window-operation-shield {

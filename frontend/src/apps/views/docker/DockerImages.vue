@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 /**
  * @file DockerImages.vue
@@ -168,7 +167,7 @@ function closeSettings() {
 <template>
   <div class="docker-images" data-page="docker-images">
     <div class="docker-card">
-      <VeyGlassSurface profile="control" class="images-toolbar" data-ui="images-toolbar">
+      <div class="images-toolbar" data-ui="images-toolbar">
         <VeyTabs v-model="activeTab" class="images-tabs" :tabs="tabOptions" data-ui="images-tabs" />
         <VeyButton
           class="settings-button"
@@ -179,7 +178,7 @@ function closeSettings() {
         >
           <VeyIcon name="settings" :size="16" />
         </VeyButton>
-      </VeyGlassSurface>
+      </div>
 
       <div class="card-scroll-wrapper">
         <DockerImageList v-if="activeTab === 'local'" />
@@ -289,6 +288,8 @@ function closeSettings() {
 }
 
 .images-toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: var(--vdl-space-2) var(--vdl-space-3);
   border-radius: var(--vdl-radius-lg);
   display: flex;

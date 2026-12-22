@@ -16,6 +16,8 @@
   gap: var(--vdl-space-3);
 }
 .sidebar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   width: clamp(160px, 18cqw, 200px);
   border-radius: var(--vdl-radius-lg);
   padding: var(--vdl-space-3);
@@ -104,6 +106,8 @@
   flex-wrap: wrap;
 }
 .toolbar {
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: var(--vdl-space-3);
   border-radius: var(--vdl-radius-lg);
   z-index: 1;

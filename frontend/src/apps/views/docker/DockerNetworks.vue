@@ -2,7 +2,6 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerListEmpty from './DockerListEmpty.vue'
 import DockerLoadFailure from './DockerLoadFailure.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import DockerInitialLoading from './DockerInitialLoading.vue'
 import RefreshButton from '@/components/RefreshButton.vue'
 import { computed, ref, watch } from 'vue'
@@ -386,7 +385,7 @@ useErrorToast(() => (detailVisible.value ? store.networkDetailError : null), {
 <template>
   <div class="network-page" data-page="docker-networks">
     <template v-if="!createVisible">
-      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+      <div class="list-toolbar" data-ui="toolbar">
         <div class="toolbar-filters" data-slot="filters">
           <label class="sr-only" for="docker-network-search">
             {{ t('app.docker.networks.filters.searchPlaceholder') }}
@@ -414,7 +413,7 @@ useErrorToast(() => (detailVisible.value ? store.networkDetailError : null), {
             {{ t('app.docker.networks.actions.create') }}
           </VeyButton>
         </div>
-      </VeyGlassSurface>
+      </div>
 
       <div class="network-table-shell" data-ui="table">
         <DockerLoadFailure

@@ -165,7 +165,6 @@ watch(
       theme: () => ({
         theme: themeStore.currentTheme,
         resolvedTheme: themeStore.currentTheme,
-        glassEnabled: themeStore.glassEnabled,
       }),
       locale: resolveSuiteLocale,
       onReady: (payload) => {
@@ -193,7 +192,7 @@ watch(
 )
 
 watch(
-  () => [themeStore.currentTheme, themeStore.glassEnabled] as const,
+  () => themeStore.currentTheme,
   () => {
     suiteBridge?.sendTheme()
   },

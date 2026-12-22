@@ -1092,9 +1092,9 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
   height: 100%;
   box-sizing: border-box;
   padding: var(--vdl-space-4) var(--vdl-space-3);
-  border: 1px solid var(--vdl-glass-border);
+  border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-lg);
-  box-shadow: var(--vdl-glass-shadow);
+  background: var(--vdl-bg-panel);
   overflow-y: auto;
 }
 

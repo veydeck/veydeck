@@ -13,7 +13,6 @@ import VeyTooltip from '../ui/VeyTooltip.vue'
 import AppContextMenu from '../AppContextMenu.vue'
 import AppIcon from '../icons/AppIcon.vue'
 import VeyIcon from '../icons/VeyIcon.vue'
-import { VeyGlassSurface } from '@/components/ui'
 import http from '@/api'
 import { useI18n } from 'vue-i18n'
 import { useNodeStore } from '../../stores/node'
@@ -26,8 +25,6 @@ const taskCenter = useTaskCenterStore()
 const confirmationModal = useConfirmationModalStore()
 const router = useRouter()
 const appLibraryOpen = ref(false)
-const hoveredLibraryAppId = ref<AppId | null>(null)
-const focusedLibraryAppId = ref<AppId | null>(null)
 const libraryContextMenu = ref({
   visible: false,
   x: 0,
@@ -200,8 +197,6 @@ function toggleAppLibrary() {
 
 function closeAppLibrary() {
   appLibraryOpen.value = false
-  hoveredLibraryAppId.value = null
-  focusedLibraryAppId.value = null
   closeLibraryContextMenu()
 }
 
@@ -245,26 +240,13 @@ function isAppOnDesktop(id: AppId | null): boolean {
 }
 
 /**
- * @description 判断应用库条目是否应显示交互态玻璃材质。
- * @param id 目标应用 ID。
- */
-function isLibraryGlassActive(id: AppId) {
-  return hoveredLibraryAppId.value === id || focusedLibraryAppId.value === id
-}
-
-/**
  * @file DesktopHeader.vue
  * @description 桌面布局的上部菜单栏组件。
  */
 </script>
 
 <template>
-  <VeyGlassSurface
-    class="header-content"
-    data-ui="desktop-header"
-    data-slot="header"
-    @contextmenu.prevent
-  >
+  <header class="header-content" data-ui="desktop-header" data-slot="header" @contextmenu.prevent>
     <div class="header-center">
       <div class="nav-home" :class="{ 'nav-home-separated': store.openWindows.length > 0 }">
         <VeyTooltip :text="$t('desktop.header.showDesktop')" position="bottom">
@@ -381,7 +363,7 @@ function isLibraryGlassActive(id: AppId) {
         class="library-panel-overlay"
         @click="handleOverlayBackgroundClick"
       >
-        <VeyGlassSurface class="library-panel-wrapper" data-ui="app-library-panel">
+        <div class="library-panel-wrapper" data-ui="app-library-panel">
           <div class="library-panel-header" data-slot="header" @click.stop>
             <div>{{ $t('desktop.header.appLibrary') }}</div>
           </div>
@@ -389,19 +371,11 @@ function isLibraryGlassActive(id: AppId) {
             <section class="library-section" data-ui="builtin-app-group">
               <div class="library-section-title">{{ $t('desktop.header.builtinApps') }}</div>
               <div class="library-grid">
-                <VeyGlassSurface
+                <button
                   v-for="app in builtinAppList"
                   :key="app.id"
-                  as="button"
-                  profile="control"
-                  :glass="isLibraryGlassActive(app.id) ? undefined : false"
                   type="button"
                   class="library-item"
-                  :class="{ 'is-glass-idle': !isLibraryGlassActive(app.id) }"
-                  @mouseenter="hoveredLibraryAppId = app.id"
-                  @mouseleave="hoveredLibraryAppId = null"
-                  @focus="focusedLibraryAppId = app.id"
-                  @blur="focusedLibraryAppId = null"
                   @click.stop="handleLibraryAppClick(app.id)"
                   @contextmenu.prevent.stop="openLibraryContextMenu($event, app.id)"
                 >
@@ -413,7 +387,7 @@ function isLibraryGlassActive(id: AppId) {
                     :decorative="false"
                   />
                   <span class="library-title">{{ app.title }}</span>
-                </VeyGlassSurface>
+                </button>
               </div>
             </section>
             <section
@@ -423,19 +397,11 @@ function isLibraryGlassActive(id: AppId) {
             >
               <div class="library-section-title">{{ $t('desktop.header.suiteApps') }}</div>
               <div class="library-grid">
-                <VeyGlassSurface
+                <button
                   v-for="app in suiteAppList"
                   :key="app.id"
-                  as="button"
-                  profile="control"
-                  :glass="isLibraryGlassActive(app.id) ? undefined : false"
                   type="button"
                   class="library-item"
-                  :class="{ 'is-glass-idle': !isLibraryGlassActive(app.id) }"
-                  @mouseenter="hoveredLibraryAppId = app.id"
-                  @mouseleave="hoveredLibraryAppId = null"
-                  @focus="focusedLibraryAppId = app.id"
-                  @blur="focusedLibraryAppId = null"
                   @click.stop="handleLibraryAppClick(app.id)"
                   @contextmenu.prevent.stop="openLibraryContextMenu($event, app.id)"
                 >
@@ -447,11 +413,11 @@ function isLibraryGlassActive(id: AppId) {
                     :decorative="false"
                   />
                   <span class="library-title">{{ app.title }}</span>
-                </VeyGlassSurface>
+                </button>
               </div>
             </section>
           </div>
-        </VeyGlassSurface>
+        </div>
       </div>
     </Teleport>
     <AppContextMenu
@@ -477,14 +443,14 @@ function isLibraryGlassActive(id: AppId) {
         {{ $t('desktop.header.contextMenu.addToDesktop') }}
       </button>
     </AppContextMenu>
-  </VeyGlassSurface>
+  </header>
 </template>
 <style scoped>
 .header-content {
+  background: var(--vdl-bg-panel);
   height: var(--vdl-header-height);
   flex-shrink: 0;
-  border-width: 0 0 1px;
-  border-color: var(--vdl-glass-border);
+  border-bottom: 1px solid var(--vdl-border-default);
   border-radius: 0;
   /* 顶栏不使用浮动面板阴影，避免阴影覆盖下方应用区域。 */
   box-shadow: none;
@@ -548,7 +514,7 @@ function isLibraryGlassActive(id: AppId) {
 
 .desktop-btn:hover {
   background-color: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 .desktop-btn:focus-visible,
@@ -557,7 +523,7 @@ function isLibraryGlassActive(id: AppId) {
 .logout-btn:focus-visible,
 .notification-center-btn:focus-visible,
 .library-item:focus-visible {
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
   outline: none;
   box-shadow: var(--vdl-focus-ring);
 }
@@ -577,7 +543,7 @@ function isLibraryGlassActive(id: AppId) {
 
 .library-btn:hover {
   background-color: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 /* 应用图标 */
@@ -596,7 +562,7 @@ function isLibraryGlassActive(id: AppId) {
 
 .nav-app:hover {
   background-color: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 .nav-app-icon {
@@ -626,8 +592,8 @@ function isLibraryGlassActive(id: AppId) {
   display: flex;
   align-items: center;
   gap: 6px;
-  background: var(--vdl-glass-control-tint);
-  border: 1px solid var(--vdl-glass-border);
+  background: var(--vdl-bg-panel);
+  border: 1px solid var(--vdl-border-default);
   padding: 4px 12px;
   border-radius: var(--vdl-radius-pill);
   color: var(--vdl-primary);
@@ -643,13 +609,13 @@ function isLibraryGlassActive(id: AppId) {
 
 .node-selector-capsule.clickable:hover {
   background: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
   box-shadow: var(--vdl-shadow-brand);
 }
 
 .node-selector-capsule.active-open {
   background: var(--vdl-bg-active);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
   box-shadow: var(--vdl-shadow-brand);
 }
 
@@ -660,7 +626,6 @@ function isLibraryGlassActive(id: AppId) {
 
 .node-selector-capsule.node-unavailable .status-dot-green {
   background-color: var(--vdl-warning);
-  box-shadow: 0 0 6px var(--vdl-warning);
 }
 
 .status-dot-green {
@@ -668,7 +633,6 @@ function isLibraryGlassActive(id: AppId) {
   height: 6px;
   background-color: var(--vdl-success);
   border-radius: 50%;
-  box-shadow: 0 0 6px var(--vdl-success);
   display: inline-block;
   animation: dot-breath 1.8s infinite ease-in-out;
   flex-shrink: 0;
@@ -717,8 +681,7 @@ function isLibraryGlassActive(id: AppId) {
   background: var(--vdl-bg-panel);
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
-  backdrop-filter: blur(12px);
+  box-shadow: var(--vdl-shadow-panel);
   z-index: 1000;
   overflow: hidden;
   animation: fadeInDown 0.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
@@ -765,7 +728,7 @@ function isLibraryGlassActive(id: AppId) {
 }
 
 .dropdown-item.active {
-  background: rgba(0, 200, 255, 0.08);
+  background: var(--vdl-bg-active);
 }
 
 .dropdown-item.active .item-name {
@@ -832,7 +795,7 @@ function isLibraryGlassActive(id: AppId) {
 .logout-btn:hover,
 .notification-center-btn:hover {
   background-color: var(--vdl-bg-hover);
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 .notification-badge {
@@ -865,11 +828,12 @@ function isLibraryGlassActive(id: AppId) {
 }
 
 .library-panel-wrapper {
+  background: var(--vdl-bg-panel);
   width: calc(100% - 40px);
   height: calc(100% - 40px);
   border-radius: var(--vdl-radius-lg);
-  border-color: var(--vdl-glass-border);
-  box-shadow: var(--vdl-glass-shadow);
+  border: 1px solid var(--vdl-border-default);
+  box-shadow: var(--vdl-shadow-panel);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -884,7 +848,7 @@ function isLibraryGlassActive(id: AppId) {
   padding: 16px 24px;
   color: var(--vdl-text-primary);
   border-bottom: 1px solid var(--vdl-border-subtle);
-  background: color-mix(in srgb, var(--vdl-bg-muted) var(--vdl-glass-header-opacity), transparent);
+  background: var(--vdl-bg-muted);
 }
 
 .library-scroll {
@@ -914,7 +878,8 @@ function isLibraryGlassActive(id: AppId) {
 }
 
 .library-item {
-  border-color: transparent;
+  background: transparent;
+  border: 1px solid transparent;
   border-radius: 8px;
   width: 120px;
   height: 120px;
@@ -932,16 +897,8 @@ function isLibraryGlassActive(id: AppId) {
     background-color 0.2s;
 }
 
-.library-item.library-item.is-glass-idle {
-  background-color: transparent;
-  background-image: none;
-  border-color: transparent;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-}
-
 .library-item:hover {
-  border-color: var(--vdl-glass-border-hover);
+  border-color: var(--vdl-border-brand);
 }
 
 .library-icon {

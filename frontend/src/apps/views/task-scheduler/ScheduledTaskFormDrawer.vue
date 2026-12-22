@@ -389,7 +389,7 @@ const submit = () => {
   padding: var(--vdl-space-3);
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-subtle);
+  background: var(--vdl-bg-muted);
 }
 
 .schedule-fields {

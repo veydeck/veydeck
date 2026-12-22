@@ -452,7 +452,7 @@ onBeforeUnmount(() => {
   overflow: auto;
   border: 1px solid var(--vdl-border-subtle);
   border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-sunken);
+  background: var(--vdl-bg-muted);
 }
 .log-lines {
   min-width: 760px;
