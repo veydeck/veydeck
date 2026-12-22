@@ -3,6 +3,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VeyButton, VeyEmpty, VeyGlassSurface, VeyTag } from '@/components/ui'
+import SuiteRefreshButton from './SuiteRefreshButton.vue'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { useToastStore } from '@/stores/toast'
@@ -231,29 +232,19 @@ function browse(path: string) {
           @click="retainedOnly = !retainedOnly"
           >{{ t('app.suiteCenter.retained') }}</VeyButton
         >
-        <VeyButton
-          type="secondary"
-          :disabled="offline || delayed"
-          :aria-disabled="offline || busy"
-          :aria-busy="delayed && request === 'refresh'"
+        <SuiteRefreshButton
+          :busy="request === 'refresh'"
+          :disabled="offline || busy"
           data-ui="suite-storage-refresh"
           @click="refresh"
-          ><VeyIcon class="request-icon" name="refresh" :size="15" decorative />{{
-            t('common.refresh')
-          }}</VeyButton
-        >
+        />
         <VeyButton
           :disabled="offline || delayed || !items.length"
           :aria-disabled="offline || busy || !items.length"
-          :aria-busy="delayed && request === 'measure'"
+          :aria-busy="request === 'measure'"
           data-ui="suite-measure"
           @click="!busy && load(true)"
-          ><VeyIcon
-            class="request-icon"
-            :name="delayed && request === 'measure' ? 'refresh' : 'chart'"
-            :size="16"
-            decorative
-          />{{ t('app.suiteCenter.measure') }}</VeyButton
+          >{{ t('app.suiteCenter.measure') }}</VeyButton
         >
       </div>
     </VeyGlassSurface>
@@ -334,9 +325,7 @@ function browse(path: string) {
             type="secondary"
             data-ui="suite-browse"
             @click="browse(item.path)"
-            ><VeyIcon name="folder" :size="15" decorative />{{
-              t('app.suiteCenter.browse')
-            }}</VeyButton
+            >{{ t('app.suiteCenter.browse') }}</VeyButton
           >
         </div>
       </article>
@@ -383,16 +372,6 @@ function browse(path: string) {
 </template>
 <style scoped src="./suiteWorkspace.css"></style>
 <style scoped>
-@media (prefers-reduced-motion: no-preference) {
-  button[aria-busy='true'] .request-icon {
-    animation: rotate-request 1s linear infinite;
-  }
-}
-@keyframes rotate-request {
-  to {
-    transform: rotate(1turn);
-  }
-}
 .storage-placeholder {
   display: grid;
   gap: var(--vdl-space-3);

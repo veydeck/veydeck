@@ -33,7 +33,6 @@ const { t } = useI18n()
         data-ui="suite-notice-settings"
         @click="$emit('settings')"
       >
-        <VeyIcon name="settings" :size="16" decorative />
         {{ t('app.suiteCenter.channelSettings') }}
       </VeyButton>
     </div>

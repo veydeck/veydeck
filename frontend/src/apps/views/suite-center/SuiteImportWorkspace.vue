@@ -117,7 +117,7 @@ async function submit(retry = false) {
         :disabled="busy"
         data-ui="suite-import-header-back"
         @click="goBack"
-        ><VeyIcon name="arrow-left" :size="16" decorative />{{ t('common.back') }}</VeyButton
+        >{{ t('common.back') }}</VeyButton
       >
       <h2 ref="titleElement" tabindex="-1">{{ t('app.suiteCenter.importTitle') }}</h2>
     </VeyGlassSurface>
@@ -219,7 +219,7 @@ async function submit(retry = false) {
         type="primary"
         data-ui="suite-confirm-import"
         :disabled="busy || !pending"
-        :loading="busy"
+        :aria-busy="busy"
         @click="submit()"
         >{{ t('common.import') }}</VeyButton
       >

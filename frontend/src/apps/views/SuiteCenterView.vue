@@ -25,6 +25,7 @@ import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
 import { suiteRuntimeStatus } from './suite-center/suiteHealth'
 import SuiteCard from './suite-center/SuiteCard.vue'
+import SuiteRefreshButton from './suite-center/SuiteRefreshButton.vue'
 import SuiteChannelNotice from './suite-center/SuiteChannelNotice.vue'
 import SuiteDangerDialogs from './suite-center/SuiteDangerDialogs.vue'
 import SuiteDetailDialog from './suite-center/SuiteDetailDialog.vue'
@@ -406,17 +407,18 @@ watch(currentNodeId, () => {
             v-for="mode in [false, true]"
             :key="String(mode)"
             type="button"
-            class="suite-category"
+            class="suite-category suite-category--page"
             :data-ui="mode ? 'suite-library' : 'suite-catalog'"
             :aria-pressed="viewMode !== 'storage' && libraryMode === mode"
             :class="{ 'is-active': viewMode !== 'storage' && libraryMode === mode }"
             :disabled="navigationLocked"
             @click="switchLibrary(mode)"
           >
+            <VeyIcon :name="mode ? 'package' : 'app-library'" :size="16" decorative />
             {{ t(mode ? 'app.suiteCenter.library' : 'app.suiteCenter.catalog') }}
           </button>
           <button
-            class="suite-category"
+            class="suite-category suite-category--page"
             type="button"
             data-ui="suite-data"
             :class="{ 'is-active': viewMode === 'storage' }"
@@ -424,6 +426,7 @@ watch(currentNodeId, () => {
             :disabled="navigationLocked"
             @click="openStorage"
           >
+            <VeyIcon name="database" :size="16" decorative />
             {{ t('app.suiteCenter.data') }}
           </button>
         </div>
@@ -481,24 +484,13 @@ watch(currentNodeId, () => {
             :aria-label="t('app.suiteCenter.statusFilterLabel')"
             data-slot="suite-status-filter"
           />
-          <VeyButton
-            class="suite-toolbar__action"
-            type="secondary"
-            :disabled="refreshing || syncing"
-            :loading="syncing"
+          <SuiteRefreshButton
+            :busy="syncing"
+            :disabled="refreshing"
             data-ui="suite-refresh"
             @click="syncOnline()"
-          >
-            <VeyIcon name="refresh" :size="14" />
-            {{ t('common.refresh') }}
-          </VeyButton>
-          <VeyButton
-            class="suite-toolbar__action"
-            type="primary"
-            data-ui="suite-import"
-            @click="openImport"
-          >
-            <VeyIcon name="plus" :size="14" />
+          />
+          <VeyButton type="primary" data-ui="suite-import" @click="openImport">
             {{ t('common.import') }}
           </VeyButton>
         </VeyGlassSurface>
@@ -631,7 +623,7 @@ watch(currentNodeId, () => {
         <VeyButton
           type="primary"
           data-ui="suite-change-channel"
-          :loading="savingChannel"
+          :aria-busy="savingChannel"
           :disabled="savingChannel"
           @click="changeChannel"
           >{{
@@ -806,6 +798,11 @@ watch(currentNodeId, () => {
   cursor: pointer;
 }
 
+.suite-category--page {
+  justify-content: flex-start;
+  gap: var(--vdl-space-2);
+}
+
 .suite-category:hover {
   color: var(--vdl-text-primary);
   background: var(--vdl-bg-hover);
@@ -859,14 +856,6 @@ watch(currentNodeId, () => {
 .suite-categories[data-glass-mode='solid'] {
   border-color: var(--vdl-border-subtle);
   box-shadow: none;
-}
-
-.suite-toolbar__action :deep(.vl-button-content) {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vdl-space-2);
-  line-height: 1;
 }
 
 .suite-results {

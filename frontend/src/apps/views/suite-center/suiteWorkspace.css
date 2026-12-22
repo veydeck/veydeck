@@ -90,12 +90,6 @@
   color: var(--vdl-danger);
 }
 
-.workspace-toolbar :deep(.vl-button-content),
-.workspace-actions :deep(.vl-button-content) {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--vdl-space-2);
-}
 .import-workspace .workspace-item {
   padding-block: var(--vdl-space-2);
 }

@@ -64,7 +64,7 @@ watch(
       <VeyButton type="secondary" :disabled="busy" @click="$emit('closeDelete')">
         {{ t('common.cancel') }}
       </VeyButton>
-      <VeyButton type="danger" :loading="busy" @click="$emit('confirmDelete')">
+      <VeyButton type="danger" :disabled="busy" :aria-busy="busy" @click="$emit('confirmDelete')">
         {{ t('common.delete') }}
       </VeyButton>
     </template>
@@ -97,7 +97,8 @@ watch(
       </VeyButton>
       <VeyButton
         type="danger"
-        :loading="busy"
+        :disabled="busy"
+        :aria-busy="busy"
         data-ui="suite-confirm-uninstall"
         @click="$emit('confirmUninstall', removeData)"
       >

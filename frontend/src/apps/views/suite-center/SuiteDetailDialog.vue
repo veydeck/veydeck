@@ -458,7 +458,7 @@ function install() {
         v-if="canInstall && tab === 'overview'"
         type="primary"
         :disabled="blocked"
-        :loading="busy"
+        :aria-busy="busy"
         :data-ui="instance ? 'suite-upgrade-action' : 'suite-install-action'"
         @click="install"
         >{{

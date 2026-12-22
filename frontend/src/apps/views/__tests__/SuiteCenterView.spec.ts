@@ -149,6 +149,28 @@ describe('SuiteCenterView', () => {
     setupState()
   })
 
+  it('一级导航使用图文，分类只显示名称和数量，刷新与导入各用一种形式', async () => {
+    const wrapper = mountView()
+    for (const key of ['suite-catalog', 'suite-library', 'suite-data']) {
+      const item = wrapper.get('[data-ui=' + key + ']')
+      expect(item.findAll('svg')).toHaveLength(1)
+      expect(item.text()).toBeTruthy()
+    }
+    expect(wrapper.get('[data-ui=suite-category-list]').find('svg').exists()).toBe(false)
+    expect(wrapper.get('[data-ui=suite-import]').find('svg').exists()).toBe(false)
+    const refresh = wrapper.get('[data-ui=suite-refresh]')
+    expect(refresh.attributes('aria-label')).toBe('刷新')
+    expect(refresh.attributes('title')).toBe('刷新')
+    expect(refresh.text()).toBe('')
+    const syncing = state.value.syncing as ReturnType<typeof ref<boolean>>
+    syncing.value = true
+    await nextTick()
+    expect(refresh.attributes('aria-busy')).toBe('true')
+    expect(refresh.attributes('disabled')).toBeDefined()
+    expect(refresh.findAll('svg')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('导航和工具栏继承全局玻璃偏好，套件卡片保持实体背景', () => {
     const wrapper = mountView()
     const sidebar = wrapper.get('[data-slot=category-navigation]')
@@ -332,6 +354,7 @@ describe('SuiteCenterView', () => {
     expect(document.body.querySelector('[data-ui="suite-import-dialog"]')).toBeNull()
 
     expect(wrapper.find('[data-ui="suite-import-header-back"]').text()).toBe('返回')
+    expect(wrapper.find('[data-ui=suite-import-header-back] svg').exists()).toBe(false)
     expect(wrapper.find('[data-ui="suite-import-back"]').exists()).toBe(false)
     await wrapper.find('[data-ui="suite-import-header-back"]').trigger('click')
     expect(wrapper.find('[data-ui="suite-toolbar"]').exists()).toBe(true)
@@ -446,6 +469,7 @@ describe('SuiteCenterView', () => {
       false,
     )
     expect(wrapper.find('[data-ui="suite-install-action"]').exists()).toBe(false)
+    expect(notice.find('[data-ui=suite-notice-settings] svg').exists()).toBe(false)
     await notice.get('[data-ui="suite-notice-settings"]').trigger('click')
     expect(wrapper.get('[data-ui="suite-change-channel"]').text()).toContain('加入测试通道')
     expect(state.value.saveChannel).not.toHaveBeenCalled()
