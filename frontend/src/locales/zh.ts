@@ -591,6 +591,8 @@ const zh: typeof en = {
     },
     docker: {
       appName: 'Docker',
+      readFailed: '暂时无法读取数据',
+      nodeMismatch: '目标节点与当前节点不一致，请切换到目标节点后重新打开 Docker。',
       loading: '正在连接 Docker API 并加载数据，请稍候...',
       status: {
         available: 'Docker 运行正常',
@@ -621,15 +623,17 @@ const zh: typeof en = {
         runtimeLogsActive: 'Docker 容器日志流仍在订阅中，请先关闭日志视图。',
         runtimeOpen: 'Docker 管理仍在打开，请先关闭该窗口。',
         consoleTitle: 'Docker 官方仓库安装控制台',
-        notDetectedDesc:
-          '该节点目前尚未检测到 Docker 运行环境。如需使用 Docker 容器编排及资源视图，需先完成部署安装。',
-        runBtn: '一键安装 Docker Community Edition',
-        progressInfo: '正在安装中，这通常需要 1-2 分钟，您可以将其放入后台运行...',
-        successInfo: '✔ Docker 安装成功！',
-        failedInfo: '✖ Docker 安装失败，请检查上面控制台日志。',
-        closeConsole: '关闭控制台',
-        viewProgress: '查看安装进度',
-        backgroundRunning: '⚡ Docker 正在后台极速安装中，点击即可恢复终端查看进度...',
+        notDetectedDesc: '在当前节点安装 Docker Engine 后，即可管理容器、镜像和 Compose 项目。',
+        stoppedHint: 'Docker 已安装。启动服务后即可管理当前节点的资源。',
+        permissionHint: '请检查 Agent 访问 /var/run/docker.sock 的权限，修复后重新检测。',
+        unknownHint: '请检查节点连接和 Docker 服务状态，然后重新检测。',
+        retry: '重新检测',
+        start: '启动服务',
+        runBtn: '安装 Docker',
+        progressInfo: '正在安装 Docker · 已等待 {seconds} 秒',
+        failedInfo: '安装失败，请查看日志。',
+        closeConsole: '关闭',
+        viewProgress: '查看进度',
         closeConsoleBackground: '后台运行',
         console: {
           initChannel: '[系统指示] 正在准备目标节点的 Docker 安装任务...',
@@ -640,20 +644,6 @@ const zh: typeof en = {
           commError: '[错误] Docker 安装请求失败：{error}',
           networkError: '网络连接异常或请求超时',
           missingResult: '未收到 Docker 安装执行结果',
-        },
-        simulatedLogs: {
-          precheck: '[系统指示] 正在对当前节点宿主机环境进行安全预检...',
-          environmentPassed: '[系统指示] 宿主机环境校验通过：检测到 Ubuntu x86_64 宿主操作系统。',
-          repository: '[系统指示] 正在配置 Docker 官方 APT 软件仓库与签名密钥...',
-          aptUpdate:
-            '[系统指示] 正在运行 APT 包管理器缓存强制刷新 (apt-get update)，这可能需要数十秒，请稍候...',
-          pullingPackages:
-            '[系统指示] 正在拉取 Docker CE、Containerd.io 及 Docker-Compose 组件软件包（耗时约 40s）...',
-          unpacking: '[系统指示] 核心组件下载完毕。正在宿主机底层解压软件包并安装二进制文件...',
-          registeringSystemd:
-            '[系统指示] 正在向 systemd 守护进程注册 docker.service / docker.socket 软链接...',
-          activating: '[系统指示] 正在引导拉起并激活宿主机 Docker 守护服务...',
-          finalCheck: '[系统指示] 正在执行最后的 Docker Engine 服务联调检测，请稍候...',
           realOutput: '[系统指示] Docker 安装任务执行完毕。以下为详细终端输出：',
           socketWait:
             '[系统指示] 安装任务成功退出！正在等待系统 Docker 服务启动就绪并生成套接字...',
@@ -1559,6 +1549,7 @@ const zh: typeof en = {
         suite_enable: '启用套件',
         suite_disable: '停用套件',
         suite_uninstall: '卸载套件',
+        docker_engine_start: '启动 Docker 服务',
         docker_engine_install: '安装 Docker Engine',
         docker_daemon_settings_update: '更新 Docker 守护进程设置',
         docker_system_prune: '清理 Docker 未使用资源',

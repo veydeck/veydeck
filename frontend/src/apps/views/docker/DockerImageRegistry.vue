@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerLoadFailure from './DockerLoadFailure.vue'
 /**
  * @file DockerImageRegistry.vue
  * @description Docker 镜像仓库页面，负责搜索镜像、选择 tag 并拉取到当前节点。
@@ -36,7 +38,14 @@ const toastStore = useToastStore()
 const activeMode = ref<'search' | 'reference'>('search')
 const directReference = ref('')
 const directReferenceError = ref('')
-const activeImageRef = ref('')
+const activeTaskId = ref('')
+const progressError = ref('')
+let pullRequest = 0
+useErrorToast(() => progressError.value, {
+  title: () => t('app.docker.images.registry.progressFailed'),
+  level: 'warning',
+  incident: () => activeTaskId.value,
+})
 
 const keyword = ref('')
 const searchResults = ref<ImageSearchResult[]>([])
@@ -74,9 +83,8 @@ const modeTabs = computed(() => [
 const canPullReference = computed(
   () => directReference.value.trim().length > 0 && !isPulling.value && !isStartingPull.value,
 )
-const isPulling = computed(
-  () => pullProgress.value?.status === 'pending' || pullProgress.value?.status === 'running',
-)
+// 首次进度请求失败时仍有正在执行的任务，允许取消并继续查询。
+const isPulling = computed(() => Boolean(activeTaskId.value))
 const canPull = computed(
   () => Boolean(selectedImage.value) && !isPulling.value && !isStartingPull.value,
 )
@@ -107,6 +115,9 @@ const formatCount = (value?: number) => {
 }
 
 const stopPolling = () => {
+  pullRequest++
+  activeTaskId.value = ''
+  progressError.value = ''
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer)
     pollTimer = null
@@ -121,6 +132,7 @@ const resetPullState = () => {
 }
 
 const resetDialogState = () => {
+  tagRequestSequence += 1
   resetPullState()
   selectedImage.value = null
   tags.value = []
@@ -150,7 +162,7 @@ const searchImages = async (append = false) => {
     if (sequence !== searchRequestSequence || nodeId !== nodeStore.currentNodeId) return
     if (!response.success || !response.data) {
       searchError.value = response.message || t('common.unknownError')
-      if (!append) searchResults.value = []
+
       return
     }
     searchResults.value = append
@@ -159,8 +171,8 @@ const searchImages = async (append = false) => {
     searchPage.value = response.data.page
     searchHasMore.value = response.data.hasMore
   } catch (error) {
+    if (sequence !== searchRequestSequence || nodeId !== nodeStore.currentNodeId) return
     searchError.value = error instanceof Error ? error.message : String(error)
-    if (!append && sequence === searchRequestSequence) searchResults.value = []
   } finally {
     if (sequence === searchRequestSequence) isSearching.value = false
   }
@@ -201,25 +213,30 @@ const loadTags = async (append = false) => {
     if (sequence !== tagRequestSequence || nodeId !== nodeStore.currentNodeId) return
     if (!response.success || !response.data) {
       tagError.value = response.message || t('common.unknownError')
-      if (!append) tags.value = []
+
       return
     }
     tags.value = append ? [...tags.value, ...response.data.tags] : response.data.tags
     tagPage.value = response.data.page
     tagHasMore.value = response.data.hasMore
   } catch (error) {
+    if (sequence !== tagRequestSequence || nodeId !== nodeStore.currentNodeId) return
     tagError.value = error instanceof Error ? error.message : String(error)
-    if (!append && sequence === tagRequestSequence) tags.value = []
   } finally {
     if (sequence === tagRequestSequence) isLoadingTags.value = false
   }
 }
 
+/** 查询失败仅影响进度显示，只有服务端返回的任务终态才结束轮询。 */
 const fetchPullProgress = async (taskId: string) => {
   try {
     const response = await dockerApi.fetchImageTaskProgress(taskId)
-    if (!response.success || !response.data) return
-
+    if (activeTaskId.value !== taskId) return
+    if (!response.success || !response.data) {
+      progressError.value = response.message || t('common.unknownError')
+      return
+    }
+    progressError.value = ''
     pullProgress.value = response.data
     if (['success', 'failed', 'cancelled'].includes(response.data.status)) {
       stopPolling()
@@ -241,43 +258,33 @@ const fetchPullProgress = async (taskId: string) => {
       }
     }
   } catch (error) {
-    stopPolling()
-    const errMsg = error instanceof Error ? error.message : String(error)
-    pullProgress.value = {
-      taskId,
-      nodeId: nodeStore.currentNodeId,
-      imageRef: activeImageRef.value,
-      status: 'failed',
-      stage: 'pulling',
-      progressPercent: pullProgress.value?.progressPercent ?? 0,
-      statusText: t('app.docker.images.registry.progressFailed'),
-      registryError: errMsg,
-    }
-    isCanceling.value = false
-    toastStore.error(t('app.docker.images.registry.failed', { error: errMsg }))
+    if (activeTaskId.value === taskId)
+      progressError.value = error instanceof Error ? error.message : String(error)
   }
 }
 
 const startPolling = (taskId: string) => {
-  stopPolling()
+  activeTaskId.value = taskId
   const poll = async () => {
     await fetchPullProgress(taskId)
-    if (isPulling.value) pollTimer = window.setTimeout(poll, 1000)
+    if (activeTaskId.value === taskId) pollTimer = window.setTimeout(poll, 1000)
   }
   void poll()
 }
 
 const startImagePull = async (imageRef: string) => {
-  if (!imageRef || isStartingPull.value) return
+  if (!imageRef || isStartingPull.value || isPulling.value) return
+  const request = ++pullRequest
   isStartingPull.value = true
   pullProgress.value = null
-  activeImageRef.value = imageRef
+
   try {
     const response = await dockerApi.startImageTask({
       nodeId: nodeStore.currentNodeId,
       imageRef,
       sourceMode: 'controller-first',
     })
+    if (request !== pullRequest) return
     if (response.success && response.data?.taskId) {
       startPolling(response.data.taskId)
       return
@@ -288,10 +295,11 @@ const startImagePull = async (imageRef: string) => {
       }),
     )
   } catch (error) {
+    if (request !== pullRequest) return
     const errMsg = error instanceof Error ? error.message : String(error)
     toastStore.error(t('app.docker.images.registry.failed', { error: errMsg }))
   } finally {
-    isStartingPull.value = false
+    if (request === pullRequest) isStartingPull.value = false
   }
 }
 
@@ -311,21 +319,29 @@ const pullDirectReference = async () => {
 }
 
 const cancelPull = async () => {
-  const taskId = pullProgress.value?.taskId
+  const taskId = activeTaskId.value
   if (!taskId || isCanceling.value) return
 
   isCanceling.value = true
   try {
     const response = await dockerApi.cancelImageTask(taskId)
+    if (activeTaskId.value !== taskId) return
     if (response.success && response.data) {
       pullProgress.value = response.data
       if (['success', 'failed', 'cancelled'].includes(response.data.status)) {
+        stopPolling()
         isCanceling.value = false
       }
     } else {
+      toastStore.error(
+        t('app.docker.images.registry.cancelFailed', {
+          error: response.message || t('common.unknownError'),
+        }),
+      )
       isCanceling.value = false
     }
   } catch (error) {
+    if (activeTaskId.value !== taskId) return
     const errMsg = error instanceof Error ? error.message : String(error)
     isCanceling.value = false
     toastStore.error(t('app.docker.images.registry.cancelFailed', { error: errMsg }))
@@ -361,6 +377,14 @@ watch(
 onBeforeUnmount(() => {
   stopPolling()
 })
+useErrorToast(() =>
+  searchError.value
+    ? t('app.docker.images.registry.searchFailed', { error: searchError.value })
+    : null,
+)
+useErrorToast(() =>
+  tagError.value ? t('app.docker.images.registry.tagsFailed', { error: tagError.value }) : null,
+)
 </script>
 
 <template>
@@ -400,13 +424,7 @@ onBeforeUnmount(() => {
         </VeyButton>
       </div>
 
-      <VeyAlert
-        v-if="searchError"
-        type="error"
-        show-icon
-        :description="t('app.docker.images.registry.searchFailed', { error: searchError })"
-        data-ui="registry-search-error"
-      />
+      <DockerLoadFailure v-if="searchError && !searchResults.length" @retry="searchImages(false)" />
 
       <div class="image-results" data-ui="registry-search-results">
         <div v-if="searchResults.length" class="image-list">
@@ -441,6 +459,7 @@ onBeforeUnmount(() => {
             <VeyButton
               type="primary"
               size="small"
+              :disabled="isPulling || isStartingPull"
               data-ui="registry-download-button"
               @click="openDownloadDialog(image)"
             >
@@ -482,8 +501,8 @@ onBeforeUnmount(() => {
         />
         <VeyButton
           type="primary"
-          :loading="isStartingPull"
-          :disabled="!canPullReference"
+          :aria-busy="isStartingPull"
+          :disabled="isStartingPull || !canPullReference"
           class="registry-action-button"
           data-ui="registry-reference-pull"
           @click="pullDirectReference"
@@ -518,9 +537,10 @@ onBeforeUnmount(() => {
         v-if="isPulling"
         type="danger"
         size="small"
-        :loading="isCanceling"
+        :aria-busy="isCanceling"
         class="reference-cancel-button"
         @click="cancelPull"
+        :disabled="isCanceling"
       >
         {{ t('app.docker.images.registry.cancel') }}
       </VeyButton>
@@ -560,13 +580,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <VeyAlert
-          v-if="tagError"
-          type="error"
-          show-icon
-          :description="t('app.docker.images.registry.tagsFailed', { error: tagError })"
-          data-ui="registry-tags-error"
-        />
+        <DockerLoadFailure v-if="tagError && !tags.length" @retry="loadTags(false)" />
 
         <div
           v-if="visiblePullProgress"
@@ -830,7 +844,7 @@ onBeforeUnmount(() => {
   background: var(--vdl-color-warning);
 }
 
-@media (max-width: 720px) {
+@container docker-content (max-width: 720px) {
   .registry-form,
   .image-row,
   .progress-inline-meta {

@@ -370,6 +370,9 @@ const createScopedDockerApi = (nodeId?: string) => ({
       { tail },
     )
   },
+  /** 仅启动当前节点已有的 Docker 服务。 */
+  startService: () =>
+    http.post<boolean>(buildDockerPath('/agent/docker/service/start', nodeId), {}),
   installDocker: (timeoutSecs: number = 600) => {
     return http.post<{
       exitCode: number

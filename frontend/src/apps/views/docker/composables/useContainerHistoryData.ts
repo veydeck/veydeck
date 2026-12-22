@@ -53,7 +53,6 @@ export const useContainerHistoryData = ({
       return
     }
 
-    containerHistory.value = null
     historyStatus.value = 'error'
     historyError.value = res.message || t('app.docker.containers.noTrendData')
   }
@@ -99,6 +98,7 @@ export const useContainerHistoryData = ({
     historyStatus,
     historyLoading,
     historyError,
+    fetchHistory,
     reset,
     dispose,
   }

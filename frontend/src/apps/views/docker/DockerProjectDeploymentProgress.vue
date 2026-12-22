@@ -7,7 +7,6 @@ import { VeyAlert, VeyTag } from '@/components/ui'
 
 const props = defineProps<{
   task: dockerType.DockerProjectTask
-  refreshError?: string | null
 }>()
 
 const { t } = useI18n()
@@ -168,13 +167,6 @@ function deploymentStageState(key: string) {
 
 <template>
   <div class="deployment-progress" data-ui="project-deployment-progress">
-    <VeyAlert
-      v-if="refreshError"
-      type="warning"
-      :title="t('app.docker.projects.deploymentProgress.refreshFailed')"
-      :description="refreshError"
-      show-icon
-    />
     <div class="deployment-summary" data-ui="deployment-summary">
       <div class="deployment-identity" data-ui="deployment-identity">
         <strong data-ui="deployment-project-name">{{ task.projectName }}</strong>
@@ -574,7 +566,7 @@ function deploymentStageState(key: string) {
     transform: translateX(300%);
   }
 }
-@media (max-width: 860px) {
+@container docker-content (max-width: 860px) {
   .deployment-summary {
     gap: var(--vdl-space-3);
   }

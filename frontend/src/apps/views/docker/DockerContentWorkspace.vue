@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** Docker 资源创建与长流程使用的窗口内容区工作台。 */
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { VeyButton } from '@/components/ui'
+import { VeyButton, VeyGlassSurface } from '@/components/ui'
 
 const props = withDefaults(
   defineProps<{
@@ -39,7 +39,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="docker-content-workspace" data-ui="docker-content-workspace">
-    <header class="workspace-header" data-slot="header">
+    <VeyGlassSurface as="header" profile="control" class="workspace-header" data-slot="header">
       <VeyButton
         v-if="backLabel"
         type="secondary"
@@ -50,7 +50,7 @@ onBeforeUnmount(() => {
         {{ backLabel }}
       </VeyButton>
       <h2 ref="titleElement" tabindex="-1">{{ title }}</h2>
-    </header>
+    </VeyGlassSurface>
     <div class="workspace-body" data-slot="body">
       <slot />
     </div>
@@ -98,7 +98,7 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   border-top: 1px solid var(--vdl-border-subtle);
 }
-@media (max-width: 860px) {
+@container docker-content (max-width: 860px) {
   .workspace-header {
     align-items: flex-start;
     flex-direction: column;

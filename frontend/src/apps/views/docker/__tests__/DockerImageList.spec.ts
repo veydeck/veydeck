@@ -11,6 +11,8 @@ const state = vi.hoisted(() => ({
   node: {} as Record<string, unknown>,
   toast: {
     success: vi.fn(),
+    error: vi.fn(),
+    showToast: vi.fn(),
     info: vi.fn(),
   },
   loadImage: vi.fn(),
@@ -64,6 +66,7 @@ describe('DockerImageList image archive import', () => {
       ],
     })
     state.loadImage.mockReset()
+    state.toast.error.mockReset()
     state.toast.success.mockReset()
     state.toast.info.mockReset()
   })
@@ -152,8 +155,9 @@ describe('DockerImageList image archive import', () => {
     await flushPromises()
     expect(wrapper.find('[data-ui="image-import-view"]').exists()).toBe(true)
     expect(wrapper.find('[data-ui="image-import-file-meta"]').text()).toContain('bundle.txz')
-    expect(wrapper.find('[data-ui="image-import-error"]').text()).toContain(
-      'mismatched image rootfs and manifest layers',
+    expect(wrapper.find('[data-ui="image-import-error"]').exists()).toBe(false)
+    expect(state.toast.error).toHaveBeenCalledWith(
+      expect.stringContaining('mismatched image rootfs and manifest layers'),
     )
     wrapper.unmount()
   })

@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerListEmpty from './DockerListEmpty.vue'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 /** Docker Compose 项目管理页：查询、配置、部署进度与节点变化均在模块内处理。 */
 import { computed, onMounted, onUnmounted, reactive, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -18,10 +24,8 @@ import {
   VeyCheckbox,
   VeyDialog,
   VeyDrawer,
-  VeyEmpty,
   VeyFormItem,
   VeyInput,
-  VeyLoading,
   VeyPagination,
   VeySelect,
   VeyTag,
@@ -51,6 +55,7 @@ const detailVisible = ref(false)
 const detailProjectName = ref('')
 const viewMode = ref<'list' | 'create' | 'create-progress'>('list')
 const createSubmitting = ref(false)
+const createRequestError = ref('')
 const createError = ref('')
 const configurationVisible = ref(false)
 const configurationProjectName = ref('')
@@ -91,11 +96,12 @@ async function inspectStorage(path: string) {
   const sequence = ++storageRequest
   storageBusy.value = true
   createError.value = ''
+  createRequestError.value = ''
   const result = await dockerApi.forNode(createNode.value).inspectComposeStorage(path)
   if (!currentStorageRequest(sequence)) return
   storageBusy.value = false
   if (!result.success || !result.data) {
-    createError.value = result.message || t('common.unknownError')
+    createRequestError.value = result.message || t('common.unknownError')
     return
   }
   inspection.value = result.data
@@ -210,6 +216,7 @@ const configurationYamlError = computed(() => validateYamlSyntax(configurationYa
 const updateCreateYaml = (value: string) => {
   createForm.composeYaml = value
   createError.value = ''
+  createRequestError.value = ''
 }
 
 /** 接收配置编辑器内容，并清除已经失效的服务端错误。 */
@@ -240,6 +247,7 @@ const openCreate = () => {
   resetCreateStorage()
   createNode.value = nodeStore.currentNodeId || 'local'
   createError.value = ''
+  createRequestError.value = ''
   Object.assign(createForm, {
     name: '',
     composeYaml: '',
@@ -251,6 +259,7 @@ const closeCreate = () => {
   if (createBusy.value) return
   resetCreateStorage()
   createError.value = ''
+  createRequestError.value = ''
   Object.assign(createForm, {
     name: '',
     composeYaml: '',
@@ -274,6 +283,7 @@ const submitCreate = async () => {
   windows.closeWindow(pickerId)
   const sequence = storageRequest
   createError.value = ''
+  createRequestError.value = ''
   if (createYamlError.value) return
   const payload = {
     name: createForm.name.trim(),
@@ -289,7 +299,7 @@ const submitCreate = async () => {
     })
     if (!currentStorageRequest(sequence)) return
     if (!validation) {
-      createError.value = store.projectConfigurationError || t('common.unknownError')
+      createRequestError.value = store.projectConfigurationError || t('common.unknownError')
       return
     }
     if (!validation.valid) {
@@ -344,11 +354,9 @@ const saveConfiguration = async () => {
   const validation = await store.validateComposeYaml(configurationYaml.value, {
     projectName: configurationProjectName.value,
   })
-  if (!validation?.valid) {
-    configurationError.value =
-      validation?.error ||
-      store.projectConfigurationError ||
-      t('app.docker.projects.configuration.invalid')
+  if (!validation) return
+  if (!validation.valid) {
+    configurationError.value = validation.error || t('app.docker.projects.configuration.invalid')
     return
   }
   const saved = await store.saveComposeProjectConfiguration(
@@ -359,8 +367,6 @@ const saveConfiguration = async () => {
   if (saved) {
     closeConfiguration()
     await loadProjects()
-  } else {
-    configurationError.value = store.projectConfigurationError || t('common.unknownError')
   }
 }
 
@@ -480,33 +486,48 @@ onUnmounted(() => {
   resetCreateStorage()
   document.removeEventListener('visibilitychange', handleVisibility)
 })
+useErrorToast(() => store.projectListError, {
+  title: () =>
+    store.projectListLoadedAt ? t('app.docker.projects.refreshFailed') : t('app.docker.readFailed'),
+})
+useErrorToast(() => createRequestError.value)
+useErrorToast(() => importError.value)
+useErrorToast(() => (configurationVisible.value ? store.projectConfigurationError : null))
+useErrorToast(() => store.projectDeploymentProgressError, {
+  title: () => t('app.docker.projects.deploymentProgress.refreshFailed'),
+  level: 'warning',
+  incident: () => store.projectDeploymentProgress?.id || 'recover',
+})
 </script>
 
 <template>
   <div class="project-page" data-page="docker-projects">
     <template v-if="viewMode === 'list'">
-      <div class="project-toolbar" data-ui="toolbar">
-        <div class="toolbar-filters">
+      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+        <div class="toolbar-filters" data-slot="filters">
           <VeyInput
+            class="search-input"
             id="docker-project-search"
             v-model="keyword"
             name="dockerProjectSearch"
             :placeholder="t('app.docker.projects.filters.searchPlaceholder')"
           />
           <VeySelect
+            class="filter-select"
             id="docker-project-management-filter"
             v-model="managementKind"
             name="dockerProjectManagementFilter"
             :options="managementOptions"
           />
           <VeySelect
+            class="filter-select"
             id="docker-project-status-filter"
             v-model="runtimeState"
             name="dockerProjectStatusFilter"
             :options="runtimeOptions"
           />
         </div>
-        <div class="toolbar-actions">
+        <div class="toolbar-actions" data-slot="actions">
           <VeyButton
             v-if="store.projectDeploymentProgress && !store.projectDeploymentProgressVisible"
             type="info"
@@ -520,32 +541,24 @@ onUnmounted(() => {
               })
             }}
           </VeyButton>
-          <VeyButton type="secondary" :loading="store.projectListLoading" @click="loadProjects()">
-            {{ t('common.refresh') }}
-          </VeyButton>
+          <RefreshButton
+            :busy="store.projectListLoading"
+            @click="loadProjects()"
+            data-ui="refresh-projects"
+          />
           <VeyButton type="primary" data-ui="project-create-button" @click="openCreate">
             {{ t('app.docker.projects.actions.create') }}
           </VeyButton>
         </div>
-      </div>
+      </VeyGlassSurface>
 
-      <VeyAlert
-        v-if="store.projectListError && store.composeProjects.length"
-        type="warning"
-        :title="t('app.docker.projects.refreshFailed')"
-        :description="store.projectListError"
-        show-icon
-        data-ui="refresh-warning"
-      />
       <div class="project-content" data-slot="content">
-        <VeyAlert
+        <DockerLoadFailure
           v-if="
-            store.projectListError && !store.composeProjects.length && !store.projectListLoading
+            store.projectListError && !store.projectListLoadedAt && !store.composeProjects.length
           "
-          type="error"
-          :title="t('app.docker.projects.loadFailed')"
-          :description="store.projectListError"
-          show-icon
+          @retry="loadProjects()"
+          :label="t('app.docker.projects.loadFailed')"
         />
         <VeyTable
           v-if="store.composeProjects.length"
@@ -586,13 +599,16 @@ onUnmounted(() => {
             />
           </template>
         </VeyTable>
-        <VeyEmpty
-          v-else-if="!store.projectListLoading && !store.projectListError"
+        <DockerListEmpty
+          v-else-if="
+            (!store.projectListLoading || !!store.projectListLoadedAt) &&
+            (!store.projectListError || !!store.projectListLoadedAt)
+          "
           :description="
             hasFilters ? t('app.docker.projects.filteredEmpty') : t('app.docker.projects.empty')
           "
         />
-        <VeyLoading :loading="store.projectListLoading && !store.composeProjects.length" cover />
+        <DockerInitialLoading :loading="store.projectListLoading && !store.projectListLoadedAt" />
       </div>
       <div
         v-if="store.projectTotal > store.projectPageSize"
@@ -617,7 +633,6 @@ onUnmounted(() => {
       @back="closeCreate"
     >
       <div class="project-form">
-        <VeyAlert v-if="createError" type="error" :title="createError" show-icon />
         <VeyFormItem
           :label="t('app.docker.projects.create.name')"
           for="docker-project-name"
@@ -680,19 +695,19 @@ onUnmounted(() => {
             />
           </div>
           <h4
-            v-if="createYamlError"
+            v-if="createYamlError || createError"
             class="compose-yaml-error"
             role="alert"
             data-ui="compose-yaml-error"
           >
-            {{ createYamlError }}
+            {{ createYamlError || createError }}
           </h4>
         </div>
       </div>
       <template #footer>
         <VeyButton
           type="primary"
-          :loading="createBusy"
+          :aria-busy="createBusy"
           :disabled="Boolean(createYamlError) || createBusy || storageBusy || !composeDir"
           data-ui="project-create-submit"
           @click="submitCreate"
@@ -708,10 +723,7 @@ onUnmounted(() => {
       return-focus-selector="[data-ui='restore-deployment-progress']"
       data-ui="project-create-progress-view"
     >
-      <DockerProjectDeploymentProgress
-        :task="store.projectDeploymentProgress"
-        :refresh-error="store.projectDeploymentProgressError"
-      />
+      <DockerProjectDeploymentProgress :task="store.projectDeploymentProgress" />
       <template #footer>
         <VeyButton data-ui="project-create-progress-back" @click="leaveCreateProgress">
           {{
@@ -738,7 +750,7 @@ onUnmounted(() => {
           type="warning"
           :title="t('app.docker.projects.create.importReplace')"
         />
-        <VeyAlert v-if="importError" type="error" :title="importError" />
+
         <VeyButton
           v-for="file in inspection?.files"
           :key="file"
@@ -772,11 +784,9 @@ onUnmounted(() => {
       @close="closeConfiguration"
     >
       <div class="configuration-content" data-slot="body">
-        <VeyAlert
-          v-if="configurationError || store.projectConfigurationError"
-          type="error"
-          :title="configurationError || store.projectConfigurationError || ''"
-          show-icon
+        <DockerLoadFailure
+          v-if="store.projectConfigurationError && !store.projectConfiguration"
+          @retry="openConfiguration(configurationProjectName)"
         />
         <VeyAlert
           type="info"
@@ -799,25 +809,28 @@ onUnmounted(() => {
             />
           </div>
           <h4
-            v-if="configurationYamlError"
+            v-if="configurationYamlError || configurationError"
             class="compose-yaml-error"
             role="alert"
             data-ui="compose-yaml-error"
           >
-            {{ configurationYamlError }}
+            {{ configurationYamlError || configurationError }}
           </h4>
         </div>
-        <VeyLoading
+        <DockerInitialLoading
           :loading="store.projectConfigurationLoading && !store.projectConfiguration"
-          cover
         />
       </div>
       <template #footer>
         <VeyButton @click="closeConfiguration">{{ t('common.cancel') }}</VeyButton>
         <VeyButton
           type="primary"
-          :loading="store.projectMutationLoading"
-          :disabled="!store.projectConfiguration || Boolean(configurationYamlError)"
+          :aria-busy="store.projectMutationLoading"
+          :disabled="
+            store.projectMutationLoading ||
+            !store.projectConfiguration ||
+            Boolean(configurationYamlError)
+          "
           @click="saveConfiguration"
           >{{ t('common.save') }}</VeyButton
         >
@@ -850,8 +863,9 @@ onUnmounted(() => {
         <VeyButton @click="deploymentVisible = false">{{ t('common.cancel') }}</VeyButton>
         <VeyButton
           type="warning"
-          :loading="store.projectMutationLoading"
+          :aria-busy="store.projectMutationLoading"
           @click="submitDeployment"
+          :disabled="store.projectMutationLoading"
           >{{ t('app.docker.projects.actions.redeploy') }}</VeyButton
         >
       </template>
@@ -872,7 +886,6 @@ onUnmounted(() => {
       <DockerProjectDeploymentProgress
         v-if="store.projectDeploymentProgress"
         :task="store.projectDeploymentProgress"
-        :refresh-error="store.projectDeploymentProgressError"
         data-slot="body"
       />
       <template #footer>
@@ -887,6 +900,7 @@ onUnmounted(() => {
   </div>
 </template>
 
+<style scoped src="./docker-list-toolbar.css"></style>
 <style scoped>
 .storage-picker,
 .storage-picker-button {
@@ -908,26 +922,6 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-3);
-  padding-top: var(--vdl-space-3);
-}
-.project-toolbar,
-.toolbar-filters,
-.toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-3);
-}
-.project-toolbar {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-panel);
-}
-.toolbar-filters {
-  flex: 1;
-  min-width: 0;
 }
 .project-content,
 .configuration-content {
@@ -997,15 +991,5 @@ onUnmounted(() => {
 }
 .required-mark {
   color: var(--vdl-danger);
-}
-@media (max-width: 860px) {
-  .project-toolbar,
-  .toolbar-filters {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .toolbar-actions {
-    justify-content: flex-end;
-  }
 }
 </style>

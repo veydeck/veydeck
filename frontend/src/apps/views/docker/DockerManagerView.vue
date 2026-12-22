@@ -17,7 +17,10 @@ import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
 
+import { VeyGlassSurface, VeyAlert } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
 import DockerAbout from './DockerAbout.vue'
+import { useErrorToast } from '@/composables/useErrorToast'
 import DockerOverview from './DockerOverview.vue'
 import DockerProjects from './DockerProjects.vue'
 import DockerAllContainers from './DockerAllContainers.vue'
@@ -83,17 +86,19 @@ const menuItems = computed(() => [
   {
     key: 'about',
     label: t('app.docker.menu.about'),
-    icon: 'info',
     component: markRaw(DockerAbout),
   },
 ])
 
 const activeMenu = ref('overview')
 const projectRequest = ref<{ name: string }>()
-const targetNodeId = computed(() => {
-  const payloadNodeId = typeof props.payload?.nodeId === 'string' ? props.payload.nodeId : ''
-  return payloadNodeId || nodeStore.currentNodeId || 'local'
-})
+const targetNodeId = computed(() => nodeStore.currentNodeId || 'local')
+const wrongNode = computed(
+  () => !!props.payload?.nodeId && props.payload.nodeId !== targetNodeId.value,
+)
+const checking = ref(false)
+const ready = ref(false)
+let request = 0
 
 /** 切换当前激活的菜单项 */
 function switchMenu(key: string) {
@@ -165,143 +170,137 @@ watch(
   { immediate: true },
 )
 
-watch(
-  () => store.dockerAvailable,
-  (available) => {
-    if (available) {
-      isInstallingDocker.value = false
-    }
-  },
-)
-
-// ─── 菜单切换数据加载协调 ───
-
-watch(
-  activeMenu,
-  (newMenu) => {
-    if (!store.dockerAvailable) {
-      store.isLoading = false
-      store.stopOverviewPolling()
-      store.stopHistoryPolling()
-      store.stopContainerStatsPolling()
-      return
-    }
-    let fetchAction: Promise<void> | undefined
-
-    switch (newMenu) {
-      case 'overview':
-        void store.refreshOverviewDataIfNeeded().then((state) => {
-          if (state === 'cached') void store.fetchOverviewHistoryAll()
-        })
-        store.startOverviewPolling()
-        store.startHistoryPolling()
-        store.stopContainerStatsPolling()
-        break
-      case 'containers':
-        void store.fetchContainers()
-        store.startContainerStatsPolling(() => activeMenu.value)
-        break
-      case 'projects':
-        store.stopContainerStatsPolling()
-        break
-      case 'images':
-        store.stopContainerStatsPolling()
-        break
-      case 'volumes':
-        store.stopContainerStatsPolling()
-        break
-      case 'networks':
-        store.stopContainerStatsPolling()
-        break
-      default:
-        store.stopContainerStatsPolling()
-        break
-    }
-
-    if (fetchAction) {
-      store.isLoading = true
-      fetchAction.then(() => {
-        store.isLoading = false
+/** 菜单切换和安装、启动、重试成功后共用同一套轮询规则。 */
+function activateMenu(initial = false) {
+  if (!ready.value || !store.dockerAvailable || wrongNode.value) return
+  if (activeMenu.value === 'overview') {
+    store.stopContainerStatsPolling()
+    if (!initial) {
+      void store.refreshOverviewDataIfNeeded().then((state) => {
+        if (state === 'cached' && activeMenu.value === 'overview' && ready.value)
+          void store.fetchOverviewHistoryAll()
       })
     }
-
-    store.isContainerCreateActive = false
-    store.containerStep = 'selectImage'
-    store.selectedImageId = null
-  },
-  { immediate: false },
-)
-
-watch(
-  activeMenu,
-  (menu) => {
-    if (menu !== 'overview') {
-      store.stopOverviewPolling()
-      store.stopHistoryPolling()
-    }
-  },
-  { immediate: true },
-)
-
-// ─── 节点切换重新初始化 ───
-
-watch(
-  targetNodeId,
-  async () => {
-    store.stopAllPolling()
-    store.isLoading = true
-    await store.initialLoad()
-    if (store.dockerAvailable && activeMenu.value === 'overview') {
-      store.startOverviewPolling()
-      store.startHistoryPolling()
-    }
-    if (store.dockerAvailable && activeMenu.value === 'containers') {
-      await store.fetchContainers()
+    store.startOverviewPolling()
+    store.startHistoryPolling()
+  } else {
+    store.stopOverviewPolling()
+    store.stopHistoryPolling()
+    if (activeMenu.value === 'containers') {
+      void store.fetchContainers()
       store.startContainerStatsPolling(() => activeMenu.value)
-    }
+    } else store.stopContainerStatsPolling()
+  }
+}
+
+/** 保留重新检测时的状态卡，避免旧节点请求在离开窗口后重启轮询。 */
+async function initialize() {
+  const ticket = ++request
+  store.stopAllPolling()
+  if (wrongNode.value) return
+  checking.value = true
+  try {
+    await store.initialLoad()
+    if (ticket !== request) return
+    ready.value = true
+    activateMenu(true)
+  } catch {
+    if (ticket !== request) return
+    store.dockerAvailable = false
+    store.dockerStatusCode = 'unknown'
+    ready.value = true
+  } finally {
+    if (ticket === request) checking.value = false
+  }
+}
+
+watch(activeMenu, () => {
+  store.isContainerCreateActive = false
+  store.containerStep = 'selectImage'
+  store.selectedImageId = null
+  activateMenu()
+})
+watch(
+  [targetNodeId, wrongNode],
+  () => {
+    ready.value = false
+    void initialize()
   },
   { immediate: true },
 )
-
-// ─── 清理 ───
 
 onUnmounted(() => {
+  request++
+  ready.value = false
   store.stopAllPolling()
+})
+/** 请求失败时保留上一次采样状态，避免把一次故障解释为两个错误。 */
+const overviewActive = computed(
+  () => ready.value && store.dockerAvailable && !wrongNode.value && activeMenu.value === 'overview',
+)
+const sampleWarning = computed(() => {
+  if (!overviewActive.value || store.overviewError || store.overviewCollectedAt == null)
+    return undefined
+  const usage = store.resourceUsage
+  if (!usage || usage.status === 'unavailable') return t('app.docker.overview.sampleUnavailable')
+  if (usage.status === 'stale') return t('app.docker.overview.sampleStale')
+  if (usage.status === 'partial')
+    return t('app.docker.overview.samplePartial', {
+      sampled: usage.sampledContainerCount,
+      running: usage.runningContainerCount,
+    })
+  return null
+})
+useErrorToast(sampleWarning, {
+  level: 'warning',
+  incident: () => JSON.stringify([targetNodeId.value, store.resourceUsage?.status]),
+  immediate: true,
+})
+useErrorToast(() => (overviewActive.value ? store.overviewError : undefined), {
+  incident: () => targetNodeId.value,
+  immediate: true,
+})
+useErrorToast(() => (overviewActive.value ? store.overviewHistoryError : undefined), {
+  incident: () =>
+    JSON.stringify([
+      targetNodeId.value,
+      store.overviewHistoryHours,
+      store.overviewSelectedContainerIds,
+    ]),
+  immediate: true,
 })
 </script>
 
 <template>
   <div class="docker-manager" data-page="docker-manager">
-    <div class="sidebar">
+    <VeyGlassSurface as="aside" class="sidebar" data-ui="docker-sidebar">
+      <strong>{{ t('app.docker.appName') }}</strong>
       <nav class="nav">
-        <div
+        <button
+          type="button"
+          :aria-current="activeMenu === item.key ? 'page' : undefined"
+          :data-ui="'docker-nav-' + item.key"
           v-for="item in menuItems"
           :key="item.key"
           :class="['nav-item', { 'nav-item-active': activeMenu === item.key }]"
           @click="switchMenu(item.key)"
         >
-          <VeyIcon class="nav-item-icon" :name="item.icon" :size="18" />
+          <VeyIcon v-if="item.icon" class="nav-item-icon" :name="item.icon" :size="16" decorative />
           <span class="nav-item-label">{{ item.label }}</span>
-        </div>
+        </button>
       </nav>
-    </div>
+    </VeyGlassSurface>
 
     <div class="content-area">
-      <!-- 加载中 -->
-      <div v-if="store.isLoading && activeMenu !== 'containers'" class="wip-placeholder">
-        <p>{{ t('app.docker.loading') }}</p>
-      </div>
-
-      <!-- Docker 不可用 -->
+      <VeyAlert v-if="wrongNode" type="error" :title="t('app.docker.nodeMismatch')" />
+      <DockerInitialLoading v-else-if="!ready" :loading="checking" />
       <DockerInstallConsole
         v-else-if="!store.dockerAvailable"
+        :checking="checking"
         :docker-status-code="store.dockerStatusCode"
-        :fetch-docker-availability="store.fetchDockerAvailability"
-        @installed="store.initialLoad"
+        @recheck="initialize"
         @install-state-change="(val) => (isInstallingDocker = val)"
       />
-
-      <!-- 动态子组件 (过渡期：props 来自 store，events 调 store actions) -->
       <component
         v-else
         :is="activeComponent"
@@ -331,192 +330,98 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* ─── 主布局 ─── */
 .docker-manager {
   display: flex;
   height: 100%;
-  overflow: hidden;
-  background-color: var(--vdl-bg-canvas);
-  font-family: var(--vdl-font-family);
-  color: var(--vdl-text-primary);
-}
-
-.sidebar {
-  width: 200px;
-  background-color: var(--vdl-bg-panel);
-  border-right: 1px solid var(--vdl-border-default);
-  display: flex;
-  flex-direction: column;
-  padding: var(--vdl-space-3) 0;
-  flex-shrink: 0;
-}
-
-.nav {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.nav-item {
-  height: 48px;
-  padding: 0 var(--vdl-space-5);
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-3);
-  color: var(--vdl-text-secondary);
-  cursor: pointer;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  font-size: var(--vdl-font-body-sm);
-  font-weight: 500;
-}
-
-.nav-item:hover {
-  background-color: var(--vdl-bg-hover);
-  color: var(--vdl-text-primary);
-}
-
-.nav-item-active {
-  background-color: var(--vdl-bg-active);
-  color: var(--vdl-primary);
-  border-left: 4px solid var(--vdl-primary);
-}
-
-.nav-item-active:hover {
-  background-color: var(--vdl-bg-active);
-  opacity: 0.9;
-}
-
-.nav-item-icon {
-  margin-right: var(--vdl-space-2);
-}
-
-.nav-item-label {
-  flex-grow: 1;
-}
-
-/* ─── 内容区 ─── */
-.content-area {
-  flex-grow: 1;
-  display: flex;
-  flex-direction: column;
-  padding: var(--vdl-space-4);
-  overflow-y: auto;
-  overflow-x: hidden;
   min-height: 0;
-}
-
-.wip-placeholder {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  flex-grow: 1;
-  color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-body);
-}
-
-/* ─── 弹窗通用 ─── */
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background-color: var(--vdl-bg-backdrop);
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  z-index: var(--vdl-z-index-modal);
-  backdrop-filter: blur(4px);
-}
-
-.modal {
-  background: var(--vdl-bg-panel);
-  border: 1px solid var(--vdl-border-strong);
-  border-radius: var(--vdl-radius-lg);
-  box-shadow: var(--vdl-shadow-window);
-  width: 500px;
-  max-width: 90%;
-  max-height: 80%;
-  display: flex;
-  flex-direction: column;
+  box-sizing: border-box;
   overflow: hidden;
-  animation: vl-modal-pop 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-.modal-header {
-  padding: var(--vdl-space-4) var(--vdl-space-5);
-  border-bottom: 1px solid var(--vdl-border-subtle);
-  background: var(--vdl-bg-muted);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.modal-header h3 {
-  margin: 0;
-  font-size: var(--vdl-font-subtitle);
+  gap: var(--vdl-space-3);
+  padding: var(--vdl-space-3);
+  container-type: inline-size;
   color: var(--vdl-text-primary);
-  font-weight: 600;
+  background: var(--vdl-bg-canvas);
 }
-
-.modal-close {
-  background: none;
-  border: none;
-  font-size: 20px;
-  cursor: pointer;
-  color: var(--vdl-text-muted);
-  transition: color 0.2s;
-}
-
-.modal-close:hover {
-  color: var(--vdl-text-primary);
-}
-
-.modal-body {
-  padding: var(--vdl-space-5);
-  overflow-y: auto;
-}
-
-.modal-footer {
-  padding: var(--vdl-space-3) var(--vdl-space-5);
-  border-top: 1px solid var(--vdl-border-subtle);
-  display: flex;
-  justify-content: flex-end;
-}
-
-/* ─── 网络详情 ─── */
-.detail-grid {
+.sidebar {
   display: flex;
   flex-direction: column;
-  gap: var(--vdl-space-3);
+  flex: 0 0 clamp(8rem, 20cqi, 13rem);
+  box-sizing: border-box;
+  padding: var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
+  border: 1px solid var(--vdl-border-subtle);
 }
-
-.detail-item {
+.sidebar strong {
+  padding: var(--vdl-space-2) var(--vdl-space-3);
+  font-size: var(--vdl-font-caption);
+  color: var(--vdl-text-muted);
+}
+.nav {
   display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
   flex-direction: column;
   gap: var(--vdl-space-1);
 }
-
-.detail-label {
+.nav-item {
+  display: flex;
+  position: relative;
+  align-items: center;
+  gap: var(--vdl-space-2);
+  padding: var(--vdl-space-2) var(--vdl-space-4);
+  border: 0;
+  border-radius: var(--vdl-radius-md);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  min-height: 2.5rem;
+  flex-shrink: 0;
+}
+.nav-item:last-child {
+  margin-top: auto;
+}
+.nav-item:hover {
+  background: var(--vdl-bg-hover);
+}
+.nav-item:focus-visible {
+  outline: 2px solid var(--vdl-primary);
+  outline-offset: -2px;
+}
+.nav-item-active,
+.nav-item-active:hover {
+  background: var(--vdl-bg-active);
+  color: var(--vdl-primary);
   font-weight: 600;
-  color: var(--vdl-text-secondary);
-  font-size: var(--vdl-font-caption);
 }
-
-.detail-value {
-  color: var(--vdl-text-primary);
-  word-break: break-all;
-  font-size: var(--vdl-font-body-sm);
+.nav-item-active::before {
+  content: '';
+  position: absolute;
+  left: var(--vdl-space-1);
+  top: 22%;
+  bottom: 22%;
+  width: 3px;
+  background: currentColor;
+  border-radius: var(--vdl-radius-sm);
 }
-
-@keyframes vl-modal-pop {
-  from {
-    transform: scale(0.95);
-    opacity: 0;
+.content-area {
+  position: relative;
+  container: docker-content / inline-size;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+@container (max-width:760px) {
+  .sidebar {
+    padding: var(--vdl-space-2);
   }
-  to {
-    transform: scale(1);
-    opacity: 1;
+  .nav-item {
+    padding-inline: var(--vdl-space-3);
   }
 }
 </style>

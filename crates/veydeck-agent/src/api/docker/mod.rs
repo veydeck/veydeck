@@ -172,6 +172,7 @@ pub fn docker_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/status", get(status))
         .route("/install", post(install::install))
+        .route("/service/start", post(install::start_service))
         .route(
             "/daemon/settings",
             get(daemon_settings::get_settings).put(daemon_settings::update_settings),

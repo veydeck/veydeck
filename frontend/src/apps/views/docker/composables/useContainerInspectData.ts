@@ -43,7 +43,6 @@ export const useContainerInspectData = ({
         return
       }
 
-      inspectDetail.value = null
       inspectError.value = t('app.docker.messages.inspectContainerFailed', {
         message: res.message || t('common.unknownError'),
       })

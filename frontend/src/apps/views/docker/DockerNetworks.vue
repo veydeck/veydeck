@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerListEmpty from './DockerListEmpty.vue'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
@@ -11,7 +17,6 @@ import {
   VeyEmpty,
   VeyFormItem,
   VeyInput,
-  VeyLoading,
   VeySelect,
   VeySwitch,
   VeyTable,
@@ -369,12 +374,19 @@ watch(
   () => void store.fetchNetworks(),
   { immediate: true },
 )
+useErrorToast(() => store.networkListError, {
+  title: () =>
+    store.networkListLoadedAt ? t('app.docker.networks.refreshFailed') : t('app.docker.readFailed'),
+})
+useErrorToast(() => (detailVisible.value ? store.networkDetailError : null), {
+  title: () => t('app.docker.networks.detail.refreshFailed'),
+})
 </script>
 
 <template>
   <div class="network-page" data-page="docker-networks">
     <template v-if="!createVisible">
-      <div class="network-toolbar" data-ui="toolbar">
+      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
         <div class="toolbar-filters" data-slot="filters">
           <label class="sr-only" for="docker-network-search">
             {{ t('app.docker.networks.filters.searchPlaceholder') }}
@@ -393,25 +405,22 @@ watch(
           <VeySelect v-model="driverFilter" class="filter-select" :options="driverOptions" />
         </div>
         <div class="toolbar-actions" data-slot="actions">
-          <VeyButton :loading="store.networkListLoading" @click="store.fetchNetworks">
-            {{ t('common.refresh') }}
-          </VeyButton>
+          <RefreshButton
+            :busy="store.networkListLoading"
+            @click="store.fetchNetworks"
+            data-ui="refresh-networks"
+          />
           <VeyButton type="primary" data-ui="network-create-button" @click="openCreate">
             {{ t('app.docker.networks.actions.create') }}
           </VeyButton>
         </div>
-      </div>
-
-      <VeyAlert
-        v-if="store.networkListError"
-        type="warning"
-        :title="t('app.docker.networks.refreshFailed')"
-        :description="store.networkListError"
-        show-icon
-        data-ui="network-list-error"
-      />
+      </VeyGlassSurface>
 
       <div class="network-table-shell" data-ui="table">
+        <DockerLoadFailure
+          v-if="store.networkListError && !store.networkListLoadedAt && !store.networks.length"
+          @retry="store.fetchNetworks()"
+        />
         <VeyTable v-if="filteredNetworks.length" :data="filteredNetworks" :columns="columns" border>
           <template #name="{ row }: { row: DockerNetworkSummary }">
             <button class="network-name" type="button" @click="openDetail(row)">
@@ -436,15 +445,18 @@ watch(
             />
           </template>
         </VeyTable>
-        <VeyEmpty
-          v-else-if="!store.networkListLoading"
+        <DockerListEmpty
+          v-else-if="
+            (!store.networkListLoading || !!store.networkListLoadedAt) &&
+            (!store.networkListError || !!store.networkListLoadedAt)
+          "
           :description="
             search || managementFilter || driverFilter
               ? t('app.docker.networks.filteredEmpty')
               : t('app.docker.networks.empty')
           "
         />
-        <VeyLoading :loading="store.networkListLoading && !store.networks.length" cover />
+        <DockerInitialLoading :loading="store.networkListLoading && !store.networkListLoadedAt" />
       </div>
     </template>
 
@@ -585,9 +597,10 @@ watch(
       <template #footer>
         <VeyButton
           type="primary"
-          :loading="store.networkCreateLoading"
+          :aria-busy="store.networkCreateLoading"
           data-ui="network-create-submit"
           @click="submitCreate"
+          :disabled="store.networkCreateLoading"
         >
           {{ t('app.docker.networks.actions.submit') }}
         </VeyButton>
@@ -609,12 +622,9 @@ watch(
           :description="systemProtectionReason()"
           show-icon
         />
-        <VeyAlert
-          v-if="store.networkDetailError"
-          type="warning"
-          :title="t('app.docker.networks.detail.refreshFailed')"
-          :description="store.networkDetailError"
-          show-icon
+        <DockerLoadFailure
+          v-if="store.networkDetailError && !currentDetail && selectedSummary"
+          @retry="selectedSummary && store.fetchNetworkDetail(selectedSummary.id)"
         />
         <VeyDescriptions v-if="currentSummary" :items="detailItems" :column="2" border />
 
@@ -667,8 +677,8 @@ watch(
             />
             <VeyButton
               type="primary"
-              :disabled="!selectedContainerToConnect"
-              :loading="store.networkConnectLoading"
+              :disabled="store.networkConnectLoading || !selectedContainerToConnect"
+              :aria-busy="store.networkConnectLoading"
               @click="connectContainer"
             >
               {{ t('app.docker.networks.detail.connectAction') }}
@@ -679,12 +689,13 @@ watch(
             :description="t('app.docker.networks.detail.noConnectableContainers')"
           />
         </div>
-        <VeyLoading :loading="store.networkDetailLoading && !currentDetail" cover />
+        <DockerInitialLoading :loading="store.networkDetailLoading && !currentDetail" />
       </div>
     </VeyDrawer>
   </div>
 </template>
 
+<style scoped src="./docker-list-toolbar.css"></style>
 <style scoped>
 .network-page {
   height: 100%;
@@ -692,31 +703,12 @@ watch(
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-3);
-  padding-top: var(--vdl-space-3);
 }
-.network-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vdl-space-4);
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-panel);
-}
-.toolbar-filters,
-.toolbar-actions,
 .switch-row,
 .connect-row {
   display: flex;
   align-items: center;
   gap: var(--vdl-space-2);
-}
-.search-input {
-  width: 240px;
-}
-.filter-select {
-  width: 150px;
 }
 .network-table-shell {
   position: relative;
@@ -798,23 +790,7 @@ watch(
   white-space: nowrap;
   border: 0;
 }
-@media (max-width: 980px) {
-  .network-toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .toolbar-filters,
-  .toolbar-actions {
-    flex-wrap: wrap;
-  }
-}
-@media (max-width: 680px) {
-  .search-input,
-  .filter-select {
-    width: 100%;
-  }
-  .toolbar-filters,
-  .toolbar-actions,
+@container docker-content (max-width: 680px) {
   .connect-row {
     align-items: stretch;
     flex-direction: column;

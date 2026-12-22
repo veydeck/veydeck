@@ -114,7 +114,8 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
     if (streamEnded.value) return t('app.docker.containers.logsPanel.streamEnded')
     if (wsStore.connecting) return t('app.docker.containers.logsPanel.connecting')
     if (wsStore.connected) return t('app.docker.containers.logsPanel.connected')
-    return wsStore.lastError || t('app.docker.containers.logsPanel.disconnected')
+    // 共享连接的错误由 WebSocket Store 统一提示。
+    return t('app.docker.containers.logsPanel.disconnected')
   })
 
   // --------------- 滚动控制 ---------------
@@ -177,7 +178,7 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
   watch(
     () => wsStore.lastMessage,
     (message) => {
-      if (!active.value) return
+      if (!active.value || !realtimeSubscribed.value) return
       if (!message || !containerId.value) return
       if (message.kind === 'heartbeat') return
       if (message.payload?.container_id !== containerId.value) return
@@ -230,7 +231,11 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
         return
       }
       if (res.success && res.data) {
-        setLines(res.data, false)
+        // 读取期间用户可能已经向上滚动，按响应到达时的位置判断是否跟随。
+        const el = autoScrollEl.value
+        const follow =
+          !logLines.value.length || !el || el.scrollHeight - el.scrollTop <= el.clientHeight + 20
+        setLines(res.data, follow && active.value && logMode.value === 'latest')
       } else {
         logError.value = t('app.docker.containers.logsPanel.latestFailed', {
           message: res.message || t('common.unknownError'),
@@ -238,9 +243,6 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
       }
     } finally {
       if (currentRequest === requestVersion) isLoading.value = false
-      if (active.value && logMode.value === 'latest' && logLines.value.length > 0) {
-        await scrollToBottom()
-      }
     }
   }
 
@@ -268,10 +270,10 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
    * 停止实时日志模式：发送 WS 取消订阅。
    * @param id - 可选的容器 ID，默认取当前 containerId。
    */
-  const stopRealtime = (id?: string | null) => {
+  const stopRealtime = (id?: string | null, node = resolvedNodeId.value) => {
     const target = id ?? containerId.value
-    if (target) {
-      wsStore.unsubscribeFromContainerLogs(target, resolvedNodeId.value)
+    if (target && realtimeSubscribed.value) {
+      wsStore.unsubscribeFromContainerLogs(target, node)
     }
     realtimeSubscribed.value = false
   }
@@ -293,6 +295,8 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
    */
   const switchMode = (mode: LogMode) => {
     if (logMode.value === mode) return
+    requestVersion++
+    isLoading.value = false
     logMode.value = mode
     if (!active.value) return
     if (mode === 'realtime') {
@@ -307,10 +311,10 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
 
   /** 当 containerId 变化时，清理旧订阅并按当前模式重新加载 */
   watch(
-    containerId,
-    (next, prev) => {
+    [containerId, resolvedNodeId],
+    ([next], [prev, previousNode]) => {
       if (prev) {
-        stopRealtime(prev)
+        stopRealtime(prev, previousNode)
       }
       streamEnded.value = false
       logLines.value = []
@@ -318,6 +322,7 @@ export function useContainerLogs(options: UseContainerLogsOptions) {
       isPaused.value = false
       pausedLines.value = []
       requestVersion += 1
+      isLoading.value = false
       if (!next) return
       if (!active.value) return
       if (logMode.value === 'realtime') {

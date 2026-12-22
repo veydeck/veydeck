@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { VeyButton, VeySelect } from '@/components/ui'
+import { VeyButton, VeySelect, VeyGlassSurface } from '@/components/ui'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useToastStore } from '@/stores/toast'
 import { buildTerminalTheme, useThemeStore } from '@/stores/theme'
@@ -51,6 +51,11 @@ const shellOptions = [
   { label: 'sh', value: 'sh' },
 ]
 
+// 终端使用独立连接，底层连接失败与终端进程输出分开处理。
+watch(lastError, (error) => {
+  if (error && props.active !== false) toastStore.error(t('websocket.connectionError'))
+})
+
 const statusHint = computed(() => {
   if (!props.containerId) return t('app.docker.containers.terminalPanel.selectContainerFirst')
   if (connecting.value) return t('app.docker.containers.terminalPanel.connecting')
@@ -59,7 +64,6 @@ const statusHint = computed(() => {
       shell: actualShell.value || 'bash',
     })
   }
-  if (lastError.value) return lastError.value
   return t('app.docker.containers.terminalPanel.disconnected')
 })
 
@@ -238,7 +242,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="container-terminal-panel">
-    <div class="terminal-toolbar">
+    <VeyGlassSurface profile="control" class="terminal-toolbar" data-ui="terminal-toolbar">
       <div class="terminal-actions">
         <span
           class="terminal-status-dot"
@@ -265,7 +269,7 @@ onBeforeUnmount(() => {
           {{ t('app.docker.containers.terminalPanel.disconnect') }}
         </VeyButton>
       </div>
-    </div>
+    </VeyGlassSurface>
     <div
       class="terminal-host-container"
       :class="{ 'is-inactive': !isConnected }"
@@ -293,6 +297,8 @@ onBeforeUnmount(() => {
 }
 
 .terminal-toolbar {
+  padding: var(--vdl-space-2);
+  border-radius: var(--vdl-radius-md);
   display: flex;
   justify-content: flex-end;
   align-items: center;

@@ -47,6 +47,65 @@ impl OsRelease {
     }
 }
 
+/// 仅允许启动已安装且停止的 Docker，不接受外部命令或服务名。
+pub async fn start_service(
+    State(state): State<Arc<crate::state::AppState>>,
+    context: DockerOperationContext,
+) -> ApiResult<Response> {
+    use veydeck_contracts::types::DockerServiceStatus;
+    let result: ApiResult<()> = async {
+        match state.docker_status().await {
+            DockerServiceStatus::Available => return Ok(()),
+            DockerServiceStatus::NotRunning => {}
+            _ => {
+                return Err(ApiError::BadRequest(
+                    "Docker is not in a stopped state".into(),
+                ));
+            }
+        }
+        let output = Command::new("/usr/bin/timeout")
+            .args(["25s", "/usr/bin/systemctl", "start", "docker.service"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        if !output.status.success() {
+            return Err(ApiError::Internal(format!(
+                "Docker service start failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        if !state.docker_available().await {
+            return Err(ApiError::Internal("Docker service is not ready".into()));
+        }
+        Ok(())
+    }
+    .await;
+    let target = Some(("dockerEngine", "docker"));
+    let action = "docker_engine_start";
+    match result {
+        Ok(()) => {
+            context
+                .record_success(&state.metadata_db, action, target, json!({}), false)
+                .await;
+            Ok(ApiResponse::success_with_raw("Docker service started", true).into_response())
+        }
+        Err(error) => {
+            context
+                .record_failure(
+                    &state.metadata_db,
+                    action,
+                    target,
+                    json!({}),
+                    error.to_string(),
+                )
+                .await;
+            Err(error)
+        }
+    }
+}
+
 /// 使用 Docker 官方 apt repository 安装 Docker Engine。
 ///
 /// 此接口不接受前端传入的 shell 脚本；agent 端只执行内置安装流程。

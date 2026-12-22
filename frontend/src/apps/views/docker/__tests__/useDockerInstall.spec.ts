@@ -1,9 +1,11 @@
+import { createPinia } from 'pinia'
 import { defineComponent } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import zh from '@/locales/zh'
 import en from '@/locales/en'
+import DockerInstallConsole from '../DockerInstallConsole.vue'
 import { useDockerInstall } from '../composables/useDockerInstall'
 
 const mocks = vi.hoisted(() => ({
@@ -37,7 +39,11 @@ function setup(locale = 'zh') {
         return () => null
       },
     }),
-    { global: { plugins: [createI18n({ legacy: false, locale, messages: { zh, en } })] } },
+    {
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale, messages: { zh, en } })],
+      },
+    },
   )
   return { install, availability, wrapper }
 }
@@ -53,6 +59,48 @@ describe('Docker 安装流程', () => {
   afterEach(() => {
     vi.clearAllTimers()
     vi.useRealTimers()
+  })
+
+  it.each(['notInstalled', 'notRunning', 'unknown', 'permissionDenied'])(
+    '仅为对应状态展示安装或启动操作：%s',
+    async (dockerStatusCode) => {
+      const wrapper = mount(DockerInstallConsole, {
+        props: { dockerStatusCode, checking: false },
+        global: {
+          plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh } })],
+        },
+      })
+      expect(wrapper.find('[data-ui=docker-install]').exists()).toBe(
+        dockerStatusCode === 'notInstalled',
+      )
+      expect(wrapper.find('[data-ui=docker-start]').exists()).toBe(
+        dockerStatusCode === 'notRunning',
+      )
+      await wrapper.get('[data-ui=docker-recheck]').trigger('click')
+      expect(wrapper.emitted('recheck')).toHaveLength(1)
+      wrapper.unmount()
+    },
+  )
+
+  it('长时间等待安装时只更新耗时，不生成模拟步骤', async () => {
+    let finish!: (response: ReturnType<typeof execution>) => void
+    mocks.installDocker.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    const { install, wrapper } = setup()
+    const task = install.startInstallDocker()
+    await vi.advanceTimersByTimeAsync(1000)
+    const initial = [...install.installLogs.value]
+    await vi.advanceTimersByTimeAsync(80000)
+    expect(install.installLogs.value).toEqual(initial)
+    expect(install.elapsed.value).toBe(81)
+    finish(execution(1))
+    await task
+    expect(vi.getTimerCount()).toBe(0)
+    wrapper.unmount()
   })
 
   it.each(['zh', 'en'])('%s 成功日志使用有效的 Docker 翻译', async (locale) => {

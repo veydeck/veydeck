@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerListEmpty from './DockerListEmpty.vue'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 /**
  * @file DockerImageList.vue
  * @description 当前节点 Docker 镜像列表，提供独立加载、刷新和安全删除状态。
@@ -11,15 +17,7 @@ import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useToastStore } from '@/stores/toast'
 import { formatImageTags, formatBytes, formatDockerImageBytes } from '@/utils/docker-format'
-import {
-  VeyAlert,
-  VeyButton,
-  VeyEmpty,
-  VeyInput,
-  VeyLoading,
-  VeyTable,
-  VeyTag,
-} from '@/components/ui'
+import { VeyAlert, VeyButton, VeyInput, VeyTable, VeyTag } from '@/components/ui'
 import DockerContentWorkspace from './DockerContentWorkspace.vue'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 import type { DockerImageSummary } from '@/api/interface/docker'
@@ -200,7 +198,7 @@ async function startImageImport() {
     })
     if (controller.signal.aborted) return
     if (!response.success) {
-      importError.value = response.message || t('app.docker.images.archiveImport.failed')
+      toastStore.error(response.message || t('app.docker.images.archiveImport.failed'))
       return
     }
     if (nodeStore.currentNodeId !== targetNodeId) return
@@ -211,7 +209,7 @@ async function startImageImport() {
     await Promise.allSettled([store.fetchImagesList(), store.fetchOverviewData()])
   } catch {
     if (controller.signal.aborted) return
-    importError.value = t('app.docker.images.archiveImport.failed')
+    toastStore.error(t('app.docker.images.archiveImport.failed'))
   } finally {
     if (importAbortController === controller) {
       importAbortController = null
@@ -243,12 +241,16 @@ onMounted(() => {
 onBeforeUnmount(() => {
   importAbortController?.abort()
 })
+useErrorToast(() => store.imageListError, {
+  title: () =>
+    store.imageListLoadedAt ? t('app.docker.images.refreshFailed') : t('app.docker.readFailed'),
+})
 </script>
 
 <template>
   <div class="image-list-page" data-page="docker-image-list">
     <template v-if="viewMode === 'list'">
-      <div class="image-toolbar" data-ui="toolbar">
+      <VeyGlassSurface profile="control" class="image-toolbar" data-ui="toolbar">
         <VeyInput
           id="docker-local-image-search"
           v-model="searchQuery"
@@ -259,6 +261,12 @@ onBeforeUnmount(() => {
           data-ui="image-search-input"
         />
         <div class="image-toolbar-actions" data-slot="actions">
+          <RefreshButton
+            size="small"
+            :busy="store.imageListLoading"
+            data-ui="image-refresh-button"
+            @click="store.fetchImagesList"
+          />
           <VeyButton
             type="primary"
             size="small"
@@ -267,27 +275,14 @@ onBeforeUnmount(() => {
           >
             {{ t('app.docker.images.archiveImport.action') }}
           </VeyButton>
-          <VeyButton
-            size="small"
-            :loading="store.imageListLoading"
-            data-ui="image-refresh-button"
-            @click="store.fetchImagesList"
-          >
-            {{ t('common.refresh') }}
-          </VeyButton>
         </div>
-      </div>
-
-      <VeyAlert
-        v-if="store.imageListError"
-        type="warning"
-        :title="t('app.docker.images.refreshFailed')"
-        :description="store.imageListError"
-        show-icon
-        data-ui="image-list-error"
-      />
+      </VeyGlassSurface>
 
       <div class="image-table-shell" data-ui="table">
+        <DockerLoadFailure
+          v-if="store.imageListError && !store.imageListLoadedAt && !store.imagesList.length"
+          @retry="store.fetchImagesList()"
+        />
         <VeyTable v-if="filteredImages.length" :data="filteredImages" :columns="columns" border>
           <template #tags="{ row }: { row: DockerImageSummary }">
             <div class="resource-name-cell">
@@ -313,7 +308,7 @@ onBeforeUnmount(() => {
             <VeyButton
               type="danger"
               size="small"
-              :loading="store.imageDeleteLoadingId === row.id"
+              :aria-busy="store.imageDeleteLoadingId === row.id"
               :disabled="row.containerCount > 0 || Boolean(store.imageDeleteLoadingId)"
               :title="
                 row.containerCount > 0
@@ -327,13 +322,16 @@ onBeforeUnmount(() => {
             </VeyButton>
           </template>
         </VeyTable>
-        <VeyEmpty
-          v-else-if="!store.imageListLoading"
+        <DockerListEmpty
+          v-else-if="
+            (!store.imageListLoading || !!store.imageListLoadedAt) &&
+            (!store.imageListError || !!store.imageListLoadedAt)
+          "
           :description="
             searchQuery ? t('app.docker.images.filteredEmpty') : t('app.docker.images.emptyLocal')
           "
         />
-        <VeyLoading :loading="store.imageListLoading && !store.imagesList.length" cover />
+        <DockerInitialLoading :loading="store.imageListLoading && !store.imageListLoadedAt" />
       </div>
     </template>
 
@@ -425,7 +423,7 @@ onBeforeUnmount(() => {
       <template #footer>
         <VeyButton
           type="primary"
-          :loading="importInProgress"
+          :aria-busy="importInProgress"
           :disabled="!importFile || importInProgress"
           data-ui="image-import-submit"
           @click="startImageImport"
@@ -447,13 +445,17 @@ onBeforeUnmount(() => {
 }
 
 .image-toolbar {
+  flex-wrap: wrap;
+  padding: var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
   display: flex;
   align-items: center;
   gap: var(--vdl-space-3);
 }
 
 .search-input {
-  width: min(320px, 100%);
+  flex: 1 1 11rem;
+  min-width: 0;
 }
 
 .image-toolbar-actions {
@@ -573,21 +575,7 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 640px) {
-  .image-toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .search-input {
-    width: 100%;
-  }
-
-  .image-toolbar-actions {
-    align-self: flex-end;
-    margin-left: 0;
-  }
-
+@container docker-content (max-width: 640px) {
   .image-import-file-row {
     align-items: stretch;
     flex-wrap: wrap;

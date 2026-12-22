@@ -3,7 +3,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VeyButton, VeyEmpty, VeyGlassSurface, VeyTag } from '@/components/ui'
-import SuiteRefreshButton from './SuiteRefreshButton.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { useToastStore } from '@/stores/toast'
@@ -232,7 +232,7 @@ function browse(path: string) {
           @click="retainedOnly = !retainedOnly"
           >{{ t('app.suiteCenter.retained') }}</VeyButton
         >
-        <SuiteRefreshButton
+        <RefreshButton
           :busy="request === 'refresh'"
           :disabled="offline || busy"
           data-ui="suite-storage-refresh"

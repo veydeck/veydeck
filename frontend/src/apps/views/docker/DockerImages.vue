@@ -1,11 +1,15 @@
 <script setup lang="ts">
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
 /**
  * @file DockerImages.vue
  * @description Docker 镜像模块外壳，通过 Tab 切换本地镜像、仓库获取和批量分发。
  */
 
-import { ref, computed, defineAsyncComponent } from 'vue'
+import { watch, onBeforeUnmount, ref, computed, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { useErrorToast } from '@/composables/useErrorToast'
 import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useToastStore } from '@/stores/toast'
@@ -17,7 +21,6 @@ import {
   VeyDialog,
   VeyFormItem,
   VeyInput,
-  VeyLoading,
   VeySwitch,
   VeyTabs,
 } from '@/components/ui'
@@ -31,6 +34,21 @@ const settingsVisible = ref(false)
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
 const settingsError = ref('')
+const settingsLoadError = ref('')
+let settingsRequest = 0
+useErrorToast(() => settingsLoadError.value)
+watch(
+  () => nodeStore.currentNodeId,
+  () => {
+    settingsRequest++
+    settingsVisible.value = false
+    settingsSaving.value = false
+    settingsLoading.value = false
+  },
+)
+onBeforeUnmount(() => {
+  settingsRequest++
+})
 const registryMirrorsText = ref('')
 const proxy = ref('')
 const proxyEnabled = ref(false)
@@ -54,23 +72,27 @@ const DockerImageDistribute = defineAsyncComponent(() => import('./DockerImageDi
 
 /** 打开并读取当前节点的 Docker daemon 设置。 */
 async function openSettings() {
+  const request = ++settingsRequest
+  settingsLoadError.value = ''
   settingsVisible.value = true
   settingsLoading.value = true
   settingsError.value = ''
   settingsTab.value = 'registry'
   try {
     const response = await dockerApi.forNode(nodeStore.currentNodeId).fetchDaemonSettings()
+    if (request !== settingsRequest) return
     if (response.success && response.data) {
       registryMirrorsText.value = response.data.registryMirrors.join('\n')
       proxy.value = response.data.proxy
       proxyEnabled.value = response.data.proxyEnabled === true
     } else {
-      settingsError.value = response.message || t('app.docker.images.settings.loadFailed')
+      settingsLoadError.value = response.message || t('app.docker.images.settings.loadFailed')
     }
   } catch {
-    settingsError.value = t('app.docker.images.settings.loadFailed')
+    if (request === settingsRequest)
+      settingsLoadError.value = t('app.docker.images.settings.loadFailed')
   } finally {
-    settingsLoading.value = false
+    if (request === settingsRequest) settingsLoading.value = false
   }
 }
 
@@ -89,6 +111,7 @@ async function saveSettings() {
     return
   }
 
+  const request = ++settingsRequest
   settingsSaving.value = true
   try {
     const registryMirrors = Array.from(
@@ -104,16 +127,17 @@ async function saveSettings() {
       proxy: normalizedProxy,
       proxyEnabled: proxyEnabled.value,
     })
+    if (request !== settingsRequest) return
     if (response.success) {
       settingsVisible.value = false
       toastStore.success(t('app.docker.images.settings.saveSuccess'))
     } else {
-      settingsError.value = response.message || t('app.docker.images.settings.saveFailed')
+      toastStore.error(response.message || t('app.docker.images.settings.saveFailed'))
     }
   } catch {
-    settingsError.value = t('app.docker.images.settings.saveFailed')
+    if (request === settingsRequest) toastStore.error(t('app.docker.images.settings.saveFailed'))
   } finally {
-    settingsSaving.value = false
+    if (request === settingsRequest) settingsSaving.value = false
   }
 }
 
@@ -136,6 +160,7 @@ function isValidProxyUrl(value: string): boolean {
 
 function closeSettings() {
   if (settingsSaving.value) return
+  settingsRequest++
   settingsVisible.value = false
 }
 </script>
@@ -143,17 +168,18 @@ function closeSettings() {
 <template>
   <div class="docker-images" data-page="docker-images">
     <div class="docker-card">
-      <div class="images-toolbar" data-ui="images-toolbar">
+      <VeyGlassSurface profile="control" class="images-toolbar" data-ui="images-toolbar">
         <VeyTabs v-model="activeTab" class="images-tabs" :tabs="tabOptions" data-ui="images-tabs" />
         <VeyButton
           class="settings-button"
           :aria-label="t('app.docker.images.settings.action')"
+          :title="t('app.docker.images.settings.action')"
           data-ui="daemon-settings-button"
           @click="openSettings"
         >
           <VeyIcon name="settings" :size="16" />
         </VeyButton>
-      </div>
+      </VeyGlassSurface>
 
       <div class="card-scroll-wrapper">
         <DockerImageList v-if="activeTab === 'local'" />
@@ -183,8 +209,9 @@ function closeSettings() {
           :description="settingsError"
           data-ui="daemon-settings-error"
         />
-        <VeyLoading :loading="settingsLoading" cover />
-        <div class="settings-form" data-ui="daemon-settings-form">
+        <DockerInitialLoading :loading="settingsLoading" />
+        <DockerLoadFailure v-if="settingsLoadError" @retry="openSettings()" />
+        <div v-else-if="!settingsLoading" class="settings-form" data-ui="daemon-settings-form">
           <VeyTabs
             v-model="settingsTab"
             :tabs="settingsTabOptions"
@@ -233,8 +260,8 @@ function closeSettings() {
         </VeyButton>
         <VeyButton
           type="primary"
-          :loading="settingsSaving"
-          :disabled="settingsLoading"
+          :aria-busy="settingsSaving"
+          :disabled="settingsSaving || settingsLoading || !!settingsLoadError"
           data-ui="daemon-settings-save"
           @click="saveSettings"
         >
@@ -257,18 +284,15 @@ function closeSettings() {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  margin-top: var(--vdl-space-3);
-  background-color: var(--vdl-bg-panel);
-  padding: var(--vdl-space-5);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-lg);
   box-sizing: border-box;
   flex-grow: 1;
 }
 
 .images-toolbar {
+  padding: var(--vdl-space-2) var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--vdl-space-3);
   margin-bottom: var(--vdl-space-2);

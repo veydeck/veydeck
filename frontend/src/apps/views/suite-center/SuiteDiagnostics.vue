@@ -3,7 +3,7 @@
 import { computed, ref, defineAsyncComponent, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VeyButton, VeyTag } from '@/components/ui'
-import SuiteRefreshButton from './SuiteRefreshButton.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import type { SuiteContainer, SuiteHealth, SuiteInstanceSummary } from '@/api/interface/suites'
 const DockerContainerLogsPanel = defineAsyncComponent(
@@ -131,7 +131,7 @@ function openProject() {
           t('app.suiteCenter.healthUpdated', { time: updatedTime })
         }}</template>
       </span>
-      <SuiteRefreshButton
+      <RefreshButton
         size="small"
         :busy="!!loading"
         :disabled="offline"

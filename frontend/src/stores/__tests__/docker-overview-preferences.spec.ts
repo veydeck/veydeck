@@ -114,6 +114,23 @@ describe('Docker 资源趋势选择偏好', () => {
     wrappers.splice(0).forEach((wrapper) => wrapper.unmount())
   })
 
+  it('忽略先前初始化的迟到响应，不覆盖当前节点的可用状态', async () => {
+    const store = mountStore()
+    let finish!: (result: Awaited<ReturnType<typeof dockerMocks.fetchStatus>>) => void
+    dockerMocks.fetchStatus.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    const pending = store.initialLoad()
+    await store.initialLoad()
+    finish({ success: true, data: { dockerAvailable: false, dockerStatus: 'notInstalled' } })
+    await pending
+    expect(store.dockerAvailable).toBe(true)
+    expect(store.overviewCollectedAt).toBe(1)
+  })
+
   it('保存七个容器后重建 Store 可恢复，并继续限制第八个', async () => {
     const selectedIds = dockerMocks.state.trendContainers.slice(1, 8).map((item) => item.id)
     const first = mountStore()

@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
 /**
  * @file DockerImageDistribute.vue
  * @description 从主控镜像库向多个在线节点创建并跟踪批量分发任务。
@@ -14,13 +18,11 @@ import type {
 } from '@/api/interface/docker'
 import { useDockerStore } from '@/stores/docker'
 import {
-  VeyAlert,
   VeyButton,
   VeyCheckbox,
   VeyDialog,
   VeyEmpty,
   VeyInput,
-  VeyLoading,
   VeySelect,
   VeyTable,
   VeyTag,
@@ -280,11 +282,21 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   store.leaveImageDistributionView()
 })
+useErrorToast(() => nodesError.value)
+useErrorToast(() => store.controllerImageError, {
+  title: () => t('app.docker.images.distribute.selectLocal.loadFailed'),
+})
+useErrorToast(() => store.imageDistributionError, {
+  title: () => t('app.docker.images.distribute.progress.refreshFailed'),
+  level: 'warning',
+  incident: () => store.imageDistributionTask?.taskId || 'recent',
+})
+useErrorToast(() => store.imageDistributionActionError)
 </script>
 
 <template>
   <div class="distribution-page" data-page="docker-image-distribution">
-    <div class="distribution-toolbar" data-ui="toolbar">
+    <VeyGlassSurface profile="control" class="distribution-toolbar" data-ui="toolbar">
       <div class="toolbar-field image-field">
         <span class="field-label">{{ t('app.docker.images.distribute.selectLocal.title') }}</span>
         <VeySelect
@@ -307,29 +319,24 @@ onBeforeUnmount(() => {
       </div>
       <VeyButton
         type="primary"
-        :loading="store.imageDistributionStarting"
-        :disabled="!selectedImageRef || !selectedNodeIds.length || taskActive"
+        :aria-busy="store.imageDistributionStarting"
+        :disabled="
+          store.imageDistributionStarting ||
+          !selectedImageRef ||
+          !selectedNodeIds.length ||
+          taskActive
+        "
         class="start-button"
         data-ui="distribution-start-button"
         @click="startDistribution"
       >
         {{ t('app.docker.images.distribute.actions.submit') }}
       </VeyButton>
-    </div>
+    </VeyGlassSurface>
 
-    <VeyAlert
-      v-if="store.controllerImageError"
-      type="warning"
-      :title="t('app.docker.images.distribute.selectLocal.loadFailed')"
-      :description="store.controllerImageError"
-      show-icon
-    />
-    <VeyAlert
-      v-if="store.imageDistributionError"
-      type="warning"
-      :title="t('app.docker.images.distribute.progress.refreshFailed')"
-      :description="store.imageDistributionError"
-      show-icon
+    <DockerLoadFailure
+      v-if="store.controllerImageError && !store.controllerImages.length"
+      @retry="store.fetchControllerImages()"
     />
 
     <div class="distribution-content" data-slot="content">
@@ -343,8 +350,9 @@ onBeforeUnmount(() => {
               v-if="taskActive"
               type="danger"
               size="small"
-              :loading="store.imageDistributionCanceling"
+              :aria-busy="store.imageDistributionCanceling"
               @click="store.cancelImageDistribution"
+              :disabled="store.imageDistributionCanceling"
             >
               {{ t('app.docker.images.distribute.actions.cancel') }}
             </VeyButton>
@@ -386,11 +394,17 @@ onBeforeUnmount(() => {
           </template>
         </VeyTable>
       </div>
+      <DockerLoadFailure
+        v-else-if="store.imageDistributionError"
+        @retry="store.fetchRecentImageDistributionTask()"
+      />
       <VeyEmpty
         v-else-if="!store.imageDistributionLoading"
         :description="t('app.docker.images.distribute.progress.empty')"
       />
-      <VeyLoading :loading="store.imageDistributionLoading && !store.imageDistributionTask" cover />
+      <DockerInitialLoading
+        :loading="store.imageDistributionLoading && !store.imageDistributionTask"
+      />
     </div>
 
     <VeyDialog
@@ -406,14 +420,8 @@ onBeforeUnmount(() => {
           :placeholder="t('app.docker.images.distribute.nodes.searchPlaceholder')"
           clearable
         />
-        <VeyAlert
-          v-if="nodesError"
-          type="error"
-          :description="nodesError"
-          show-icon
-          data-ui="distribution-node-error"
-        />
-        <div class="node-table-shell">
+        <DockerLoadFailure v-if="nodesError && !nodes.length" @retry="fetchNodes()" />
+        <div v-else class="node-table-shell">
           <VeyTable :data="filteredNodes" :columns="nodeColumns" border>
             <template #selectionHeader>
               <VeyCheckbox
@@ -445,7 +453,7 @@ onBeforeUnmount(() => {
               <VeyEmpty :description="t('app.docker.images.distribute.nodes.empty')" />
             </template>
           </VeyTable>
-          <VeyLoading :loading="nodesLoading && !nodes.length" cover />
+          <DockerInitialLoading :loading="nodesLoading && !nodes.length" />
         </div>
       </div>
       <template #footer>
@@ -472,6 +480,7 @@ onBeforeUnmount(() => {
 }
 
 .distribution-toolbar {
+  border-radius: var(--vdl-radius-lg);
   display: grid;
   grid-template-columns: minmax(180px, 1fr) auto;
   align-items: end;
@@ -607,7 +616,7 @@ onBeforeUnmount(() => {
   overflow: auto;
 }
 
-@media (max-width: 760px) {
+@container docker-content (max-width: 760px) {
   .distribution-toolbar {
     grid-template-columns: 1fr;
     align-items: stretch;

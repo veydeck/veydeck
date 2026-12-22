@@ -1,0 +1,54 @@
+/* 筛选区按搜索框和下拉框的实际占宽让位，操作组放不下时整组靠右换行。 */
+.list-toolbar,
+.toolbar-filters,
+.toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--vdl-space-2);
+}
+.list-toolbar {
+  flex-shrink: 0;
+  gap: var(--vdl-space-3);
+  padding: var(--vdl-space-3) var(--vdl-space-4);
+  border: 1px solid var(--vdl-border-subtle);
+  border-radius: var(--vdl-radius-lg);
+}
+.toolbar-filters {
+  flex: 1 1 30rem;
+  min-width: 0;
+  container-type: inline-size;
+}
+.toolbar-filters.single-filter {
+  flex-basis: 20rem;
+}
+.toolbar-filters .search-input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.toolbar-filters .filter-select {
+  flex: 0 0 9rem;
+  width: 9rem;
+}
+.toolbar-actions {
+  margin-left: auto;
+  justify-content: flex-end;
+  max-width: 100%;
+}
+
+/* 搜索框单独占一行后，两个筛选项均分下一行。 */
+@container (max-width: 29rem) {
+  .toolbar-filters:not(.single-filter) .search-input {
+    flex-basis: 100%;
+  }
+  .toolbar-filters:not(.single-filter) .filter-select {
+    flex: 1 1 8rem;
+    min-width: 0;
+  }
+}
+@container (max-width: 19rem) {
+  .single-filter .search-input,
+  .single-filter .filter-select {
+    flex-basis: 100%;
+  }
+}

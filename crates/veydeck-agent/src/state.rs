@@ -87,11 +87,20 @@ impl AppState {
             Ok(client) => match client.negotiate_version().await {
                 Ok(client) => match client.info().await {
                     Ok(_) => (Some(Arc::new(client)), DockerServiceStatus::Available),
-                    Err(err) => (None, map_docker_error(&err.to_string())),
+                    Err(err) => (
+                        None,
+                        classify_docker_error(socket_path, &err.to_string()).await,
+                    ),
                 },
-                Err(err) => (None, map_docker_error(&err.to_string())),
+                Err(err) => (
+                    None,
+                    classify_docker_error(socket_path, &err.to_string()).await,
+                ),
             },
-            Err(err) => (None, map_docker_error(&err.to_string())),
+            Err(err) => (
+                None,
+                classify_docker_error(socket_path, &err.to_string()).await,
+            ),
         }
     }
 
@@ -133,6 +142,30 @@ impl AppState {
     }
 }
 
+/// Docker 停止后可能留下套接字，HTTP 客户端的通用错误会隐藏系统错误码。
+async fn classify_docker_error(path: &Path, message: &str) -> DockerServiceStatus {
+    let status = map_docker_error(message);
+    if status != DockerServiceStatus::Unknown {
+        return status;
+    }
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::net::UnixStream::connect(path),
+    )
+    .await
+    {
+        Ok(Err(err)) => match err.kind() {
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound => {
+                DockerServiceStatus::NotRunning
+            }
+            std::io::ErrorKind::PermissionDenied => DockerServiceStatus::PermissionDenied,
+            _ => status,
+        },
+        _ => status,
+    }
+}
+
+/// 识别客户端已明确报告的失败原因。
 fn map_docker_error(message: &str) -> DockerServiceStatus {
     let lower = message.to_lowercase();
     if lower.contains("permission denied") || lower.contains("os error 13") {
@@ -145,4 +178,30 @@ fn map_docker_error(message: &str) -> DockerServiceStatus {
         return DockerServiceStatus::NotRunning;
     }
     DockerServiceStatus::Unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 模拟停止服务后残留的 socket，区分连接被拒绝和未知协议错误。
+    #[tokio::test]
+    async fn stale_socket_is_not_running() {
+        let path = std::env::temp_dir().join(format!("veydeck-test-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            classify_docker_error(&path, "transport").await,
+            DockerServiceStatus::Unknown
+        );
+        drop(listener);
+        assert_eq!(
+            classify_docker_error(&path, "transport").await,
+            DockerServiceStatus::NotRunning
+        );
+        assert_eq!(
+            classify_docker_error(&path, "permission denied").await,
+            DockerServiceStatus::PermissionDenied
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 }

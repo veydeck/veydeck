@@ -1,3 +1,4 @@
+import { createPinia } from 'pinia'
 import { defineComponent, h, nextTick, reactive } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -107,7 +108,7 @@ const setupStore = (task: DockerProjectTask | null = null) => {
 const mountView = () =>
   mount(DockerProjects, {
     global: {
-      plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+      plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
       stubs: {
         DockerProjectDetailDrawer: true,
         MonacoEditor: defineComponent({

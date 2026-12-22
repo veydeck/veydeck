@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import { useThemeStore } from '@/stores/theme'
+import RefreshButton from '@/components/RefreshButton.vue'
 /**
  * @file DockerContainerDetail.vue
  * @description Docker 容器配置、趋势、进程、日志和终端详情页。
@@ -8,16 +14,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDockerStore } from '@/stores/docker'
 import { formatDateTime } from '@/utils/time'
-import {
-  VeyAlert,
-  VeyButton,
-  VeyDescriptions,
-  VeyEmpty,
-  VeyLoading,
-  VeyTable,
-  VeyTabs,
-  VeyTag,
-} from '@/components/ui'
+import { VeyButton, VeyDescriptions, VeyEmpty, VeyTable, VeyTabs, VeyTag } from '@/components/ui'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 import DockerContainerLogsPanel from './DockerContainerLogsPanel.vue'
 import DockerContainerTerminalPanel from './terminal/DockerContainerTerminalPanel.vue'
@@ -158,6 +155,7 @@ const {
   containerHistory,
   historyLoading,
   historyError,
+  fetchHistory,
   historyStatus,
   dispose: disposeContainerHistory,
 } = useContainerHistoryData({
@@ -205,9 +203,9 @@ watch(
 
 watch(
   () => [activeTab.value, historyStatus.value, containerHistory.value] as const,
-  async ([tab, status, history]) => {
+  async ([tab, , history]) => {
     if (tab !== 'basic') return
-    if (status !== 'ready' || !history?.points.length) {
+    if (!history?.points.length) {
       clearHistory()
       return
     }
@@ -216,7 +214,8 @@ watch(
   { deep: true },
 )
 
-watch(locale, async () => {
+const theme = useThemeStore()
+watch([locale, () => theme.currentTheme], async () => {
   if (activeTab.value === 'basic' && containerHistory.value?.points.length) {
     await renderHistory(containerHistory.value)
   }
@@ -232,11 +231,14 @@ onUnmounted(() => {
   emit('logsActiveChange', false)
   emit('terminalActiveChange', false)
 })
+useErrorToast(() => inspectError.value)
+useErrorToast(() => historyError.value)
+useErrorToast(() => processError.value)
 </script>
 
 <template>
   <div class="container-detail" data-page="docker-container-detail">
-    <div class="detail-toolbar" data-ui="toolbar">
+    <VeyGlassSurface profile="control" class="detail-toolbar" data-ui="toolbar">
       <VeyButton size="small" type="secondary" data-ui="back" @click="emit('back')">
         {{ t('app.docker.containers.backToList') }}
       </VeyButton>
@@ -247,23 +249,18 @@ onUnmounted(() => {
       <VeyTag :type="summary?.state === 'running' ? 'success' : 'info'" effect="light">
         {{ stateLabel(summary?.state) }}
       </VeyTag>
-    </div>
+    </VeyGlassSurface>
 
     <VeyTabs v-model="activeTab" :tabs="tabs" class="detail-tabs" data-ui="detail-tabs" />
 
     <div class="detail-content" data-slot="content">
       <div v-show="activeTab === 'basic'" class="tab-panel basic-panel" data-slot="basic">
-        <VeyAlert
-          v-if="inspectError"
-          type="error"
-          :title="t('app.docker.containers.detailLoadFailed')"
-          :description="inspectError"
-        >
-          <template #action>
-            <VeyButton size="small" @click="reloadInspect">{{ t('common.retry') }}</VeyButton>
-          </template>
-        </VeyAlert>
-        <template v-else-if="inspectDetail">
+        <DockerLoadFailure
+          v-if="inspectError && !inspectDetail"
+          @retry="reloadInspect"
+          :label="t('app.docker.containers.detailLoadFailed')"
+        />
+        <template v-if="inspectDetail">
           <VeyDescriptions :items="basicItems" :column="2" border data-ui="basic-info" />
 
           <div v-if="inspectDetail.environment.length" class="detail-block" data-slot="environment">
@@ -308,7 +305,7 @@ onUnmounted(() => {
             <pre class="label-list mono">{{ labelsText }}</pre>
           </div>
         </template>
-        <VeyLoading :loading="isInspectLoading" cover />
+        <DockerInitialLoading :loading="isInspectLoading && !inspectDetail" />
 
         <div class="detail-block trend-block" data-slot="resource-trend">
           <div class="block-title-row">
@@ -316,13 +313,16 @@ onUnmounted(() => {
             <span>{{ t('app.docker.containers.trendWindow') }}</span>
           </div>
           <div class="history-body">
-            <div class="history-charts">
+            <div v-show="containerHistory?.points.length" class="history-charts">
               <div ref="historyCpuChartRef" class="history-chart" />
               <div ref="historyMemoryChartRef" class="history-chart" />
               <div ref="historyNetworkChartRef" class="history-chart" />
             </div>
-            <VeyLoading :loading="historyLoading" cover />
-            <VeyAlert v-if="historyError" type="error" :title="historyError" />
+            <DockerInitialLoading :loading="historyLoading && !containerHistory" />
+            <DockerLoadFailure
+              v-if="historyError && !containerHistory"
+              @retry="fetchHistory(containerId, true)"
+            />
             <VeyEmpty
               v-else-if="!historyLoading && !containerHistory?.points.length"
               :description="t('app.docker.containers.noTrendData')"
@@ -334,13 +334,19 @@ onUnmounted(() => {
       <div v-show="activeTab === 'processes'" class="tab-panel process-panel" data-slot="processes">
         <div class="block-title-row">
           <div class="block-title">{{ t('app.docker.containers.containerProcesses') }}</div>
-          <VeyButton size="small" :loading="processLoading" @click="loadProcessList">
-            {{ t('common.refresh') }}
-          </VeyButton>
+          <RefreshButton
+            size="small"
+            :busy="processLoading"
+            @click="loadProcessList"
+            data-ui="refresh-processes"
+          />
         </div>
-        <VeyAlert v-if="processError" type="error" :title="processError" />
+        <DockerLoadFailure
+          v-if="processError && !sortedProcessRows.length"
+          @retry="loadProcessList"
+        />
         <VeyTable
-          v-else-if="sortedProcessRows.length"
+          v-if="sortedProcessRows.length"
           :data="sortedProcessRows"
           :columns="processTableColumns"
           border
@@ -355,10 +361,10 @@ onUnmounted(() => {
           >
         </VeyTable>
         <VeyEmpty
-          v-else-if="!processLoading"
+          v-else-if="!processLoading && !processError"
           :description="t('app.docker.containers.noProcessInfo')"
         />
-        <VeyLoading :loading="processLoading" cover />
+        <DockerInitialLoading :loading="processLoading && !sortedProcessRows.length" />
       </div>
 
       <div v-show="activeTab === 'logs'" class="tab-panel fill-panel" data-slot="logs">
@@ -407,7 +413,7 @@ onUnmounted(() => {
   flex-shrink: 0;
   gap: var(--vdl-space-3);
   padding: var(--vdl-space-3) var(--vdl-space-4);
-  border-bottom: 1px solid var(--vdl-border-subtle);
+  border-radius: var(--vdl-radius-lg);
 }
 
 .detail-title {
@@ -515,7 +521,7 @@ onUnmounted(() => {
   font-family: var(--vdl-font-mono);
 }
 
-@media (max-width: 1100px) {
+@container docker-content (max-width: 1100px) {
   .history-charts {
     grid-template-columns: 1fr;
   }

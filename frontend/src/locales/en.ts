@@ -611,6 +611,8 @@ const en = {
     },
     docker: {
       appName: 'Docker',
+      readFailed: 'Unable to load data',
+      nodeMismatch: 'Switch to the target node and reopen Docker.',
       loading: 'Connecting to Docker API and loading data, please wait...',
       status: {
         available: 'Docker is running normally',
@@ -645,17 +647,18 @@ const en = {
         runtimeOpen: 'Docker Manager is still open. Please close this window first.',
         consoleTitle: 'Docker Official Repository Installation Console',
         notDetectedDesc:
-          'Docker runtime environment is not detected on this node. To use Docker container orchestration and resource views, installation is required first.',
-        runBtn: 'One-click Install Docker Community Edition',
-        progressInfo:
-          'Installing in progress, which usually takes 1-2 minutes. You can run it in the background...',
-        successInfo: '✔ Docker installed successfully!',
-        failedInfo: '✖ Docker installation failed, please check the console log above.',
-        closeConsole: 'Close Console',
-        viewProgress: 'View Progress',
-        backgroundRunning:
-          '⚡ Docker is installing in the background. Click to restore terminal and view progress...',
-        closeConsoleBackground: 'Run in Background',
+          'Install Docker Engine on this node to manage containers, images and Compose projects.',
+        stoppedHint: 'Docker is installed. Start the service to manage resources on this node.',
+        permissionHint: 'Check Agent access to /var/run/docker.sock, then check again.',
+        unknownHint: 'Check the node connection and Docker service, then try again.',
+        retry: 'Check again',
+        start: 'Start service',
+        runBtn: 'Install Docker',
+        progressInfo: 'Installing Docker · {seconds}s elapsed',
+        failedInfo: 'Installation failed. Check the log.',
+        closeConsole: 'Close',
+        viewProgress: 'View progress',
+        closeConsoleBackground: 'Run in background',
         console: {
           initChannel: '[System] Preparing Docker installation on the target node...',
           delivering: '[System] Submitting Docker installation request. Please wait...',
@@ -665,20 +668,6 @@ const en = {
           commError: '[Error] Docker installation request failed: {error}',
           networkError: 'Network connection failed or request timed out',
           missingResult: 'No Docker installation result was received',
-        },
-        simulatedLogs: {
-          precheck: '[System] Running safety precheck on the current node host...',
-          environmentPassed: '[System] Host environment passed: Ubuntu x86_64 detected.',
-          repository: '[System] Configuring Docker official APT repository and signing key...',
-          aptUpdate:
-            '[System] Refreshing APT package cache (apt-get update). This may take a few seconds...',
-          pullingPackages:
-            '[System] Pulling Docker CE, containerd.io, and Docker Compose packages, about 40s...',
-          unpacking: '[System] Core packages downloaded. Unpacking and installing binaries...',
-          registeringSystemd:
-            '[System] Registering docker.service / docker.socket links with systemd...',
-          activating: '[System] Starting and activating the Docker daemon service...',
-          finalCheck: '[System] Running final Docker Engine service connectivity checks...',
           realOutput: '[System] Docker installation task completed. Real terminal output follows:',
           socketWait:
             '[System] Installation task exited successfully. Waiting for Docker socket readiness...',
@@ -1593,6 +1582,7 @@ const en = {
         suite_enable: 'Enable suite',
         suite_disable: 'Disable suite',
         suite_uninstall: 'Uninstall suite',
+        docker_engine_start: 'Start Docker service',
         docker_engine_install: 'Install Docker Engine',
         docker_daemon_settings_update: 'Update Docker daemon settings',
         docker_system_prune: 'Prune unused Docker resources',

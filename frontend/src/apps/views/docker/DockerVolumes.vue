@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerListEmpty from './DockerListEmpty.vue'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
@@ -11,7 +17,6 @@ import {
   VeyEmpty,
   VeyFormItem,
   VeyInput,
-  VeyLoading,
   VeySelect,
   VeyTable,
   VeyTag,
@@ -261,13 +266,26 @@ watch(
   },
   { immediate: true },
 )
+useErrorToast(() => store.volumeListError, {
+  title: () =>
+    store.volumeListLoadedAt ? t('app.docker.volumes.refreshFailed') : t('app.docker.readFailed'),
+})
+useErrorToast(() => (detailVisible.value ? store.volumeDetailError : null), {
+  title: () => t('app.docker.volumes.detail.loadFailed'),
+})
+useErrorToast(() => store.volumeWarnings.join('\n'), {
+  title: () => t('app.docker.volumes.daemonWarnings'),
+  level: 'warning',
+  incident: () => store.volumeWarnings.join('\n'),
+})
+useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
 </script>
 
 <template>
   <div class="volume-page" data-page="docker-volumes">
     <template v-if="!createVisible">
-      <div class="volume-toolbar" data-ui="toolbar">
-        <div class="toolbar-filters" data-slot="filters">
+      <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
+        <div class="toolbar-filters single-filter" data-slot="filters">
           <label class="sr-only" for="docker-volume-search">
             {{ t('app.docker.volumes.filters.searchPlaceholder') }}
           </label>
@@ -284,33 +302,22 @@ watch(
           />
         </div>
         <div class="toolbar-actions" data-slot="actions">
-          <VeyButton :loading="store.volumeListLoading" @click="store.fetchVolumes">
-            {{ t('common.refresh') }}
-          </VeyButton>
+          <RefreshButton
+            :busy="store.volumeListLoading"
+            @click="store.fetchVolumes"
+            data-ui="refresh-volumes"
+          />
           <VeyButton type="primary" data-ui="volume-create-button" @click="openCreate">
             {{ t('app.docker.volumes.actions.create') }}
           </VeyButton>
         </div>
-      </div>
-
-      <VeyAlert
-        v-if="store.volumeListError"
-        type="warning"
-        :title="t('app.docker.volumes.refreshFailed')"
-        :description="store.volumeListError"
-        show-icon
-        data-ui="volume-list-error"
-      />
-      <VeyAlert
-        v-if="store.volumeWarnings.length"
-        type="warning"
-        :title="t('app.docker.volumes.daemonWarnings')"
-        :description="store.volumeWarnings.join('; ')"
-        show-icon
-        data-ui="volume-daemon-warnings"
-      />
+      </VeyGlassSurface>
 
       <div class="volume-table-shell" data-ui="table">
+        <DockerLoadFailure
+          v-if="store.volumeListError && !store.volumeListLoadedAt && !store.volumes.length"
+          @retry="store.fetchVolumes()"
+        />
         <VeyTable v-if="filteredVolumes.length" :data="filteredVolumes" :columns="columns" border>
           <template #name="{ row }: { row: DockerVolumeSummary }">
             <button class="volume-name" type="button" @click="openDetail(row)">
@@ -333,15 +340,18 @@ watch(
             />
           </template>
         </VeyTable>
-        <VeyEmpty
-          v-else-if="!store.volumeListLoading"
+        <DockerListEmpty
+          v-else-if="
+            (!store.volumeListLoading || !!store.volumeListLoadedAt) &&
+            (!store.volumeListError || !!store.volumeListLoadedAt)
+          "
           :description="
             search || managementFilter
               ? t('app.docker.volumes.filteredEmpty')
               : t('app.docker.volumes.empty')
           "
         />
-        <VeyLoading :loading="store.volumeListLoading && !store.volumes.length" cover />
+        <DockerInitialLoading :loading="store.volumeListLoading && !store.volumeListLoadedAt" />
       </div>
     </template>
 
@@ -355,12 +365,7 @@ watch(
       @back="closeCreate"
     >
       <div class="create-form" data-slot="body">
-        <VeyAlert
-          v-if="createError || store.volumeCreateError"
-          type="error"
-          :title="createError || store.volumeCreateError || ''"
-          show-icon
-        />
+        <VeyAlert v-if="createError" type="error" :title="createError || ''" show-icon />
         <VeyFormItem :label="t('app.docker.volumes.create.name')" for="docker-volume-name" required>
           <VeyInput
             id="docker-volume-name"
@@ -395,9 +400,10 @@ watch(
       <template #footer>
         <VeyButton
           type="primary"
-          :loading="store.volumeCreateLoading"
+          :aria-busy="store.volumeCreateLoading"
           data-ui="volume-create-submit"
           @click="submitCreate"
+          :disabled="store.volumeCreateLoading"
         >
           {{ t('app.docker.volumes.actions.submit') }}
         </VeyButton>
@@ -412,12 +418,9 @@ watch(
       @close="closeDetail"
     >
       <div class="detail-content" data-slot="detail">
-        <VeyAlert
-          v-if="store.volumeDetailError"
-          type="warning"
-          :title="t('app.docker.volumes.detail.loadFailed')"
-          :description="store.volumeDetailError"
-          show-icon
+        <DockerLoadFailure
+          v-if="store.volumeDetailError && !currentDetail && selectedSummary"
+          @retry="selectedSummary && store.fetchVolumeDetail(selectedSummary.name)"
         />
         <VeyDescriptions v-if="currentSummary" :items="detailItems" :column="2" border />
 
@@ -453,12 +456,13 @@ watch(
             :description="t('app.docker.volumes.detail.noReferences')"
           />
         </div>
-        <VeyLoading :loading="store.volumeDetailLoading && !currentDetail" cover />
+        <DockerInitialLoading :loading="store.volumeDetailLoading && !currentDetail" />
       </div>
     </VeyDrawer>
   </div>
 </template>
 
+<style scoped src="./docker-list-toolbar.css"></style>
 <style scoped>
 .volume-page {
   height: 100%;
@@ -466,29 +470,6 @@ watch(
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-3);
-  padding-top: var(--vdl-space-3);
-}
-.volume-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vdl-space-4);
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-  background: var(--vdl-bg-panel);
-}
-.toolbar-filters,
-.toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-2);
-}
-.search-input {
-  width: 240px;
-}
-.filter-select {
-  width: 150px;
 }
 .volume-table-shell {
   position: relative;
@@ -541,26 +522,5 @@ watch(
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
-}
-@media (max-width: 980px) {
-  .volume-toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .toolbar-filters,
-  .toolbar-actions {
-    flex-wrap: wrap;
-  }
-}
-@media (max-width: 680px) {
-  .search-input,
-  .filter-select {
-    width: 100%;
-  }
-  .toolbar-filters,
-  .toolbar-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
 }
 </style>

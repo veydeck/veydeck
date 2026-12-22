@@ -1,46 +1,30 @@
 <script setup lang="ts">
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
 /**
  * @file DockerOverview.vue
  * @description Docker 概览与资源趋势视图。
  */
 
-import {
-  VeyAlert,
-  VeyButton,
-  VeyCard,
-  VeyCheckbox,
-  VeyEmpty,
-  VeyTabs,
-  VeyTag,
-} from '@/components/ui'
+import { VeyButton, VeyCard, VeyCheckbox, VeyEmpty, VeyTabs, VeyTag } from '@/components/ui'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import * as echarts from 'echarts/core'
 import { LineChart, PieChart } from 'echarts/charts'
-import {
-  GridComponent,
-  LegendComponent,
-  TitleComponent,
-  TooltipComponent,
-} from 'echarts/components'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { useI18n } from 'vue-i18n'
+import { useThemeStore } from '@/stores/theme'
+import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { MAX_OVERVIEW_CONTAINERS, useDockerStore } from '@/stores/docker'
 import { formatPercent as formatDockerPercent } from '@/utils/docker-format'
 
-echarts.use([
-  PieChart,
-  LineChart,
-  GridComponent,
-  LegendComponent,
-  TitleComponent,
-  TooltipComponent,
-  CanvasRenderer,
-])
+echarts.use([PieChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
 type MetricType = 'cpu' | 'memory' | 'networkRx' | 'networkTx'
 
 const { t, locale } = useI18n()
 const store = useDockerStore()
+const theme = useThemeStore()
 const metricType = ref<MetricType>('cpu')
 const isContainerSelectorOpen = ref(false)
 const cpuChartRef = ref<HTMLDivElement | null>(null)
@@ -57,26 +41,6 @@ const metricTabs = computed<Array<{ type: MetricType; label: string }>>(() => [
   { type: 'networkRx', label: t('app.docker.overview.download') },
   { type: 'networkTx', label: t('app.docker.overview.upload') },
 ])
-
-const sampleAlert = computed(() => {
-  if (store.overviewError) return { type: 'error' as const, title: store.overviewError }
-  if (store.resourceUsage?.status === 'partial') {
-    return {
-      type: 'warning' as const,
-      title: t('app.docker.overview.samplePartial', {
-        sampled: store.resourceUsage.sampledContainerCount,
-        running: store.resourceUsage.runningContainerCount,
-      }),
-    }
-  }
-  if (store.resourceUsage?.status === 'stale') {
-    return { type: 'warning' as const, title: t('app.docker.overview.sampleStale') }
-  }
-  if (!store.resourceUsage || store.resourceUsage.status === 'unavailable') {
-    return { type: 'error' as const, title: t('app.docker.overview.sampleUnavailable') }
-  }
-  return null
-})
 
 function formatBytes(bytes: number) {
   if (bytes <= 0) return '0 B'
@@ -112,25 +76,16 @@ function getCssVar(name: string) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
 }
 
-function buildPieOption(title: string, percent?: number, usageBytes?: number, limitBytes?: number) {
+function buildPieOption(percent?: number, usageBytes?: number, limitBytes?: number) {
   const normalized = percent === undefined ? 0 : Math.min(Math.max(percent, 0), 100)
   return {
     backgroundColor: 'transparent',
-    title: {
-      text: title,
-      left: 10,
-      top: 'middle',
-      textStyle: {
-        fontSize: 12,
-        color: getCssVar('--vdl-text-primary') || '#E6EDF7',
-        fontWeight: 600,
-      },
-    },
+    textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
     tooltip: {
       trigger: 'item',
-      backgroundColor: getCssVar('--vdl-bg-panel') || '#162033',
-      borderColor: getCssVar('--vdl-border-default') || '#202B40',
-      textStyle: { color: getCssVar('--vdl-text-primary') || '#E6EDF7' },
+      backgroundColor: getCssVar('--vdl-bg-panel'),
+      borderColor: getCssVar('--vdl-border-default'),
+      textStyle: { color: getCssVar('--vdl-text-primary') },
       formatter: () => {
         if (percent === undefined) return t('app.docker.overview.noData')
         const lines = [`${t('app.docker.overview.usagePercent')}: ${formatPercent(percent)}`]
@@ -145,19 +100,20 @@ function buildPieOption(title: string, percent?: number, usageBytes?: number, li
       {
         type: 'pie',
         radius: ['48%', '72%'],
-        center: ['70%', '50%'],
+        center: ['50%', '50%'],
         label: {
           show: true,
           position: 'center',
           formatter: percent === undefined ? '-' : formatPercent(percent),
-          color: getCssVar('--vdl-text-muted') || '#91A2B8',
+          color: getCssVar('--vdl-text-muted'),
+          fontFamily: getComputedStyle(document.body).fontFamily,
           fontSize: 12,
         },
         data: [
-          { value: normalized, itemStyle: { color: getCssVar('--vdl-primary') || '#00C8FF' } },
+          { value: normalized, itemStyle: { color: getCssVar('--vdl-primary') } },
           {
             value: 100 - normalized,
-            itemStyle: { color: getCssVar('--vdl-bg-muted') || '#202B40' },
+            itemStyle: { color: getCssVar('--vdl-bg-muted') },
           },
         ],
       },
@@ -189,11 +145,12 @@ function buildTrendOption(
 ) {
   return {
     backgroundColor: 'transparent',
+    textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
     tooltip: {
       trigger: 'axis',
-      backgroundColor: getCssVar('--vdl-bg-panel') || '#162033',
-      borderColor: getCssVar('--vdl-border-default') || '#202B40',
-      textStyle: { color: getCssVar('--vdl-text-primary') || '#E6EDF7' },
+      backgroundColor: getCssVar('--vdl-bg-panel'),
+      borderColor: getCssVar('--vdl-border-default'),
+      textStyle: { color: getCssVar('--vdl-text-primary') },
       formatter: (
         params: Array<{
           seriesName: string
@@ -223,14 +180,14 @@ function buildTrendOption(
       pageButtonGap: 6,
       pageIconSize: 10,
       pageFormatter: () => '',
-      pageIconColor: getCssVar('--vdl-primary') || '#00C8FF',
-      pageIconInactiveColor: getCssVar('--vdl-text-muted') || '#91A2B8',
+      pageIconColor: getCssVar('--vdl-primary'),
+      pageIconInactiveColor: getCssVar('--vdl-text-muted'),
       pageTextStyle: {
         fontSize: 1,
         lineHeight: 1,
         color: 'transparent',
       },
-      textStyle: { fontSize: 10, color: getCssVar('--vdl-text-muted') || '#91A2B8' },
+      textStyle: { fontSize: 10, color: getCssVar('--vdl-text-muted') },
     },
     grid: { left: 58, right: 20, bottom: 56, top: 24 },
     xAxis: {
@@ -238,23 +195,31 @@ function buildTrendOption(
       data: timestamps,
       axisLabel: {
         fontSize: 10,
-        color: getCssVar('--vdl-text-muted') || '#91A2B8',
+        color: getCssVar('--vdl-text-muted'),
         formatter: (value: number) => formatTimestamp(value),
       },
       axisTick: { show: false },
-      axisLine: { lineStyle: { color: getCssVar('--vdl-border-subtle') || '#202B40' } },
+      axisLine: { lineStyle: { color: getCssVar('--vdl-border-subtle') } },
     },
     yAxis: {
       type: 'value',
       min: 0,
       axisLabel: {
         fontSize: 10,
-        color: getCssVar('--vdl-text-muted') || '#91A2B8',
+        color: getCssVar('--vdl-text-muted'),
         formatter: (value: number) => formatTrendValue(value),
       },
-      splitLine: { lineStyle: { color: 'rgba(148, 163, 184, 0.12)' } },
+      splitLine: { lineStyle: { color: getCssVar('--vdl-border-subtle') } },
     },
-    color: ['#00C8FF', '#00D4B4', '#7C6CFF', '#FFB547', '#FF5E7A', '#1D63ED', '#D96BCB'],
+    color: [
+      'primary',
+      'success',
+      'warning',
+      'danger',
+      'text-secondary',
+      'info',
+      'text-primary',
+    ].map((key) => getCssVar('--vdl-' + key)),
     series: series.map((item) => ({
       type: 'line',
       name: item.name,
@@ -266,39 +231,20 @@ function buildTrendOption(
   }
 }
 
-function buildEmptyTrendOption(message: string) {
-  return {
-    ...buildTrendOption([], []),
-    title: {
-      show: true,
-      text: message,
-      left: 'center',
-      top: 'middle',
-      textStyle: {
-        fontSize: 12,
-        color: getCssVar('--vdl-text-muted') || '#91A2B8',
-        fontWeight: 500,
-      },
-    },
-    tooltip: { show: false },
-    legend: { show: false },
-  }
-}
-
+/** 空状态由 DOM 呈现，避免空坐标轴和 Canvas 字体影响可读性。 */
+const hasTrend = computed(() =>
+  store.overviewSelectedContainerIds.some((id) => store.overviewHistoryMap[id]?.points.length),
+)
 function updateTrendChart() {
   if (!trendChart) return
   const selectedIds = store.overviewSelectedContainerIds
-  if (!selectedIds.length) {
-    trendChart.setOption(buildEmptyTrendOption(t('app.docker.overview.noData')), true)
-    return
-  }
   const timestamps = new Set<number>()
   for (const id of selectedIds) {
     for (const point of store.overviewHistoryMap[id]?.points || []) timestamps.add(point.timestamp)
   }
   const timeValues = Array.from(timestamps).sort((a, b) => a - b)
   if (!timeValues.length) {
-    trendChart.setOption(buildEmptyTrendOption(t('app.docker.overview.noData')), true)
+    trendChart.clear()
     return
   }
   const series = selectedIds.map((id) => {
@@ -332,16 +278,9 @@ function updateTrendChart() {
 function updateCharts() {
   const usage = store.resourceUsage
   const hasData = usage && usage.status !== 'unavailable'
-  cpuChart?.setOption(
-    buildPieOption(
-      t('app.docker.overview.cpuHostUsage'),
-      hasData ? usage.cpuHostPercent : undefined,
-    ),
-    true,
-  )
+  cpuChart?.setOption(buildPieOption(hasData ? usage.cpuHostPercent : undefined), true)
   memoryChart?.setOption(
     buildPieOption(
-      t('app.docker.overview.memUsage'),
       hasData ? usage.memoryPercent : undefined,
       hasData ? usage.memoryWorkingSetBytes : undefined,
       hasData ? usage.memoryLimitBytes : undefined,
@@ -378,6 +317,7 @@ watch(
     store.overviewHistoryMap,
     store.overviewSelectedContainerIds,
     metricType.value,
+    theme.currentTheme,
     locale.value,
   ],
   () => updateCharts(),
@@ -389,12 +329,23 @@ onUnmounted(() => {
   resizeObserver?.disconnect()
   ;[cpuChart, memoryChart, trendChart].forEach((chart) => chart?.dispose())
 })
+/** 用户主动重试时重新允许本次失败提示。 */
+function retryOverview() {
+  store.overviewError = null
+  void store.loadOverviewData()
+}
+/** 用户主动重试时重新允许本次失败提示。 */
+function retryHistory() {
+  store.overviewHistoryError = null
+  void store.fetchOverviewHistoryAll()
+}
 </script>
 
 <template>
   <div class="docker-overview" data-page="docker-overview">
     <div class="overview-summary" data-ui="overview-summary">
       <div class="summary-item" data-slot="service-status">
+        <span class="summary-icon"><VeyIcon name="settings" :size="19" decorative /></span>
         <span class="summary-label">{{ t('app.docker.overview.status') }}</span>
         <VeyTag :type="store.dockerStatus ? 'success' : 'danger'" size="small">
           {{
@@ -403,34 +354,60 @@ onUnmounted(() => {
         </VeyTag>
       </div>
       <div class="summary-item" data-slot="project-states">
+        <span class="summary-icon"><VeyIcon name="folder" :size="19" decorative /></span>
         <span class="summary-label">{{ t('app.docker.overview.projects') }}</span>
-        <span class="summary-value"
-          >{{ store.projectStates.healthy }}/{{ store.projectStates.total }}</span
+        <span
+          class="summary-value"
+          :class="{ attention: store.projectStates.total > store.projectStates.healthy }"
+          >{{
+            store.overviewCollectedAt == null
+              ? '—'
+              : store.projectStates.healthy + '/' + store.projectStates.total
+          }}</span
         >
       </div>
       <div class="summary-item" data-slot="container-states">
+        <span class="summary-icon"><VeyIcon name="package" :size="19" decorative /></span>
         <span class="summary-label">{{ t('app.docker.overview.containers') }}</span>
-        <span class="summary-value"
-          >{{ store.containerStates.running }}/{{ store.containerStates.total }}</span
+        <span
+          class="summary-value"
+          :class="{ attention: store.containerStates.total > store.containerStates.running }"
+          >{{
+            store.overviewCollectedAt == null
+              ? '—'
+              : store.containerStates.running + '/' + store.containerStates.total
+          }}</span
         >
       </div>
       <div class="summary-item" data-slot="image-states">
+        <span class="summary-icon"><VeyIcon name="image" :size="19" decorative /></span>
         <span class="summary-label">{{ t('app.docker.overview.images') }}</span>
-        <span class="summary-value">{{ store.imageCounts.total }}</span>
+        <span class="summary-value">{{
+          store.overviewCollectedAt == null ? '—' : store.imageCounts.total
+        }}</span>
       </div>
     </div>
 
     <div class="overview-content" data-slot="resources">
-      <VeyAlert v-if="sampleAlert" :type="sampleAlert.type" :title="sampleAlert.title" show-icon />
-      <div class="resource-grid">
+      <DockerLoadFailure
+        v-if="store.overviewError && store.overviewCollectedAt == null"
+        @retry="retryOverview"
+      />
+      <div v-show="!store.overviewError || store.overviewCollectedAt != null" class="resource-grid">
         <VeyCard shadow="never" class="resource-card">
-          <div ref="cpuChartRef" class="resource-chart" data-ui="cpu-host-chart"></div>
+          <div class="gauge">
+            <strong>{{ t('app.docker.overview.cpuHostUsage') }}</strong>
+            <div ref="cpuChartRef" class="resource-chart" data-ui="cpu-host-chart"></div>
+          </div>
         </VeyCard>
         <VeyCard shadow="never" class="resource-card">
-          <div ref="memoryChartRef" class="resource-chart" data-ui="memory-chart"></div>
+          <div class="gauge">
+            <strong>{{ t('app.docker.overview.memUsage') }}</strong>
+            <div ref="memoryChartRef" class="resource-chart" data-ui="memory-chart"></div>
+          </div>
         </VeyCard>
         <VeyCard shadow="never" class="resource-card resource-wide">
-          <div class="resource-toolbar" data-ui="trend-toolbar">
+          <VeyGlassSurface profile="control" class="resource-toolbar" data-ui="trend-toolbar">
             <VeyTabs
               :model-value="metricType"
               :tabs="metricTabs.map((tab) => ({ label: tab.label, name: tab.type }))"
@@ -447,8 +424,13 @@ onUnmounted(() => {
                 {{ t('app.docker.overview.hours', { count: hours }) }}
               </VeyButton>
             </div>
-            <div class="selector-wrap">
-              <VeyButton size="small" @click="isContainerSelectorOpen = !isContainerSelectorOpen">
+            <div class="selector-wrap" @keydown.esc="isContainerSelectorOpen = false">
+              <VeyButton
+                size="small"
+                :aria-expanded="isContainerSelectorOpen"
+                data-ui="toggle-container-selector"
+                @click="isContainerSelectorOpen = !isContainerSelectorOpen"
+              >
                 {{ t('app.docker.overview.containerSelector') }} ({{
                   store.overviewSelectedContainerIds.length
                 }}/{{ MAX_OVERVIEW_CONTAINERS }})
@@ -481,17 +463,23 @@ onUnmounted(() => {
                 <VeyEmpty v-else :description="t('app.docker.overview.noContainers')" />
               </div>
             </div>
+          </VeyGlassSurface>
+
+          <div class="trend-body">
+            <DockerLoadFailure
+              v-if="!hasTrend && store.overviewHistoryError"
+              @retry="retryHistory"
+            />
+            <div v-if="!hasTrend && !store.overviewHistoryError" class="trend-empty">
+              {{ t('app.docker.overview.noData') }}
+            </div>
+            <div
+              ref="trendChartRef"
+              v-show="hasTrend || !store.overviewHistoryError"
+              class="resource-chart resource-chart-wide"
+              data-ui="trend-chart"
+            ></div>
           </div>
-          <VeyAlert
-            v-if="store.overviewHistoryError"
-            type="error"
-            :title="store.overviewHistoryError"
-          />
-          <div
-            ref="trendChartRef"
-            class="resource-chart resource-chart-wide"
-            data-ui="trend-chart"
-          ></div>
         </VeyCard>
       </div>
     </div>
@@ -512,7 +500,7 @@ onUnmounted(() => {
   display: grid;
   flex-shrink: 0;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-bottom: 1px solid var(--vdl-border-subtle);
+  gap: var(--vdl-space-3);
 }
 
 .summary-item {
@@ -523,11 +511,24 @@ onUnmounted(() => {
   justify-content: center;
   gap: var(--vdl-space-1);
   padding: var(--vdl-space-3) var(--vdl-space-4);
-  border-right: 1px solid var(--vdl-border-subtle);
+  position: relative;
+  box-sizing: border-box;
+  border: 1px solid var(--vdl-border-subtle);
+  background: var(--vdl-bg-panel);
+  border-radius: var(--vdl-radius-lg);
 }
-
-.summary-item:last-child {
-  border-right: 0;
+.summary-icon {
+  position: absolute;
+  right: var(--vdl-space-3);
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  border-radius: var(--vdl-radius-md);
+  width: 2.25rem;
+  height: 2.25rem;
+  color: var(--vdl-primary);
+  background: var(--vdl-bg-active);
 }
 .summary-item[data-slot='service-status'] :deep(.vl-tag) {
   align-self: flex-start;
@@ -535,6 +536,9 @@ onUnmounted(() => {
 .summary-label {
   color: var(--vdl-text-muted);
   font-size: var(--vdl-font-body-sm);
+}
+.summary-value.attention {
+  color: var(--vdl-warning);
 }
 .summary-value {
   font-size: 22px;
@@ -549,7 +553,10 @@ onUnmounted(() => {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--vdl-space-3) var(--vdl-space-4) var(--vdl-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--vdl-space-3);
+  padding-top: var(--vdl-space-3);
 }
 
 .resource-grid {
@@ -563,14 +570,34 @@ onUnmounted(() => {
 .resource-wide {
   grid-column: 1 / -1;
 }
+.gauge {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48%;
+  align-items: center;
+  padding-inline-start: var(--vdl-space-3);
+  font-size: var(--vdl-font-body-sm);
+}
+.trend-body {
+  position: relative;
+}
+.trend-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--vdl-text-muted);
+  font-size: var(--vdl-font-body-sm);
+}
 .resource-chart {
   width: 100%;
-  height: 170px;
+  height: 128px;
 }
 .resource-chart-wide {
-  height: 320px;
+  height: clamp(210px, 31cqi, 320px);
 }
 .resource-toolbar {
+  padding: var(--vdl-space-2);
+  border-radius: var(--vdl-radius-md);
   position: relative;
   display: flex;
   flex-wrap: wrap;
@@ -579,7 +606,7 @@ onUnmounted(() => {
   margin-bottom: var(--vdl-space-2);
 }
 .resource-toolbar :deep(.vl-tabs) {
-  min-width: 320px;
+  min-width: 0;
   flex: 1;
 }
 .range-actions {
@@ -594,7 +621,7 @@ onUnmounted(() => {
   z-index: 20;
   top: calc(100% + var(--vdl-space-2));
   right: 0;
-  width: 300px;
+  width: min(300px, 90cqi);
   max-height: 280px;
   overflow: auto;
   padding: var(--vdl-space-3);
@@ -625,19 +652,21 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-@media (max-width: 920px) {
+@container docker-content (max-width: 760px) {
   .overview-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .summary-item:nth-child(2) {
-    border-right: 0;
-  }
-  .summary-item:nth-child(-n + 2) {
-    border-bottom: 1px solid var(--vdl-border-subtle);
+  .summary-icon {
+    width: 2rem;
+    height: 2rem;
   }
 }
-
-@media (max-width: 640px) {
+@container docker-content (max-width: 390px) {
+  .summary-icon {
+    display: none;
+  }
+}
+@container docker-content (max-width: 640px) {
   .resource-grid {
     grid-template-columns: 1fr;
   }
@@ -655,7 +684,7 @@ onUnmounted(() => {
   .selector-panel {
     right: auto;
     left: 0;
-    width: min(300px, 100%);
+    width: min(300px, 90cqi);
   }
 }
 </style>

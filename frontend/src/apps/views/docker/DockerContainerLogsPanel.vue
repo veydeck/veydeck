@@ -1,13 +1,9 @@
 <script setup lang="ts">
-import {
-  VeyAlert,
-  VeyButton,
-  VeyEmpty,
-  VeyInput,
-  VeyLoading,
-  VeyTabs,
-  VeyTag,
-} from '@/components/ui'
+import { useErrorToast } from '@/composables/useErrorToast'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
+import { VeyButton, VeyEmpty, VeyInput, VeyTabs, VeyTag } from '@/components/ui'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useContainerLogs, type LogMode } from './composables/useContainerLogs'
@@ -99,11 +95,12 @@ watch(
   },
   { immediate: true },
 )
+useErrorToast(() => logError.value)
 </script>
 
 <template>
   <div class="container-logs-panel" data-ui="container-runtime-logs">
-    <div class="logs-header" data-ui="toolbar">
+    <VeyGlassSurface profile="control" class="logs-header" data-ui="toolbar">
       <div class="logs-title">
         <span class="logs-name">{{ t('app.docker.containers.logsPanel.title') }}</span>
         <span class="logs-subtitle">{{ props.containerName || props.containerId || '' }}</span>
@@ -113,7 +110,7 @@ watch(
           :type="logError ? 'danger' : realtimeSubscribed ? 'success' : 'info'"
           effect="plain"
         >
-          {{ statusText }}
+          {{ logError ? t('app.docker.containers.logsPanel.fetchError') : statusText }}
         </VeyTag>
         <VeyInput
           id="docker-container-log-search"
@@ -141,34 +138,25 @@ watch(
               : t('app.docker.containers.logsPanel.pause')
           }}
         </VeyButton>
-        <VeyButton
+        <RefreshButton
           v-if="logMode === 'latest'"
           size="small"
-          :loading="isLoading"
+          :busy="isLoading"
           @click="refreshLatest"
-        >
-          {{ t('common.refresh') }}
-        </VeyButton>
+          data-ui="refresh-logs"
+        />
         <VeyButton size="small" type="secondary" @click="clearLogs">
           {{ t('app.docker.containers.logsPanel.clear') }}
         </VeyButton>
       </div>
-    </div>
-
-    <VeyAlert
-      v-if="logError"
-      type="error"
-      :title="t('app.docker.containers.logsPanel.fetchError')"
-      :description="logError"
-      data-ui="container-log-error"
-    />
+    </VeyGlassSurface>
 
     <div class="logs-body" data-slot="log-output">
-      <VeyLoading :loading="isLoading" cover />
+      <DockerInitialLoading :loading="isLoading && !logLines.length" />
       <div ref="autoScrollEl" class="log-scroll" data-native-context-menu>
         <pre v-if="visibleLines.length" class="log-content" v-html="logHtml"></pre>
         <VeyEmpty
-          v-else
+          v-else-if="!isLoading && !logError"
           :description="
             keyword
               ? t('app.docker.containers.logsPanel.filteredEmpty')
@@ -193,6 +181,8 @@ watch(
 }
 
 .logs-header {
+  padding: var(--vdl-space-3);
+  border-radius: var(--vdl-radius-lg);
   display: flex;
   align-items: center;
   justify-content: space-between;

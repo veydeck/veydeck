@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
 /**
  * @file DockerContainerCreateWizard.vue
  * @description 使用结构化字段创建自定义 Docker 容器。
@@ -78,6 +79,7 @@ function updatePort(index: number, update: Partial<DockerContainerCreatePort>): 
 function updateMount(index: number, update: Partial<DockerContainerCreateMount>): void {
   store.containerForm.mounts[index] = { ...store.containerForm.mounts[index], ...update }
 }
+useErrorToast(() => store.containerCreateError)
 </script>
 
 <template>
@@ -90,12 +92,6 @@ function updateMount(index: number, update: Partial<DockerContainerCreateMount>)
     @back="store.cancelContainerCreate"
   >
     <div class="create-form">
-      <VeyAlert
-        v-if="store.containerCreateError"
-        type="error"
-        :title="store.containerCreateError"
-        show-icon
-      />
       <VeyAlert
         v-if="imageOptions.length === 0"
         type="warning"
@@ -311,8 +307,8 @@ function updateMount(index: number, update: Partial<DockerContainerCreateMount>)
     <template #footer>
       <VeyButton
         type="primary"
-        :loading="store.containerCreateLoading"
-        :disabled="imageOptions.length === 0"
+        :aria-busy="store.containerCreateLoading"
+        :disabled="store.containerCreateLoading || imageOptions.length === 0"
         @click="store.submitContainerConfig"
       >
         {{ t('app.docker.containers.createContainer') }}
@@ -380,7 +376,7 @@ function updateMount(index: number, update: Partial<DockerContainerCreateMount>)
   grid-template-columns: 110px 1fr 1fr auto auto;
 }
 
-@media (max-width: 760px) {
+@container docker-content (max-width: 760px) {
   .form-grid,
   .form-grid.three-columns,
   .repeat-row.two-columns,

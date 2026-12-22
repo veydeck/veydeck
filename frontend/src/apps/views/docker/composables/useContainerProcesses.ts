@@ -87,7 +87,6 @@ export const useContainerProcesses = ({
       }
 
       processError.value = res.message || t('app.docker.containers.processLoadFailed')
-      processRows.value = []
     } finally {
       if (currentRequest === requestVersion) {
         processLoading.value = false

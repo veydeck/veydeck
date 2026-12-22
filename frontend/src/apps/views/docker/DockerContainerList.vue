@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerListEmpty from './DockerListEmpty.vue'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import { VeyGlassSurface } from '@/components/ui'
+import DockerInitialLoading from './DockerInitialLoading.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 /**
  * @file DockerContainerList.vue
  * @description Docker 容器摘要、筛选、资源状态和生命周期操作管理页。
@@ -11,12 +17,9 @@ import { useContainerResourceStats } from './composables/useContainerResourceSta
 import { getStateIcon, formatPercent, formatBytes } from '@/utils/docker-format'
 import {
   VeyActionMenu,
-  VeyAlert,
   VeyButton,
   VeyCheckbox,
-  VeyEmpty,
   VeyInput,
-  VeyLoading,
   VeySelect,
   VeyTable,
   VeyTag,
@@ -273,11 +276,23 @@ function rowActions(container: DockerContainerSummary) {
     },
   ]
 }
+useErrorToast(() => store.containerListError, {
+  immediate: true,
+  title: () =>
+    store.containerListLoadedAt
+      ? t('app.docker.containers.refreshFailed')
+      : t('app.docker.readFailed'),
+})
+useErrorToast(() => store.containerStatsError, {
+  title: () => t('app.docker.containers.statsUnavailable'),
+  level: 'warning',
+  incident: () => 'stats',
+})
 </script>
 
 <template>
   <div class="container-list" data-page="docker-container-list">
-    <div class="container-toolbar" data-ui="toolbar">
+    <VeyGlassSurface profile="control" class="list-toolbar" data-ui="toolbar">
       <div class="toolbar-filters" data-slot="filters">
         <VeyInput
           id="docker-container-search"
@@ -307,14 +322,11 @@ function rowActions(container: DockerContainerSummary) {
           <VeyActionMenu :label="t('app.docker.containers.batchActions')" :actions="batchActions" />
         </div>
         <div class="primary-actions" data-slot="primary-actions">
-          <VeyButton
-            type="secondary"
-            :loading="store.containerListLoading && store.containers.length > 0"
+          <RefreshButton
+            :busy="store.containerListLoading"
             data-ui="refresh-containers"
             @click="store.fetchContainers"
-          >
-            {{ t('common.refresh') }}
-          </VeyButton>
+          />
           <VeyButton
             type="primary"
             data-ui="create-container"
@@ -324,32 +336,19 @@ function rowActions(container: DockerContainerSummary) {
           </VeyButton>
         </div>
       </div>
-    </div>
-
-    <VeyAlert
-      v-if="store.containerListError && store.containers.length > 0"
-      type="warning"
-      :title="t('app.docker.containers.refreshFailed')"
-      :description="store.containerListError"
-      data-ui="container-refresh-error"
-    />
-    <VeyAlert
-      v-if="store.containerStatsError"
-      type="warning"
-      :title="t('app.docker.containers.statsUnavailable')"
-      :description="store.containerStatsError"
-      data-ui="container-stats-error"
-    />
+    </VeyGlassSurface>
 
     <div class="container-table-wrapper" data-ui="table">
-      <VeyAlert
-        v-if="store.containerListError && store.containers.length === 0"
-        type="error"
-        :title="t('app.docker.containers.loadFailed')"
-        :description="store.containerListError"
+      <DockerLoadFailure
+        v-if="store.containerListError && !store.containerListLoadedAt && !store.containers.length"
+        @retry="store.fetchContainers()"
+        :label="t('app.docker.containers.loadFailed')"
       />
-      <VeyEmpty
-        v-else-if="!store.containerListLoading && filteredContainers.length === 0"
+      <DockerListEmpty
+        v-else-if="
+          (!store.containerListLoading || !!store.containerListLoadedAt) &&
+          filteredContainers.length === 0
+        "
         :description="
           store.containers.length > 0
             ? t('app.docker.containers.filteredEmpty')
@@ -427,62 +426,26 @@ function rowActions(container: DockerContainerSummary) {
           <VeyActionMenu :label="t('common.actions')" :actions="rowActions(container)" />
         </template>
       </VeyTable>
-      <VeyLoading :loading="store.containerListLoading && store.containers.length === 0" cover />
+      <DockerInitialLoading :loading="store.containerListLoading && !store.containerListLoadedAt" />
     </div>
   </div>
 </template>
 
+<style scoped src="./docker-list-toolbar.css"></style>
 <style scoped>
 .container-list {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--vdl-bg-panel);
-  container-name: docker-container-list;
-  container-type: inline-size;
-}
-
-.container-toolbar {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-3);
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border-bottom: 1px solid var(--vdl-border-subtle);
-}
-
-.toolbar-filters,
-.toolbar-actions,
-.primary-actions {
-  display: flex;
-  align-items: center;
   gap: var(--vdl-space-3);
 }
 
-.toolbar-filters {
-  flex: 1;
-  min-width: 0;
-}
-
-.toolbar-actions {
-  flex-shrink: 0;
-}
-
 .primary-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vdl-space-2);
   flex-shrink: 0;
-}
-
-.search-input {
-  flex: 1 1 300px;
-  width: auto;
-  min-width: 180px;
-  max-width: 300px;
-}
-
-.filter-select {
-  flex: 0 0 150px;
-  width: 150px;
 }
 
 .batch-control {
@@ -499,7 +462,6 @@ function rowActions(container: DockerContainerSummary) {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--vdl-space-4);
 }
 
 .status-cell,
@@ -552,61 +514,5 @@ function rowActions(container: DockerContainerSummary) {
   font-size: var(--vdl-font-caption);
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-}
-
-@container docker-container-list (max-width: 900px) {
-  .container-toolbar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .toolbar-filters,
-  .toolbar-actions {
-    width: 100%;
-  }
-
-  .toolbar-actions {
-    justify-content: flex-end;
-  }
-
-  .search-input {
-    max-width: none;
-  }
-}
-
-@container docker-container-list (max-width: 640px) {
-  .toolbar-filters {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .search-input {
-    grid-column: 1 / -1;
-    width: 100%;
-    min-width: 0;
-  }
-
-  .filter-select {
-    width: 100%;
-  }
-
-  .batch-control {
-    margin-right: auto;
-  }
-}
-
-@container docker-container-list (max-width: 460px) {
-  .toolbar-actions {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
-  .batch-control {
-    margin-right: 0;
-  }
-
-  .primary-actions {
-    justify-content: flex-end;
-  }
 }
 </style>

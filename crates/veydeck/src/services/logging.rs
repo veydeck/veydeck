@@ -1531,6 +1531,7 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
         false,
         [
             "docker_engine_install",
+            "docker_engine_start",
             "docker_compose_project_configuration_update",
             "docker_compose_project_create",
             "docker_compose_project_start",

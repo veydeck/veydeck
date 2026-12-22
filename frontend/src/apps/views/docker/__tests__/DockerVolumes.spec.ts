@@ -1,3 +1,4 @@
+import { createPinia } from 'pinia'
 import { reactive } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -33,7 +34,7 @@ const volume = (
 const mountView = () =>
   mount(DockerVolumes, {
     global: {
-      plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+      plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
     },
   })
 

@@ -89,17 +89,23 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
     return chart
   }
 
+  /** 每次更新读取当前主题，图表不能沿用上次渲染时的浅色配置。 */
+  const token = (name: string) =>
+    getComputedStyle(document.documentElement)
+      .getPropertyValue('--vdl-' + name)
+      .trim()
   const buildPercentLineOption = (
     title: string,
     labels: string[],
     values: number[],
     color: string,
   ) => ({
+    textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
     title: {
       text: title,
       left: 12,
       top: 8,
-      textStyle: { fontSize: 12, color: '#495057', fontWeight: 600 },
+      textStyle: { fontSize: 12, color: token('text-primary'), fontWeight: 600 },
     },
     tooltip: {
       trigger: 'axis',
@@ -115,7 +121,7 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
       type: 'category',
       data: labels,
       axisTick: { show: false },
-      axisLabel: { fontSize: 10, color: '#6c757d' },
+      axisLabel: { fontSize: 10, color: token('text-muted') },
     },
     yAxis: {
       type: 'value',
@@ -123,9 +129,9 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
       axisLabel: {
         formatter: (val: number) => formatPercentAxis(val),
         fontSize: 10,
-        color: '#6c757d',
+        color: token('text-muted'),
       },
-      splitLine: { lineStyle: { color: '#f1f3f5' } },
+      splitLine: { lineStyle: { color: token('border-subtle') } },
     },
     series: [
       {
@@ -135,7 +141,7 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
         connectNulls: false,
         showSymbol: false,
         lineStyle: { color },
-        areaStyle: { color: `${color}22` },
+        areaStyle: { color, opacity: 0.13 },
       },
     ],
   })
@@ -147,11 +153,12 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
     usages: number[],
     limits: number[],
   ) => ({
+    textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
     title: {
       text: title,
       left: 12,
       top: 8,
-      textStyle: { fontSize: 12, color: '#495057', fontWeight: 600 },
+      textStyle: { fontSize: 12, color: token('text-primary'), fontWeight: 600 },
     },
     tooltip: {
       trigger: 'axis',
@@ -175,7 +182,7 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
       type: 'category',
       data: labels,
       axisTick: { show: false },
-      axisLabel: { fontSize: 10, color: '#6c757d' },
+      axisLabel: { fontSize: 10, color: token('text-muted') },
     },
     yAxis: {
       type: 'value',
@@ -183,9 +190,9 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
       axisLabel: {
         formatter: (val: number) => `${val.toFixed(0)}%`,
         fontSize: 10,
-        color: '#6c757d',
+        color: token('text-muted'),
       },
-      splitLine: { lineStyle: { color: '#f1f3f5' } },
+      splitLine: { lineStyle: { color: token('border-subtle') } },
     },
     series: [
       {
@@ -194,8 +201,8 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
         smooth: false,
         connectNulls: false,
         showSymbol: false,
-        lineStyle: { color: '#2f9e44' },
-        areaStyle: { color: 'rgba(47,158,68,0.12)' },
+        lineStyle: { color: token('success') },
+        areaStyle: { color: token('success'), opacity: 0.12 },
       },
     ],
   })
@@ -205,11 +212,12 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
     rxSeries: Array<number | null>,
     txSeries: Array<number | null>,
   ) => ({
+    textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
     title: {
       text: t('app.docker.containers.networkTrend'),
       left: 12,
       top: 8,
-      textStyle: { fontSize: 12, color: '#495057', fontWeight: 600 },
+      textStyle: { fontSize: 12, color: token('text-primary'), fontWeight: 600 },
     },
     tooltip: {
       trigger: 'axis',
@@ -229,24 +237,24 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
     legend: {
       top: 8,
       right: 12,
-      textStyle: { fontSize: 10, color: '#6c757d' },
+      textStyle: { fontSize: 10, color: token('text-muted') },
     },
     grid: { left: 36, right: 16, bottom: 28, top: 36 },
     xAxis: {
       type: 'category',
       data: labels,
       axisTick: { show: false },
-      axisLabel: { fontSize: 10, color: '#6c757d' },
+      axisLabel: { fontSize: 10, color: token('text-muted') },
     },
     yAxis: {
       type: 'value',
       max: (value: { max: number }) => Math.max(value.max * 1.2, 1),
       axisLabel: {
         fontSize: 10,
-        color: '#6c757d',
+        color: token('text-muted'),
         formatter: (val: number) => formatBytesPerSecond(val),
       },
-      splitLine: { lineStyle: { color: '#f1f3f5' } },
+      splitLine: { lineStyle: { color: token('border-subtle') } },
     },
     series: [
       {
@@ -256,8 +264,8 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
         smooth: false,
         connectNulls: false,
         showSymbol: false,
-        lineStyle: { color: '#1d63ed' },
-        areaStyle: { color: 'rgba(29,99,237,0.12)' },
+        lineStyle: { color: token('primary') },
+        areaStyle: { color: token('primary'), opacity: 0.12 },
       },
       {
         type: 'line',
@@ -266,8 +274,8 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
         smooth: false,
         connectNulls: false,
         showSymbol: false,
-        lineStyle: { color: '#f39c12' },
-        areaStyle: { color: 'rgba(243,156,18,0.12)' },
+        lineStyle: { color: token('warning') },
+        areaStyle: { color: token('warning'), opacity: 0.12 },
       },
     ],
   })
@@ -318,7 +326,12 @@ export const useContainerHistoryCharts = ({ t }: UseContainerHistoryChartsOption
     const txSeries = points.map((point) => point.networkTxBytesPerSecond)
 
     cpuHistoryChart?.setOption(
-      buildPercentLineOption(t('app.docker.containers.cpuTrend'), labels, cpuSeries, '#1d63ed'),
+      buildPercentLineOption(
+        t('app.docker.containers.cpuTrend'),
+        labels,
+        cpuSeries,
+        token('primary'),
+      ),
     )
     memoryHistoryChart?.setOption(
       buildMemoryLineOption(

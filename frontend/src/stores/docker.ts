@@ -33,6 +33,7 @@ export interface ContainerStatsEntry {
 /** 概览数据缓存 */
 interface OverviewCacheEntry {
   timestamp: number
+  nodeId: string
 }
 
 /** 容器资源统计缓存 TTL (毫秒) */
@@ -87,7 +88,6 @@ export const useDockerStore = defineStore('docker', () => {
   const dockerAvailable = ref<boolean>(true)
   const dockerStatus = ref<boolean>(false)
   const dockerStatusCode = ref<string>('unknown')
-  const isLoading = ref<boolean>(true)
 
   // ─── 概览统计 ───
   const overviewCollectedAt = ref<number | null>(null)
@@ -149,6 +149,7 @@ export const useDockerStore = defineStore('docker', () => {
   const controllerImageLoadedAt = ref<number | null>(null)
   const imageDistributionTask = ref<dockerType.DockerImageDistributionTask | null>(null)
   const imageDistributionLoading = ref(false)
+  const imageDistributionActionError = ref<string | null>(null)
   const imageDistributionError = ref<string | null>(null)
   const imageDistributionStarting = ref(false)
   const imageDistributionCanceling = ref(false)
@@ -165,6 +166,7 @@ export const useDockerStore = defineStore('docker', () => {
   const networkDisconnectLoading = ref<Record<string, boolean>>({})
   const volumes = ref<dockerType.DockerVolumeSummary[]>([])
   const volumeWarnings = ref<string[]>([])
+  const volumeListLoadedAt = ref<number | null>(null)
   const volumeListLoading = ref(false)
   const volumeListError = ref<string | null>(null)
   const volumeDetail = ref<dockerType.DockerVolumeDetail | null>(null)
@@ -211,6 +213,16 @@ export const useDockerStore = defineStore('docker', () => {
   })
 
   // ─── 缓存与防并发 ───
+  // 同一节点关闭再打开时，上一轮请求也不能覆盖新窗口。
+  let generation = 0
+  let loadedNode = ''
+  const nodeKey = () => nodeStore.currentNodeId || 'local'
+  /** 在请求发出时捕获节点和生命周期，供成功、失败和清理分支共同检查。 */
+  const captureRequest = () => {
+    const epoch = generation
+    const node = nodeKey()
+    return () => epoch === generation && node === nodeKey()
+  }
   const overviewCache = ref<OverviewCacheEntry | null>(null)
   const overviewRefreshInProgress = ref(false)
   const historyRefreshInProgress = ref(false)
@@ -356,6 +368,7 @@ export const useDockerStore = defineStore('docker', () => {
     imageDistributionTask.value = null
     imageDistributionLoading.value = false
     imageDistributionError.value = null
+    imageDistributionActionError.value = null
     imageDistributionStarting.value = false
     imageDistributionCanceling.value = false
     imageDistributionRequestSequence += 1
@@ -375,6 +388,7 @@ export const useDockerStore = defineStore('docker', () => {
     networkDetailRequestSequence += 1
     volumes.value = []
     volumeWarnings.value = []
+    volumeListLoadedAt.value = null
     volumeListLoading.value = false
     volumeListError.value = null
     volumeDetail.value = null
@@ -406,7 +420,9 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 检测 Docker 可用性 */
   const fetchDockerAvailability = async (): Promise<boolean> => {
+    const current = captureRequest()
     const res = await dockerClient.value.fetchStatus()
+    if (!current()) return false
     if (res.success && res.data) {
       const payload = res.data as { dockerAvailable?: boolean; dockerStatus?: string }
       dockerAvailable.value = Boolean(payload.dockerAvailable)
@@ -423,14 +439,13 @@ export const useDockerStore = defineStore('docker', () => {
   /** 获取概览数据并更新状态 */
   const fetchOverviewData = async (): Promise<dockerType.OverviewRealtimeResponse | null> => {
     if (!dockerAvailable.value) return null
+    const current = captureRequest()
     const res = await dockerClient.value.fetchOverviewRealtime()
+    if (!current()) return null
     if (!res.success || !res.data) {
       overviewError.value = t('app.docker.messages.overviewFailed', {
         message: res.message || t('common.unknownError'),
       })
-      resourceUsage.value = resourceUsage.value
-        ? { ...resourceUsage.value, status: 'unavailable' }
-        : null
       return null
     }
     const payload = res.data
@@ -460,8 +475,17 @@ export const useDockerStore = defineStore('docker', () => {
       return
     }
     historyRefreshInProgress.value = true
+    const current = captureRequest()
     try {
       const res = await dockerClient.value.fetchContainerResourceUsageHistoryAll({ ids, hours })
+      if (!current()) return
+      const currentKey = `${overviewHistoryHours.value}:${overviewSelectedContainerIds.value
+        .slice(0, MAX_OVERVIEW_CONTAINERS)
+        .join(',')}`
+      if (requestKey !== currentKey) {
+        historyRefreshQueued = true
+        return
+      }
       if (!res.success || !res.data) {
         overviewHistoryError.value = res.message || t('common.unknownError')
         return
@@ -474,20 +498,15 @@ export const useDockerStore = defineStore('docker', () => {
         const points = item.points || []
         nextLatestMap[item.id] = points.length ? points[points.length - 1]!.timestamp : null
       }
-      const currentKey = `${overviewHistoryHours.value}:${overviewSelectedContainerIds.value
-        .slice(0, MAX_OVERVIEW_CONTAINERS)
-        .join(',')}`
-      if (requestKey !== currentKey) {
-        historyRefreshQueued = true
-        return
-      }
       overviewHistoryLatestMap.value = nextLatestMap
       overviewHistoryMap.value = nextItems
     } finally {
-      historyRefreshInProgress.value = false
-      if (historyRefreshQueued) {
-        historyRefreshQueued = false
-        void fetchOverviewHistoryAll()
+      if (current()) {
+        historyRefreshInProgress.value = false
+        if (historyRefreshQueued) {
+          historyRefreshQueued = false
+          void fetchOverviewHistoryAll()
+        }
       }
     }
   }
@@ -550,6 +569,7 @@ export const useDockerStore = defineStore('docker', () => {
     const availableIds = new Set(overviewContainers.value.map((item) => item.id))
     nextIds = nextIds.filter((id) => availableIds.has(id))
     overviewSelectedContainerIds.value = nextIds
+    overviewHistoryError.value = null
     pendingOverviewSelection = undefined
     overviewSelectionExplicitlyEmpty = nextIds.length === 0
     persistOverviewSelection(nextIds)
@@ -560,25 +580,27 @@ export const useDockerStore = defineStore('docker', () => {
   const setOverviewHistoryHours = (hours: 1 | 6 | 12) => {
     if (overviewHistoryHours.value === hours) return
     overviewHistoryHours.value = hours
+    overviewHistoryError.value = null
     void fetchOverviewHistoryAll(hours)
   }
 
   /** 将概览数据写入缓存 */
   const cacheOverviewState = () => {
-    overviewCache.value = { timestamp: Date.now() }
+    overviewCache.value = { timestamp: Date.now(), nodeId: nodeKey() }
   }
 
   /** 统一加载概览数据 */
-  const loadOverviewData = async ({ showLoading }: { showLoading: boolean }) => {
+  const loadOverviewData = async () => {
     if (overviewRefreshInProgress.value) return
-    if (showLoading) isLoading.value = true
+    const current = captureRequest()
     overviewRefreshInProgress.value = true
     try {
       const overviewResult = await fetchOverviewData()
-      if (overviewResult) cacheOverviewState()
+      if (current() && overviewResult) cacheOverviewState()
     } finally {
-      overviewRefreshInProgress.value = false
-      if (showLoading) isLoading.value = false
+      if (current()) {
+        overviewRefreshInProgress.value = false
+      }
     }
   }
 
@@ -586,9 +608,10 @@ export const useDockerStore = defineStore('docker', () => {
   const refreshOverviewDataIfNeeded = async (): Promise<'loaded' | 'cached' | 'skipped'> => {
     if (!dockerAvailable.value || overviewRefreshInProgress.value) return 'skipped'
     const cacheValid =
-      overviewCache.value && Date.now() - overviewCache.value.timestamp < OVERVIEW_CACHE_TTL
+      overviewCache.value?.nodeId === nodeKey() &&
+      Date.now() - overviewCache.value.timestamp < OVERVIEW_CACHE_TTL
     if (cacheValid) return 'cached'
-    await loadOverviewData({ showLoading: true })
+    await loadOverviewData()
     return 'loaded'
   }
 
@@ -858,19 +881,20 @@ export const useDockerStore = defineStore('docker', () => {
     const sequence = ++imageDistributionRequestSequence
     imageDistributionLoading.value = false
     imageDistributionStarting.value = true
-    imageDistributionError.value = null
+    imageDistributionActionError.value = null
     try {
       const res = await dockerApi.startImageDistributionTask(payload)
       if (sequence !== imageDistributionRequestSequence) return false
       if (!res.success || !res.data) {
-        imageDistributionError.value = res.message || t('common.unknownError')
+        imageDistributionActionError.value = res.message || t('common.unknownError')
         return false
       }
+      imageDistributionError.value = null
       imageDistributionTask.value = res.data
       return true
     } catch (error) {
       if (sequence === imageDistributionRequestSequence) {
-        imageDistributionError.value = error instanceof Error ? error.message : String(error)
+        imageDistributionActionError.value = error instanceof Error ? error.message : String(error)
       }
       return false
     } finally {
@@ -918,18 +942,20 @@ export const useDockerStore = defineStore('docker', () => {
     const sequence = ++imageDistributionRequestSequence
     imageDistributionLoading.value = false
     imageDistributionCanceling.value = true
+    imageDistributionActionError.value = null
     try {
       const res = await dockerApi.cancelImageDistributionTask(taskId)
       if (sequence !== imageDistributionRequestSequence) return false
       if (!res.success || !res.data) {
-        imageDistributionError.value = res.message || t('common.unknownError')
+        imageDistributionActionError.value = res.message || t('common.unknownError')
         return false
       }
+      imageDistributionError.value = null
       imageDistributionTask.value = res.data
       return true
     } catch (error) {
       if (sequence === imageDistributionRequestSequence) {
-        imageDistributionError.value = error instanceof Error ? error.message : String(error)
+        imageDistributionActionError.value = error instanceof Error ? error.message : String(error)
       }
       return false
     } finally {
@@ -942,6 +968,7 @@ export const useDockerStore = defineStore('docker', () => {
     imageDistributionRequestSequence += 1
     imageDistributionLoading.value = false
     imageDistributionError.value = null
+    imageDistributionActionError.value = null
     imageDistributionStarting.value = false
     imageDistributionCanceling.value = false
     if (
@@ -994,6 +1021,7 @@ export const useDockerStore = defineStore('docker', () => {
     if (volumeNodeId !== nodeId) {
       volumes.value = []
       volumeWarnings.value = []
+      volumeListLoadedAt.value = null
       volumeDetail.value = null
       volumeDetailLoading.value = false
       volumeDetailError.value = null
@@ -1010,6 +1038,7 @@ export const useDockerStore = defineStore('docker', () => {
     volumeListLoading.value = false
     if (res.success && res.data) {
       volumes.value = res.data.items
+      volumeListLoadedAt.value = Date.now()
       volumeWarnings.value = res.data.warnings
       return true
     }
@@ -1054,18 +1083,18 @@ export const useDockerStore = defineStore('docker', () => {
     if (!dockerAvailable.value) return
     systemInfoLoading.value = true
     systemInfoError.value = null
+    const current = captureRequest()
     try {
       const res = await dockerClient.value.fetchInfo()
+      if (!current()) return
       if (res.success && res.data) {
         systemInfo.value = res.data as dockerType.DockerSystemInfo
         systemInfoLoadedAt.value = Math.floor(Date.now() / 1000)
       } else {
-        systemInfo.value = null
-        systemInfoLoadedAt.value = null
         systemInfoError.value = res.message || t('common.unknownError')
       }
     } finally {
-      systemInfoLoading.value = false
+      if (current()) systemInfoLoading.value = false
     }
   }
 
@@ -1074,16 +1103,17 @@ export const useDockerStore = defineStore('docker', () => {
     if (!dockerAvailable.value) return
     diskUsageLoading.value = true
     diskUsageError.value = null
+    const current = captureRequest()
     try {
       const res = await dockerClient.value.dfSystem()
+      if (!current()) return
       if (res.success && res.data) {
         diskUsage.value = res.data
       } else {
-        diskUsage.value = null
         diskUsageError.value = res.message || t('common.unknownError')
       }
     } finally {
-      diskUsageLoading.value = false
+      if (current()) diskUsageLoading.value = false
     }
   }
 
@@ -1147,7 +1177,7 @@ export const useDockerStore = defineStore('docker', () => {
   const startOverviewPolling = () => {
     if (!dockerAvailable.value || resourceUsageTimer !== null) return
     resourceUsageTimer = window.setInterval(() => {
-      void loadOverviewData({ showLoading: false })
+      void loadOverviewData()
     }, 30_000)
   }
 
@@ -1195,6 +1225,7 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 停止所有轮询 */
   const stopAllPolling = () => {
+    generation++
     stopOverviewPolling()
     stopHistoryPolling()
     stopContainerStatsPolling()
@@ -1207,14 +1238,20 @@ export const useDockerStore = defineStore('docker', () => {
 
   /** 初始加载流程 */
   const initialLoad = async () => {
-    restoreOverviewSelectionPreference()
+    generation++
+    overviewRefreshInProgress.value = historyRefreshInProgress.value = historyRefreshQueued = false
+    if (loadedNode !== nodeKey()) {
+      resetAll()
+      loadedNode = nodeKey()
+    }
+    const current = captureRequest()
     const available = await fetchDockerAvailability()
+    if (!current()) return
     if (!available) {
       resetAll()
-      isLoading.value = false
       return
     }
-    await loadOverviewData({ showLoading: true })
+    await loadOverviewData()
   }
 
   // ========================================
@@ -2197,7 +2234,6 @@ export const useDockerStore = defineStore('docker', () => {
     dockerAvailable,
     dockerStatus,
     dockerStatusCode,
-    isLoading,
 
     // 概览统计
     overviewCollectedAt,
@@ -2258,6 +2294,7 @@ export const useDockerStore = defineStore('docker', () => {
     controllerImageLoadedAt,
     imageDistributionTask,
     imageDistributionLoading,
+    imageDistributionActionError,
     imageDistributionError,
     imageDistributionStarting,
     imageDistributionCanceling,
@@ -2275,6 +2312,7 @@ export const useDockerStore = defineStore('docker', () => {
     volumes,
     volumeWarnings,
     volumeListLoading,
+    volumeListLoadedAt,
     volumeListError,
     volumeDetail,
     volumeDetailLoading,
@@ -2326,6 +2364,7 @@ export const useDockerStore = defineStore('docker', () => {
     fetchDockerDiskUsage,
     fetchContainerResourceStats,
     loadOverviewData,
+    overviewRefreshInProgress,
     refreshOverviewDataIfNeeded,
     updateOverviewSelectedContainers,
     setOverviewHistoryHours,

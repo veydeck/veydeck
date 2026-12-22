@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import DockerInitialLoading from './DockerInitialLoading.vue'
 /** Docker 关于页面，展示引擎信息、磁盘用量及清理操作。 */
-import { VeyAlert, VeyButton, VeyDescriptions, VeyEmpty, VeyLoading } from '@/components/ui'
+import { VeyButton, VeyDescriptions, VeyEmpty } from '@/components/ui'
 import { useDockerStore } from '@/stores/docker'
 import { computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -51,14 +54,19 @@ function formatTimestamp(timestamp?: number | null) {
 onMounted(() => {
   void Promise.all([store.fetchDockerInfo(), store.fetchDockerDiskUsage()])
 })
+useErrorToast(() => store.systemInfoError)
+useErrorToast(() => store.diskUsageError)
 </script>
 
 <template>
   <div class="docker-about" data-page="docker-about">
-    <VeyAlert v-if="store.systemInfoError" type="error" :title="store.systemInfoError" show-icon />
+    <DockerLoadFailure
+      v-if="store.systemInfoError && !store.systemInfo"
+      @retry="store.fetchDockerInfo()"
+    />
     <div class="system-panel" data-ui="system-info">
-      <VeyDescriptions :items="systemInfoItems" :column="2" border />
-      <VeyLoading :loading="store.systemInfoLoading" cover />
+      <VeyDescriptions v-if="store.systemInfo" :items="systemInfoItems" :column="2" border />
+      <DockerInitialLoading :loading="store.systemInfoLoading && !store.systemInfo" />
     </div>
 
     <div class="disk-panel" data-ui="disk-usage">
@@ -69,7 +77,10 @@ onMounted(() => {
           {{ formatTimestamp(store.diskUsage?.collectedAt) }}</span
         >
       </div>
-      <VeyAlert v-if="store.diskUsageError" type="error" :title="store.diskUsageError" show-icon />
+      <DockerLoadFailure
+        v-if="store.diskUsageError && !store.diskUsage"
+        @retry="store.fetchDockerDiskUsage()"
+      />
       <div v-if="diskCategories.length" class="disk-grid">
         <div v-for="category in diskCategories" :key="category.key" class="disk-item">
           <span class="disk-label">{{ category.label }}</span>
@@ -81,8 +92,11 @@ onMounted(() => {
           <span>{{ category.value.activeCount }}/{{ category.value.totalCount }}</span>
         </div>
       </div>
-      <VeyEmpty v-else-if="!store.diskUsageLoading" :description="t('app.docker.about.noData')" />
-      <VeyLoading :loading="store.diskUsageLoading" cover />
+      <VeyEmpty
+        v-else-if="!store.diskUsageLoading && !store.diskUsageError"
+        :description="t('app.docker.about.noData')"
+      />
+      <DockerInitialLoading :loading="store.diskUsageLoading && !store.diskUsage" />
     </div>
 
     <div class="cleanup-panel" data-ui="system-cleanup">
@@ -92,7 +106,7 @@ onMounted(() => {
       </div>
       <VeyButton
         type="danger"
-        :loading="store.pruneLoading"
+        :aria-busy="store.pruneLoading"
         :disabled="store.pruneLoading"
         @click="store.handlePruneSystem"
       >
@@ -163,7 +177,7 @@ onMounted(() => {
   font-size: var(--vdl-font-body-sm);
 }
 
-@media (max-width: 920px) {
+@container docker-content (max-width: 920px) {
   .disk-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -175,7 +189,7 @@ onMounted(() => {
   }
 }
 
-@media (max-width: 640px) {
+@container docker-content (max-width: 640px) {
   .disk-grid {
     grid-template-columns: 1fr;
   }

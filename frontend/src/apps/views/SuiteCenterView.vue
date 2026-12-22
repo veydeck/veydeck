@@ -25,7 +25,7 @@ import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
 import { suiteRuntimeStatus } from './suite-center/suiteHealth'
 import SuiteCard from './suite-center/SuiteCard.vue'
-import SuiteRefreshButton from './suite-center/SuiteRefreshButton.vue'
+import RefreshButton from '@/components/RefreshButton.vue'
 import SuiteChannelNotice from './suite-center/SuiteChannelNotice.vue'
 import SuiteDangerDialogs from './suite-center/SuiteDangerDialogs.vue'
 import SuiteDetailDialog from './suite-center/SuiteDetailDialog.vue'
@@ -484,7 +484,7 @@ watch(currentNodeId, () => {
             :aria-label="t('app.suiteCenter.statusFilterLabel')"
             data-slot="suite-status-filter"
           />
-          <SuiteRefreshButton
+          <RefreshButton
             :busy="syncing"
             :disabled="refreshing"
             data-ui="suite-refresh"

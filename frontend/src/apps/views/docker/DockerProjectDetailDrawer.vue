@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useErrorToast } from '@/composables/useErrorToast'
+import DockerLoadFailure from './DockerLoadFailure.vue'
+import DockerInitialLoading from './DockerInitialLoading.vue'
 /** Docker Compose 项目详情抽屉，只展示服务事实并提供项目级操作。 */
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -14,7 +17,6 @@ import {
   VeyEmpty,
   VeyFormItem,
   VeyInput,
-  VeyLoading,
   VeyTag,
 } from '@/components/ui'
 
@@ -115,6 +117,9 @@ const submitScale = async () => {
     scaleVisible.value = false
   }
 }
+useErrorToast(() => (visible.value ? store.projectDetailError : null), {
+  title: () => t('app.docker.projects.detail.loadFailed'),
+})
 </script>
 
 <template>
@@ -139,12 +144,10 @@ const submitScale = async () => {
         :description="t(`app.docker.projects.detail.readOnly.${summary.management.manageVia}`)"
         show-icon
       />
-      <VeyAlert
-        v-if="store.projectDetailError"
-        type="error"
-        :title="t('app.docker.projects.detail.loadFailed')"
-        :description="store.projectDetailError"
-        show-icon
+      <DockerLoadFailure
+        v-if="store.projectDetailError && !detail"
+        @retry="store.fetchComposeProjectDetail(projectName)"
+        :label="t('app.docker.projects.detail.loadFailed')"
       />
       <VeyDescriptions v-if="summary" :items="descriptions" :column="2" border />
       <div
@@ -219,7 +222,7 @@ const submitScale = async () => {
         v-else-if="detail && !store.projectDetailLoading"
         :description="t('app.docker.projects.detail.emptyServices')"
       />
-      <VeyLoading :loading="store.projectDetailLoading && !detail" cover />
+      <DockerInitialLoading :loading="store.projectDetailLoading && !detail" />
     </div>
 
     <VeyDialog
@@ -247,9 +250,13 @@ const submitScale = async () => {
       </div>
       <template #footer>
         <VeyButton @click="scaleVisible = false">{{ t('common.cancel') }}</VeyButton>
-        <VeyButton type="primary" :loading="store.projectMutationLoading" @click="submitScale">{{
-          t('common.confirm')
-        }}</VeyButton>
+        <VeyButton
+          type="primary"
+          :aria-busy="store.projectMutationLoading"
+          @click="submitScale"
+          :disabled="store.projectMutationLoading"
+          >{{ t('common.confirm') }}</VeyButton
+        >
       </template>
     </VeyDialog>
   </VeyDrawer>

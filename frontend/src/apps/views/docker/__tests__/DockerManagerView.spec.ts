@@ -1,3 +1,4 @@
+import { createPinia } from 'pinia'
 import { nextTick, reactive } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, shallowMount } from '@vue/test-utils'
@@ -56,11 +57,32 @@ describe('DockerManagerView', () => {
     state.window.updateWindowRuntimeState.mockReset()
   })
 
+  it('服务恢复后重新启动概览与趋势轮询，旧窗口不再启动轮询', async () => {
+    state.docker.dockerAvailable = false
+    const wrapper = shallowMount(DockerManagerView, {
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+      },
+    })
+    await flushPromises()
+    expect(state.docker.startOverviewPolling).not.toHaveBeenCalled()
+    vi.mocked(state.docker.initialLoad as () => Promise<void>).mockImplementationOnce(async () => {
+      state.docker.dockerAvailable = true
+    })
+    wrapper.getComponent({ name: 'DockerInstallConsole' }).vm.$emit('recheck')
+    await flushPromises()
+    expect(state.docker.startOverviewPolling).toHaveBeenCalledOnce()
+    expect(state.docker.startHistoryPolling).toHaveBeenCalledOnce()
+    wrapper.unmount()
+    expect(state.docker.stopAllPolling).toHaveBeenCalledTimes(3)
+  })
+
   it('在网络下方展示关于入口并继续传播容器实时日志活跃状态', async () => {
     const wrapper = shallowMount(DockerManagerView, {
       props: { windowId: 'docker-window' },
       global: {
-        plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+        renderStubDefaultSlot: true,
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
       },
     })
     await flushPromises()
@@ -68,6 +90,8 @@ describe('DockerManagerView', () => {
     const menuLabels = wrapper.findAll('.nav-item-label').map((item) => item.text())
     expect(menuLabels).toEqual(['概览', '项目', '容器', '镜像', '卷', '网络', '关于'])
 
+    expect(wrapper.get('[data-ui="docker-nav-about"]').find('.nav-item-icon').exists()).toBe(false)
+    expect(wrapper.findAll('.nav-item-icon')).toHaveLength(6)
     await wrapper.findAll('.nav-item')[2]?.trigger('click')
     await nextTick()
     wrapper.findComponent(DockerAllContainers).vm.$emit('logsActiveChange', true)
