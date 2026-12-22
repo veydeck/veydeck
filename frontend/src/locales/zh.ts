@@ -422,6 +422,8 @@ const zh: typeof en = {
       confirmUpgrade: '确认升级',
       upgradeHint:
         '将从 {old} 升级到 {next}。服务会短暂中断，保留数据卷和启停状态。程序回退无法撤销数据变更，请先备份业务数据。',
+      restoreTasksFailed: '无法读取进行中的安装任务，请重新打开套件中心。',
+      upgradePollFailed: '暂时无法读取套件升级进度，正在自动重试。',
       upgradeError: '升级未完成，请检查实例状态或继续确认升级。',
       resume: '继续确认升级',
 
@@ -2031,6 +2033,7 @@ const zh: typeof en = {
       live: '实时',
       paused: '已暂停',
       connecting: '正在连接',
+      streamInterrupted: '系统监控连接中断，正在自动重试。',
       reconnecting: '连接中断，正在重试',
       session: '本次打开 · 最近 5 分钟',
       uptime: '运行时间',

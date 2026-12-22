@@ -96,7 +96,7 @@ describe('套件运行诊断', () => {
     await wrapper.setProps({ loading: false, updatedAt: new Date(2026, 0, 1, 9, 12, 13).getTime() })
     expect(wrapper.text()).toContain('更新于 09:12:13')
     await wrapper.setProps({ snapshot: undefined, error: '节点连接超时' })
-    expect(wrapper.get('[role=alert]').text()).toContain('节点连接超时')
+    expect(wrapper.get('[role=alert]').text()).not.toContain('节点连接超时')
     expect(wrapper.text()).not.toContain('更新于')
     expect(wrapper.find('[data-ui=suite-logs]').exists()).toBe(true)
     await wrapper.setProps({ error: '', snapshot: { ...snapshot, containers: [] } })

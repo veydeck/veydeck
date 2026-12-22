@@ -109,7 +109,6 @@ function setupState() {
     downloadFor: vi.fn(),
     onlineEnabled: ref(false),
     syncing: ref(false),
-    syncError: ref(false),
     refreshedAt: ref(null),
     hiddenPrereleaseSuites: ref(0),
     hiddenPrereleases: ref(0),
@@ -126,7 +125,6 @@ function setupState() {
     installSuite: vi.fn(),
     instances: ref([installed]),
     isOperating: vi.fn(() => false),
-    loadError: ref(''),
     phase: ref('ready'),
     pollingErrors: ref({}),
     refreshSuites: vi.fn(),
@@ -244,12 +242,9 @@ describe('SuiteCenterView', () => {
   it('明确区分加载失败和空目录状态', async () => {
     const wrapper = mountView()
     const phase = state.value.phase as ReturnType<typeof ref<string>>
-    const loadError = state.value.loadError as ReturnType<typeof ref<string>>
-
-    loadError.value = '服务暂不可用'
     phase.value = 'error'
     await nextTick()
-    expect(wrapper.find('[data-ui="suite-load-error"]').text()).toContain('服务暂不可用')
+    expect(wrapper.find('[data-ui="suite-load-error"]').text()).toContain('重试')
 
     phase.value = 'empty'
     await nextTick()
@@ -258,19 +253,18 @@ describe('SuiteCenterView', () => {
     expect(emptyState.find('.vl-empty-description').exists()).toBe(true)
   })
 
-  it('刷新时由整个结果区域显示加载状态', async () => {
+  it('刷新时保留原有套件列表，仅禁用刷新按钮', async () => {
     const wrapper = mountView()
     const refreshing = state.value.refreshing as ReturnType<typeof ref<boolean>>
 
+    const grid = wrapper.get('.suite-grid').element
     refreshing.value = true
     await nextTick()
 
     const results = wrapper.find('[data-slot="suite-results"]')
     expect(results.attributes('aria-busy')).toBe('true')
-    expect(results.find('[data-ui="suite-results-loading"]').classes()).toContain(
-      'suite-state--loading',
-    )
-    expect(results.find('.suite-grid').exists()).toBe(false)
+    expect(results.find('[data-ui="suite-results-loading"]').exists()).toBe(false)
+    expect(results.get('.suite-grid').element).toBe(grid)
     expect(wrapper.find('[data-ui="suite-refresh"]').attributes('disabled')).toBeDefined()
   })
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { NodeSummary } from '@/stores/node'
 import type { NodePrecheckResponse } from '@/api/modules/nodes'
@@ -85,6 +85,44 @@ const targetLabel = computed(() =>
   ].join(' · '),
 )
 const form = computed(() => props.form)
+const validationId = useId()
+const attempted = ref(false)
+/** 只校验当前认证方式可见的字段，输入修正后立即解除错误。 */
+const errors = computed(() => {
+  const result: Partial<Record<keyof NodeCreateFormModel, string>> = {}
+  if (!attempted.value) return result
+  const data = form.value
+  if (!data.addr.trim()) result.addr = t('app.nodes.create.addrRequired')
+  if (!data.user.trim()) result.user = t('app.nodes.create.userRequired')
+  if (data.authMode === 'password' && !data.pwd.trim())
+    result.pwd = t('app.nodes.create.passwordRequired')
+  if (data.authMode === 'key' && !data.privateKey.trim())
+    result.privateKey = t('app.nodes.create.privateKeyRequired')
+  if (data.veydeckUrl.trim()) {
+    try {
+      const url = new URL(data.veydeckUrl.trim())
+      if (url.protocol !== 'https:')
+        result.veydeckUrl = t('app.nodes.create.veydeckUrlHttpsRequired')
+      else if (url.pathname !== '/' || url.search || url.hash)
+        result.veydeckUrl = t('app.nodes.create.veydeckUrlBaseRequired')
+    } catch {
+      result.veydeckUrl = t('app.nodes.create.veydeckUrlInvalid')
+    }
+  }
+  return result
+})
+
+/** 仅在用户提交时聚焦首个无效输入，日常编辑不抢焦点。 */
+async function requestPrecheck() {
+  attempted.value = true
+  if (Object.keys(errors.value).length) {
+    await nextTick()
+    body.value?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
+    return
+  }
+  attempted.value = false
+  emit('precheck')
+}
 const titleElement = ref<HTMLHeadingElement | null>(null)
 
 /** 阶段切换后将键盘焦点移动到工作台标题。 */
@@ -279,7 +317,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
         v-if="phase === 'create'"
         class="node-create-form"
         :inert="precheckSubmitting"
-        @submit.prevent
+        @submit.prevent="requestPrecheck"
       >
         <section class="form-section">
           <h3>{{ t('app.nodes.sections.basic') }}</h3>
@@ -287,14 +325,36 @@ function precheckStatusText(status: PrecheckItemStatus) {
             <VeyFormItem :label="t('app.nodes.create.name')">
               <VeyInput v-model="form.name" data-ui="node-create-name" />
             </VeyFormItem>
-            <VeyFormItem :label="t('app.nodes.create.addr')">
-              <VeyInput v-model="form.addr" data-ui="node-create-address" />
+            <VeyFormItem
+              :for="validationId + '-addr-input'"
+              :error="errors.addr"
+              :error-id="validationId + '-addr'"
+              :label="t('app.nodes.create.addr')"
+            >
+              <VeyInput
+                :id="validationId + '-addr-input'"
+                :invalid="!!errors.addr"
+                :aria-describedby="errors.addr ? validationId + '-addr' : undefined"
+                v-model="form.addr"
+                data-ui="node-create-address"
+              />
             </VeyFormItem>
             <VeyFormItem :label="t('app.nodes.create.port')">
               <VeyInput v-model="form.port" />
             </VeyFormItem>
-            <VeyFormItem :label="t('app.nodes.create.user')">
-              <VeyInput v-model="form.user" autocomplete="username" />
+            <VeyFormItem
+              :for="validationId + '-user-input'"
+              :error="errors.user"
+              :error-id="validationId + '-user'"
+              :label="t('app.nodes.create.user')"
+            >
+              <VeyInput
+                :id="validationId + '-user-input'"
+                :invalid="!!errors.user"
+                :aria-describedby="errors.user ? validationId + '-user' : undefined"
+                v-model="form.user"
+                autocomplete="username"
+              />
             </VeyFormItem>
           </div>
         </section>
@@ -312,11 +372,17 @@ function precheckStatusText(status: PrecheckItemStatus) {
               />
             </VeyFormItem>
             <VeyFormItem
+              :for="validationId + '-pwd-input'"
+              :error="errors.pwd"
+              :error-id="validationId + '-pwd'"
               v-if="form.authMode === 'password'"
               :label="t('app.nodes.create.password')"
             >
               <input type="text" autocomplete="username" hidden />
               <VeyInput
+                :id="validationId + '-pwd-input'"
+                :invalid="!!errors.pwd"
+                :aria-describedby="errors.pwd ? validationId + '-pwd' : undefined"
                 v-model="form.pwd"
                 type="password"
                 show-password
@@ -333,11 +399,17 @@ function precheckStatusText(status: PrecheckItemStatus) {
               />
             </VeyFormItem>
             <VeyFormItem
+              :for="validationId + '-privateKey-input'"
+              :error="errors.privateKey"
+              :error-id="validationId + '-privateKey'"
               v-if="form.authMode === 'key'"
               :label="t('app.nodes.create.privateKey')"
               class="grid-col-2"
             >
               <VeyInput
+                :id="validationId + '-privateKey-input'"
+                :invalid="!!errors.privateKey"
+                :aria-describedby="errors.privateKey ? validationId + '-privateKey' : undefined"
                 v-model="form.privateKey"
                 :placeholder="t('app.nodes.create.privateKeyPlaceholder')"
               />
@@ -382,8 +454,17 @@ function precheckStatusText(status: PrecheckItemStatus) {
                 :placeholder="t('app.nodes.create.installDirPlaceholder')"
               />
             </VeyFormItem>
-            <VeyFormItem :label="t('app.nodes.create.veydeckUrl')" class="grid-col-2">
+            <VeyFormItem
+              :for="validationId + '-veydeckUrl-input'"
+              :error="errors.veydeckUrl"
+              :error-id="validationId + '-veydeckUrl'"
+              :label="t('app.nodes.create.veydeckUrl')"
+              class="grid-col-2"
+            >
               <VeyInput
+                :id="validationId + '-veydeckUrl-input'"
+                :invalid="!!errors.veydeckUrl"
+                :aria-describedby="errors.veydeckUrl ? validationId + '-veydeckUrl' : undefined"
                 v-model="form.veydeckUrl"
                 :placeholder="t('app.nodes.create.veydeckUrlPlaceholder')"
               />
@@ -481,7 +562,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
           type="primary"
           :loading="precheckSubmitting"
           data-ui="node-run-precheck"
-          @click="emit('precheck')"
+          @click="requestPrecheck"
         >
           {{ t('app.nodes.create.submit') }}
         </VeyButton>

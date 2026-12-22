@@ -22,14 +22,13 @@ import {
   VeyButton,
   VeyCheckbox,
   VeyDialog,
-  VeyDrawer,
   VeyFormItem,
   VeyInput,
   VeyPagination,
   VeySelect,
   VeyTag,
 } from '@/components/ui'
-import DockerProjectDetailDrawer from './DockerProjectDetailDrawer.vue'
+import DockerProjectDetailDialog from './DockerProjectDetailDialog.vue'
 import DockerProjectDeploymentProgress from './DockerProjectDeploymentProgress.vue'
 import DockerContentWorkspace from './DockerContentWorkspace.vue'
 
@@ -229,7 +228,7 @@ const openDetail = async (name: string) => {
   detailVisible.value = true
   await store.fetchComposeProjectDetail(name)
 }
-/** 复用项目详情抽屉，定位请求不允许触发项目写操作。 */
+/** 复用项目详情对话框，定位请求不允许触发项目写操作。 */
 watch(
   () => props.projectRequest,
   (request) => {
@@ -767,19 +766,21 @@ useErrorToast(() => store.projectDeploymentProgressError, {
       </template>
     </VeyDialog>
 
-    <DockerProjectDetailDrawer
-      v-model="detailVisible"
+    <DockerProjectDetailDialog
+      :visible="detailVisible"
       :project-name="detailProjectName"
       @close="closeDetail"
       @configure="openConfiguration"
       @redeploy="openDeployment"
     />
 
-    <VeyDrawer
-      v-model="configurationVisible"
+    <VeyDialog
+      :visible="configurationVisible"
       :title="t('app.docker.projects.configuration.title', { name: configurationProjectName })"
       width="820px"
-      data-ui="project-configuration-drawer"
+      :close-on-click-overlay="false"
+      class="docker-resource-dialog"
+      data-ui="project-configuration-dialog"
       @close="closeConfiguration"
     >
       <div class="configuration-content" data-slot="body">
@@ -834,7 +835,7 @@ useErrorToast(() => store.projectDeploymentProgressError, {
           >{{ t('common.save') }}</VeyButton
         >
       </template>
-    </VeyDrawer>
+    </VeyDialog>
 
     <VeyDialog
       :visible="deploymentVisible"
@@ -922,8 +923,11 @@ useErrorToast(() => store.projectDeploymentProgressError, {
   flex-direction: column;
   gap: var(--vdl-space-3);
 }
-.project-content,
 .configuration-content {
+  position: relative;
+  min-height: 15rem;
+}
+.project-content {
   position: relative;
   flex: 1;
   min-height: 0;

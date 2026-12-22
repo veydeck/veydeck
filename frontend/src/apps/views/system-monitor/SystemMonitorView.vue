@@ -7,6 +7,7 @@ import { GridComponent, TooltipComponent } from 'echarts/components'
 import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import { buildChartTheme, useThemeStore } from '@/stores/theme'
+import { useToastStore } from '@/stores/toast'
 import { useNodeStore } from '@/stores/node'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import { useSystemMonitor } from '@/composables/useSystemMonitor'
@@ -40,6 +41,17 @@ const paused = computed(
   () => windows.openWindows.find((w) => w.id === props.windowId)?.isMinimized ?? false,
 )
 const { samples, current, status } = useSystemMonitor(nodeId, paused)
+const toast = useToastStore()
+/** 重试期间只计时一次，恢复、最小化或关闭时撤销待发提醒。 */
+watch(
+  status,
+  (state, _, cleanup) => {
+    if (state !== 'reconnecting') return
+    const timer = setTimeout(() => toast.warning(label('streamInterrupted')), 5000)
+    cleanup(() => clearTimeout(timer))
+  },
+  { immediate: true },
+)
 const themeStore = useThemeStore()
 const theme = computed(() => buildChartTheme(themeStore.currentTheme))
 const resources: Resource[] = ['cpu', 'memory', 'diskIo', 'network']
@@ -290,6 +302,7 @@ const missing = computed(() =>
           <VeySelect
             v-if="isIo"
             v-model="device"
+            :disabled="!devices.length"
             class="picker"
             data-ui="monitor-device"
             :aria-label="label(active === 'diskIo' ? 'selectDisk' : 'selectInterface')"
@@ -333,22 +346,24 @@ const missing = computed(() =>
                 :aria-label="label('cpuUsage')"
                 data-ui="cpu-mode"
               >
-                <button
-                  type="button"
+                <VeyButton
+                  size="small"
+                  :type="cpuMode === 'overall' ? 'primary' : 'secondary'"
                   data-ui="cpu-overall"
                   :aria-pressed="cpuMode === 'overall'"
                   @click="selectCpuMode('overall')"
                 >
                   {{ label('overall') }}
-                </button>
-                <button
-                  type="button"
+                </VeyButton>
+                <VeyButton
+                  size="small"
+                  :type="showCores ? 'primary' : 'secondary'"
                   data-ui="cpu-logical"
                   :aria-pressed="showCores"
                   @click="selectCpuMode('cores')"
                 >
                   {{ label('cores') }}
-                </button>
+                </VeyButton>
               </div>
             </template>
             <template v-if="showCores" #body>
@@ -386,8 +401,10 @@ const missing = computed(() =>
         </section>
         <section v-if="isIo" data-ui="device-list">
           <h3>{{ label(active === 'diskIo' ? 'selectDisk' : 'selectInterface') }}</h3>
-          <span v-if="!devices.length">{{ label('noDevice') }}</span>
-          <div class="devices">
+          <span v-if="!devices.length && status === 'live'" data-ui="monitor-no-device">{{
+            label('noDevice')
+          }}</span>
+          <div v-if="devices.length" class="devices">
             <button
               type="button"
               v-for="item in devices"
@@ -405,7 +422,7 @@ const missing = computed(() =>
               >
             </button>
           </div>
-          <p>
+          <p v-if="devices.length">
             {{ label('included') }} ·
             {{
               devices
@@ -433,11 +450,11 @@ const missing = computed(() =>
 nav {
   flex: 0 0 180px;
   overflow: auto;
-  padding: 10px;
+  padding: var(--vdl-space-3);
   border-right: 1px solid var(--vdl-border-default);
   background: var(--vdl-bg-muted);
 }
-button {
+:is(nav, .devices) button {
   font: inherit;
   color: inherit;
   cursor: pointer;
@@ -454,15 +471,15 @@ nav button {
   padding: 10px 12px;
   margin-bottom: 4px;
 }
-button:hover {
+:is(nav, .devices) button:hover {
   background: var(--vdl-bg-card);
   border-color: var(--vdl-border-default);
 }
-button[aria-pressed='true'] {
-  background: color-mix(in srgb, var(--vdl-primary) 10%, transparent);
-  border-color: color-mix(in srgb, var(--vdl-primary) 36%, transparent);
+:is(nav, .devices) button[aria-pressed='true'] {
+  background: var(--vdl-bg-active);
+  border-color: var(--vdl-primary);
 }
-button:focus-visible {
+:is(nav, .devices) button:focus-visible {
   outline: 2px solid var(--vdl-primary);
 }
 nav button:first-child {
@@ -513,7 +530,7 @@ header,
   flex-direction: column;
 }
 header {
-  padding: 10px 16px;
+  padding: var(--vdl-space-3) var(--vdl-space-4);
   min-height: 52px;
   gap: 14px;
   border-bottom: 1px solid var(--vdl-border-default);
@@ -557,12 +574,12 @@ main {
   padding: 12px 16px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--vdl-space-3);
   overflow: auto;
   flex: 1;
 }
 .tools {
-  gap: 12px;
+  gap: var(--vdl-space-3);
   flex-wrap: wrap;
 }
 .picker {
@@ -575,7 +592,7 @@ main {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(2, minmax(164px, 1fr));
   flex: 1;
-  gap: 12px;
+  gap: var(--vdl-space-3);
 }
 .detail .charts {
   min-height: 220px;
@@ -583,7 +600,7 @@ main {
   flex: 1 0 220px;
 }
 .values {
-  gap: 12px;
+  gap: var(--vdl-space-3);
   flex-wrap: wrap;
 }
 .values b {
@@ -617,21 +634,9 @@ section {
 }
 .cpu-mode {
   display: flex;
-  padding: 2px;
+  gap: var(--vdl-space-1);
   margin-left: auto;
-  background: var(--vdl-bg-muted);
-  border: 1px solid var(--vdl-border-default);
-  border-radius: var(--vdl-radius-md);
-}
-.cpu-mode button {
-  font-size: var(--vdl-font-body-sm);
-  padding: 4px 10px;
-  color: var(--vdl-text-secondary);
-  border-radius: var(--vdl-radius-sm);
-}
-.cpu-mode button[aria-pressed='true'] {
-  color: var(--vdl-primary);
-  font-weight: 600;
+  flex-wrap: wrap;
 }
 .bar {
   display: flex;
@@ -648,7 +653,7 @@ section {
 .devices button {
   display: grid;
   gap: 5px;
-  padding: 10px;
+  padding: var(--vdl-space-3);
   border-color: var(--vdl-border-default);
   overflow-wrap: anywhere;
 }
@@ -665,7 +670,7 @@ p {
     padding: 8px;
   }
   main {
-    padding: 10px;
+    padding: var(--vdl-space-3);
   }
   .charts {
     gap: 8px;

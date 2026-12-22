@@ -435,6 +435,8 @@ const en = {
       confirmUpgrade: 'Confirm upgrade',
       upgradeHint:
         'Upgrade from {old} to {next} with brief downtime. Volumes and running state are preserved. Back up your data first. Rollback cannot undo data changes.',
+      restoreTasksFailed: 'Could not load active installations. Reopen Suite Center to retry.',
+      upgradePollFailed: 'Could not read suite upgrade progress. Retrying automatically.',
       upgradeError: 'Upgrade incomplete. Check the instance or resume the upgrade.',
       resume: 'Resume upgrade',
 
@@ -2076,6 +2078,7 @@ const en = {
       live: 'Live',
       paused: 'Paused',
       connecting: 'Connecting',
+      streamInterrupted: 'System monitor disconnected. Reconnecting automatically.',
       reconnecting: 'Disconnected · Retrying',
       session: 'This session · Last 5 minutes',
       uptime: 'Uptime',

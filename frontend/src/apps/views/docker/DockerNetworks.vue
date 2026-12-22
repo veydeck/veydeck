@@ -12,7 +12,7 @@ import {
   VeyAlert,
   VeyButton,
   VeyDescriptions,
-  VeyDrawer,
+  VeyDialog,
   VeyEmpty,
   VeyFormItem,
   VeyInput,
@@ -606,11 +606,12 @@ useErrorToast(() => (detailVisible.value ? store.networkDetailError : null), {
       </template>
     </DockerContentWorkspace>
 
-    <VeyDrawer
-      v-model="detailVisible"
+    <VeyDialog
+      :visible="detailVisible"
       :title="t('app.docker.networks.detail.title')"
       width="780px"
-      data-ui="network-detail-drawer"
+      class="docker-resource-dialog"
+      data-ui="network-detail-dialog"
       @close="closeDetail"
     >
       <div class="detail-content" data-slot="detail">
@@ -690,7 +691,7 @@ useErrorToast(() => (detailVisible.value ? store.networkDetailError : null), {
         </div>
         <DockerInitialLoading :loading="store.networkDetailLoading && !currentDetail" />
       </div>
-    </VeyDrawer>
+    </VeyDialog>
   </div>
 </template>
 

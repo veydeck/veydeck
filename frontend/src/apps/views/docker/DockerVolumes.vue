@@ -12,7 +12,7 @@ import {
   VeyAlert,
   VeyButton,
   VeyDescriptions,
-  VeyDrawer,
+  VeyDialog,
   VeyEmpty,
   VeyFormItem,
   VeyInput,
@@ -409,11 +409,12 @@ useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
       </template>
     </DockerContentWorkspace>
 
-    <VeyDrawer
-      v-model="detailVisible"
+    <VeyDialog
+      :visible="detailVisible"
       :title="t('app.docker.volumes.detail.title')"
       width="760px"
-      data-ui="volume-detail-drawer"
+      class="docker-resource-dialog"
+      data-ui="volume-detail-dialog"
       @close="closeDetail"
     >
       <div class="detail-content" data-slot="detail">
@@ -457,7 +458,7 @@ useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
         </div>
         <DockerInitialLoading :loading="store.volumeDetailLoading && !currentDetail" />
       </div>
-    </VeyDrawer>
+    </VeyDialog>
   </div>
 </template>
 
@@ -469,6 +470,10 @@ useErrorToast(() => (createVisible.value ? store.volumeCreateError : null))
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-3);
+}
+.detail-content {
+  position: relative;
+  min-height: 15rem;
 }
 .volume-table-shell {
   position: relative;

@@ -1,3 +1,4 @@
+import { useToastStore } from '@/stores/toast'
 import { defineComponent } from 'vue'
 import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
@@ -17,6 +18,7 @@ import {
 } from '@/apps/views/suite-center/useSuiteCenter'
 
 const api = vi.hoisted(() => ({
+  upgrades: vi.fn(),
   fetchSuites: vi.fn(),
   fetchInstallTasks: vi.fn(),
   fetchInstallProgress: vi.fn(),
@@ -131,6 +133,7 @@ function mountHarness() {
       zh: {
         app: {
           suiteCenter: {
+            upgradePollFailed: '无法获取升级进度',
             installOperationTitle: '安装 {name}',
             messages: {
               loadFailed: '加载失败',
@@ -171,6 +174,39 @@ describe('useSuiteCenter', () => {
     vi.useRealTimers()
   })
 
+  it('有效空目录刷新失败时保留原画面，自动故障去重，手动重试独立反馈', async () => {
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    const notifications = useToastStore().activeNotifications
+    expect(wrapper.vm.phase).toBe('empty')
+    api.fetchSuites.mockResolvedValue(failedResponse)
+    await wrapper.vm.refreshSuites()
+    await wrapper.vm.refreshSuites()
+    expect(notifications).toHaveLength(1)
+    await wrapper.vm.syncOnline()
+    expect(notifications).toHaveLength(2)
+    expect(wrapper.vm.phase).toBe('empty')
+    expect(wrapper.vm.syncing).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('已有目录在请求中保留，迟到的失败不能覆盖后续成功结果', async () => {
+    startingSuite()
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    const pending = deferred<typeof failedResponse>()
+    api.fetchSuites.mockImplementationOnce(() => pending.promise)
+    const refresh = wrapper.vm.syncOnline()
+    expect(wrapper.vm.phase).toBe('ready')
+    expect(wrapper.vm.syncing).toBe(true)
+    await wrapper.vm.refreshSuites()
+    pending.resolve(failedResponse)
+    await refresh
+    expect(wrapper.vm.phase).toBe('ready')
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   /** 构造已启用、探针正在启动的实例，健康结果由各用例推进。 */
   function startingSuite() {
     api.fetchSuites.mockResolvedValue(
@@ -201,6 +237,7 @@ describe('useSuiteCenter', () => {
     healthRequest.mockResolvedValueOnce({ success: false, message: '连接超时' })
     await wrapper.vm.refreshHealth()
     expect(wrapper.vm.healthError).toBe('连接超时')
+    expect(wrapper.vm.health['instance-web']).toBeDefined()
     expect(wrapper.vm.checkingHealth).toBe(false)
     await wrapper.vm.refreshHealth()
     expect(wrapper.vm.healthError).toBe('')
@@ -359,10 +396,11 @@ describe('useSuiteCenter', () => {
     second.unmount()
   })
 
-  it('连续三次轮询失败后显示内联错误', async () => {
+  it('连续轮询失败只提示一次并保留重试入口', async () => {
     api.fetchInstallTasks.mockResolvedValue(response([task()]))
     api.fetchInstallProgress.mockResolvedValue(failedResponse)
     const { wrapper } = mountHarness()
+    const notify = vi.spyOn(useToastStore(), 'error')
     await flushPromises()
     await vi.advanceTimersByTimeAsync(1000)
     await flushPromises()
@@ -370,6 +408,31 @@ describe('useSuiteCenter', () => {
     await flushPromises()
 
     expect(wrapper.vm.pollingErrors['task-1']).toBe('轮询失败')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(notify).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('升级轮询连续失败与目录刷新均保留进度，恢复后再次失败才重新提醒', async () => {
+    api.fetchSuites.mockResolvedValue(
+      response({
+        catalog: [suite('web')],
+        instances: [{ ...instance('web'), status: 'upgrading' }],
+      }),
+    )
+    const running = response([{ status: 'running', finishedAt: null }])
+    api.upgrades.mockResolvedValueOnce(running).mockResolvedValue(failedResponse)
+    const { wrapper } = mountHarness()
+    const report = vi.spyOn(useToastStore(), 'error')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5000)
+    await wrapper.vm.refreshSuites()
+    await flushPromises()
+    expect(wrapper.vm.upgrades['instance-web']?.status).toBe('running')
+    expect(report).toHaveBeenCalledTimes(1)
+    api.upgrades.mockResolvedValueOnce(running)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(report).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 

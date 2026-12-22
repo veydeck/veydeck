@@ -1,4 +1,5 @@
-import { ref, watch } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
+import { useToastStore } from '@/stores/toast'
 import { defineStore } from 'pinia'
 import { useI18n } from 'vue-i18n'
 import { nodesApi, type NodeSummaryResponse } from '@/api/modules/nodes'
@@ -114,6 +115,19 @@ export const useNodeStore = defineStore('node', () => {
     lastSeenAt: node.lastSeenAt,
   })
 
+  const toast = useToastStore()
+  let refreshFailed = false
+  let refreshGeneration = 0
+
+  /** 自动刷新按连续故障提示一次，手动操作由调用者独立反馈。 */
+  async function autoRefresh() {
+    const generation = refreshGeneration
+    const success = await refreshNodes().catch(() => false)
+    if (generation !== refreshGeneration || success !== false || refreshFailed) return
+    refreshFailed = true
+    toast.error(t('app.nodes.browser.refreshFailed'))
+  }
+
   const refreshNodes = async () => {
     if (isFetching.value) return
     isFetching.value = true
@@ -121,6 +135,7 @@ export const useNodeStore = defineStore('node', () => {
       const response = await nodesApi.list()
       if (!response.success || !response.data) return false
       const mapped = response.data.map(mapNodeSummary)
+      refreshFailed = false
       setNodes(mapped)
       return true
     } finally {
@@ -133,23 +148,27 @@ export const useNodeStore = defineStore('node', () => {
     if (intervalMs !== undefined) {
       autoRefreshInterval.value = intervalMs
     }
+    refreshGeneration++
     if (refreshTimer) {
       window.clearInterval(refreshTimer)
       refreshTimer = null
     }
     if (autoRefreshInterval.value <= 0) return
 
-    void refreshNodes().catch(() => undefined)
+    void autoRefresh()
     refreshTimer = window.setInterval(() => {
-      void refreshNodes().catch(() => undefined)
+      void autoRefresh()
     }, autoRefreshInterval.value)
   }
 
   const stopAutoRefresh = () => {
+    refreshGeneration++
     if (!refreshTimer) return
     window.clearInterval(refreshTimer)
     refreshTimer = null
   }
+
+  onScopeDispose(stopAutoRefresh)
 
   watch(locale, () => {
     if (nodes.value.length !== 1 || nodes.value[0]?.id !== 'local') return

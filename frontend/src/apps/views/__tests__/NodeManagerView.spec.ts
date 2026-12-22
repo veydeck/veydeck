@@ -159,6 +159,24 @@ describe('NodeManagerView', () => {
     vi.mocked(upgradesApi.listReleases).mockResolvedValue(response([]) as never)
   })
 
+  it('新增节点校验在字段旁提示并聚焦首个错误，不重复弹出 Toast', async () => {
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=node-create]').trigger('click')
+    await wrapper.get('[data-ui=node-run-precheck]').trigger('click')
+    await flushPromises()
+    const address = wrapper.get('[data-ui=node-create-address] input')
+    expect(document.activeElement).toBe(address.element)
+    expect(address.attributes('aria-invalid')).toBe('true')
+    expect(document.getElementById(address.attributes('aria-describedby')!)?.textContent).toContain(
+      zh.app.nodes.create.addrRequired,
+    )
+    expect(nodesApi.precheck).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    await address.setValue('192.0.2.1')
+    expect(address.attributes('aria-invalid')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('节点同步只使用后端允许的主控版本，并明确提交节点范围', async () => {
     nodeStore.nodes.push({
       id: 'node-1',

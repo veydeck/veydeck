@@ -11,15 +11,7 @@ import type {
   SuiteInstallTaskResponse,
   SuiteInstanceSummary,
 } from '@/api/interface/suites'
-import {
-  VeyButton,
-  VeyEmpty,
-  VeySidebar,
-  VeyToolbar,
-  VeyInput,
-  VeyLoading,
-  VeySelect,
-} from '@/components/ui'
+import { VeyButton, VeyEmpty, VeySidebar, VeyToolbar, VeyInput, VeySelect } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { useNodeStore } from '@/stores/node'
 import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
@@ -56,7 +48,6 @@ const {
   onlineEnabled,
   syncOnline,
   syncing,
-  syncError,
   refreshedAt,
   toggleOnline,
   upgradeSuite,
@@ -77,7 +68,6 @@ const {
   installSuite,
   instances,
   isOperating,
-  loadError,
   phase,
   pollingErrors,
   refreshSuites,
@@ -94,7 +84,7 @@ const statusFilter = ref<SuiteStatusFilter>('all')
 const searchQuery = ref('')
 const selectedSuiteId = ref('')
 const importing = ref(false)
-const navigationLocked = computed(() => importing.value || refreshing.value)
+const navigationLocked = computed(() => importing.value)
 const viewMode = ref<'list' | 'import' | 'storage'>('list')
 const deleteTarget = ref<SuiteCatalogItem | null>(null)
 const deletePackageId = ref<string>()
@@ -500,29 +490,24 @@ watch(currentNodeId, () => {
           {{ t('app.suiteCenter.offlineHint') }}
         </div>
         <div
-          v-if="onlineEnabled && syncError && !libraryMode"
-          class="notice"
-          role="alert"
-          data-ui="suite-sync-error"
-        >
-          {{ t('app.suiteCenter.syncError') }}
-        </div>
-        <div
           class="suite-results"
           data-slot="suite-results"
           :aria-busy="refreshing || phase === 'loading'"
         >
           <div
-            v-if="refreshing || phase === 'loading'"
+            v-if="phase === 'loading'"
             class="suite-state suite-state--loading"
             data-ui="suite-results-loading"
-            aria-live="polite"
+            role="status"
+            :aria-label="t('app.suiteCenter.loading')"
           >
-            <VeyLoading :loading="true" :text="t('app.suiteCenter.loading')" />
+            <span v-for="n in 3" :key="n" />
           </div>
           <div v-else-if="phase === 'error'" class="suite-state" data-ui="suite-load-error">
-            <VeyEmpty :description="loadError" icon="alert-circle" />
-            <VeyButton type="secondary" @click="refreshSuites()">{{ t('common.retry') }}</VeyButton>
+            <VeyEmpty :description="t('app.suiteCenter.messages.loadFailed')" icon="alert-circle" />
+            <VeyButton type="secondary" @click="refreshSuites({ manual: true })">{{
+              t('common.retry')
+            }}</VeyButton>
           </div>
           <div v-else-if="phase === 'empty'" class="suite-state" data-ui="suite-empty-catalog">
             <SuiteChannelNotice
@@ -575,7 +560,7 @@ watch(currentNodeId, () => {
         v-model:busy="importing"
         :upload="importSuite"
         @back="closeImport"
-        @complete="refreshSuites({ showLoading: false })"
+        @complete="refreshSuites()"
       />
     </main>
 
@@ -643,7 +628,7 @@ watch(currentNodeId, () => {
       :checking-health="checkingHealth"
       :health-updated-at="healthUpdatedAt"
       :health-error="healthError"
-      @refresh-health="refreshHealth"
+      @refresh-health="refreshHealth(true)"
       :resolve-node="nodeName"
       :library="libraryMode"
       :failure="selectedCard?.failure"
@@ -858,7 +843,21 @@ watch(currentNodeId, () => {
 }
 
 .suite-state--loading {
-  place-items: stretch;
+  align-content: start;
+  justify-items: stretch;
+  overflow: hidden;
+}
+.suite-state--loading span {
+  background: var(--vdl-bg-muted);
+  border-radius: var(--vdl-radius-md);
+  height: 5rem;
+  visibility: hidden;
+  animation: show-placeholder 0s 300ms forwards;
+}
+@keyframes show-placeholder {
+  to {
+    visibility: visible;
+  }
 }
 
 @container (max-width: 760px) {

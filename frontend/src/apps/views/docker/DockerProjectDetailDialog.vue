@@ -2,7 +2,7 @@
 import { useErrorToast } from '@/composables/useErrorToast'
 import DockerLoadFailure from './DockerLoadFailure.vue'
 import DockerInitialLoading from './DockerInitialLoading.vue'
-/** Docker Compose 项目详情抽屉，只展示服务事实并提供项目级操作。 */
+/** Docker Compose 项目详情对话框，只展示服务事实并提供项目级操作。 */
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useDockerStore } from '@/stores/docker'
@@ -13,20 +13,18 @@ import {
   VeyButton,
   VeyDescriptions,
   VeyDialog,
-  VeyDrawer,
   VeyEmpty,
   VeyFormItem,
   VeyInput,
   VeyTag,
 } from '@/components/ui'
 
-const props = defineProps<{ projectName: string }>()
+const props = defineProps<{ projectName: string; visible: boolean }>()
 const emit = defineEmits<{
   (event: 'close'): void
   (event: 'configure', name: string): void
   (event: 'redeploy', name: string): void
 }>()
-const visible = defineModel<boolean>({ required: true })
 const { t } = useI18n()
 const store = useDockerStore()
 const scaleVisible = ref(false)
@@ -117,17 +115,18 @@ const submitScale = async () => {
     scaleVisible.value = false
   }
 }
-useErrorToast(() => (visible.value ? store.projectDetailError : null), {
+useErrorToast(() => (props.visible ? store.projectDetailError : null), {
   title: () => t('app.docker.projects.detail.loadFailed'),
 })
 </script>
 
 <template>
-  <VeyDrawer
-    v-model="visible"
+  <VeyDialog
+    :visible="visible"
     :title="t('app.docker.projects.detail.title', { name: projectName })"
     width="860px"
-    data-ui="project-detail-drawer"
+    class="docker-resource-dialog"
+    data-ui="project-detail-dialog"
     @close="emit('close')"
   >
     <div class="project-detail" data-slot="detail">
@@ -259,18 +258,19 @@ useErrorToast(() => (visible.value ? store.projectDetailError : null), {
         >
       </template>
     </VeyDialog>
-  </VeyDrawer>
+  </VeyDialog>
 </template>
 
 <style scoped>
 .project-detail {
   position: relative;
-  min-height: 100%;
+  min-height: 15rem;
   display: flex;
   flex-direction: column;
   gap: var(--vdl-space-4);
 }
 .detail-actions {
+  flex-wrap: wrap;
   display: flex;
   justify-content: flex-end;
   gap: var(--vdl-space-2);

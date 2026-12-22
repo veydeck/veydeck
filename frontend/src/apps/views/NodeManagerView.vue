@@ -58,7 +58,6 @@ const editTarget = ref<NodeSummary | null>(null)
 const precheckSubmitting = ref(false)
 const editSubmitting = ref(false)
 const editDetailLoading = ref(false)
-const editError = ref('')
 const isCheckDrawerVisible = ref(false)
 const checkDetail = ref<NodeCheckResponse | null>(null)
 const checkDetailTarget = ref<NodeSummary | null>(null)
@@ -263,10 +262,10 @@ async function manualRefresh() {
     refreshDelayed.value = true
   }, 300)
   try {
-    if ((await nodeStore.refreshNodes()) === false)
+    if ((await nodeStore.refreshNodes()) === false && refreshActive.value)
       toastStore.error(t('app.nodes.browser.refreshFailed'))
   } catch {
-    toastStore.error(t('app.nodes.browser.refreshFailed'))
+    if (refreshActive.value) toastStore.error(t('app.nodes.browser.refreshFailed'))
   } finally {
     window.clearTimeout(feedbackTimer)
     refreshActive.value = false
@@ -496,10 +495,13 @@ const loadSelectedNodeDetail = async (silent = false) => {
   try {
     const res = await nodesApi.detail(nodeId)
     if (request !== detailRequest || detailNodeId.value !== nodeId) return
-    detailError.value = !res.success || !res.data
-    if (res.success && res.data) selectedNodeDetail.value = res.data
+    if (!res.success || !res.data) throw new Error()
+    detailError.value = false
+    selectedNodeDetail.value = res.data
   } catch {
-    if (request === detailRequest) detailError.value = true
+    if (request !== detailRequest || detailNodeId.value !== nodeId) return
+    if (!silent || !detailError.value) toastStore.error(t('app.nodes.detailLoadFailed'))
+    detailError.value = true
   } finally {
     if (request === detailRequest) {
       loadingDetailId = null
@@ -651,51 +653,11 @@ const returnToCreate = () => {
   activeView.value = 'create'
 }
 
-const validateCreateForm = () => {
-  if (createForm.addr.trim() === '') {
-    toastStore.error(t('app.nodes.create.addrRequired'))
-    return false
-  }
-  if (createForm.user.trim() === '') {
-    toastStore.error(t('app.nodes.create.userRequired'))
-    return false
-  }
-  if (createForm.authMode === 'password' && createForm.pwd.trim() === '') {
-    toastStore.error(t('app.nodes.create.passwordRequired'))
-    return false
-  }
-  if (createForm.authMode === 'key' && createForm.privateKey.trim() === '') {
-    toastStore.error(t('app.nodes.create.privateKeyRequired'))
-    return false
-  }
-  if (createForm.veydeckUrl.trim() !== '') {
-    try {
-      const url = new URL(createForm.veydeckUrl.trim())
-      if (url.protocol !== 'https:') {
-        toastStore.error(t('app.nodes.create.veydeckUrlHttpsRequired'))
-        return false
-      }
-      if (url.pathname !== '/' || url.search !== '' || url.hash !== '') {
-        toastStore.error(t('app.nodes.create.veydeckUrlBaseRequired'))
-        return false
-      }
-    } catch {
-      toastStore.error(t('app.nodes.create.veydeckUrlInvalid'))
-      return false
-    }
-  }
-  return true
-}
-
 const submitCreate = async () => {
   if (precheckSubmitting.value) return
   precheckSubmitting.value = true
   precheckResult.value = null
   deployError.value = ''
-  if (!validateCreateForm()) {
-    precheckSubmitting.value = false
-    return
-  }
   const groupId = createForm.groupId === 'custom' ? createForm.groupCustom : createForm.groupId
   const payload = {
     name: createForm.name || undefined,
@@ -778,7 +740,6 @@ const startEdit = async (node: NodeSummary) => {
   isEditActive.value = true
   editTarget.value = node
   const request = ++editRequest
-  editError.value = ''
   const parsed = parseAddress(node.address)
 
   // 默认初始占位
@@ -852,14 +813,20 @@ const startEdit = async (node: NodeSummary) => {
 
 const cancelEdit = () => {
   editRequest++
+  editSubmitting.value = false
   editDetailLoading.value = false
   editTarget.value = null
-  editError.value = ''
   isEditActive.value = false
 }
 
 const submitEdit = async () => {
-  if (editDetailLoading.value || !editTarget.value?.id || editTarget.value.id === 'local') return
+  if (
+    editSubmitting.value ||
+    editDetailLoading.value ||
+    !editTarget.value?.id ||
+    editTarget.value.id === 'local'
+  )
+    return
 
   // 检查表单是否有改动。如果没有改动，直接关闭弹窗返回，不发送请求
   if (JSON.stringify(editForm) === originalFormJson) {
@@ -870,8 +837,8 @@ const submitEdit = async () => {
   const originalForm = JSON.parse(originalFormJson)
   const isVeydeckUrlChanged = editForm.veydeckUrl !== originalForm.veydeckUrl
 
+  const request = editRequest
   editSubmitting.value = true
-  editError.value = ''
   const payload = {
     name: editForm.name || undefined,
     groupId: editForm.groupId === 'custom' ? editForm.groupCustom || 'default' : 'default',
@@ -894,17 +861,17 @@ const submitEdit = async () => {
   }
   try {
     const res = await nodesApi.update(editTarget.value.id, payload)
+    if (request !== editRequest) return
     if (!res.success) {
       const msg = res.message || t('app.nodes.edit.failed')
       toastStore.error(msg)
-      editError.value = msg
       editSubmitting.value = false
       return
     }
   } catch {
+    if (request !== editRequest) return
     const msg = t('app.nodes.edit.failed')
     toastStore.error(msg)
-    editError.value = msg
     editSubmitting.value = false
     return
   }
@@ -1248,6 +1215,7 @@ watch(
 )
 
 onUnmounted(() => {
+  refreshActive.value = false
   window.clearTimeout(feedbackTimer)
   editRequest++
   nodeStore.startAutoRefresh(10000)
@@ -1654,7 +1622,7 @@ onMounted(() => {
           </div>
           <p v-if="detailNode.description">{{ detailNode.description }}</p>
         </div>
-        <VeyAlert v-if="detailError" type="error" :title="t('app.nodes.detailLoadFailed')" />
+
         <VeyButton v-if="detailError" type="secondary" @click="loadSelectedNodeDetail()">{{
           t('common.retry')
         }}</VeyButton>
@@ -1821,8 +1789,6 @@ onMounted(() => {
             </VeyFormItem>
           </div>
         </div>
-
-        <VeyAlert v-if="editError" :title="editError" type="error" show-icon />
       </form>
 
       <template #footer>

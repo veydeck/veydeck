@@ -1,3 +1,4 @@
+import { useToastStore } from '@/stores/toast'
 /** 验证概览、详情共享实时订阅及同节点导航。 */
 import { mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
@@ -106,4 +107,51 @@ it('CPU 默认展示总体利用率，逻辑核心沿用采样并在断流处分
   expect(wrapper.find('[data-ui="cpu-cores"]').exists()).toBe(false)
   expect(mocks.connect).toHaveBeenCalledTimes(1)
   wrapper.unmount()
+})
+
+it('等待首帧或重连不显示空设备，持续断流只提醒一次，恢复后重新计时', async () => {
+  vi.useFakeTimers()
+  const sockets: WebSocket[] = []
+  mocks.connect.mockImplementation(() => {
+    const socket = { close: vi.fn() } as unknown as WebSocket
+    sockets.push(socket)
+    return socket
+  })
+  const pinia = createPinia()
+  const wrapper = mount(SystemMonitorView, {
+    global: { plugins: [pinia, createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+  })
+  try {
+    const warning = vi.spyOn(useToastStore(pinia), 'warning')
+    await wrapper.get('button[data-resource="network"]').trigger('click')
+    expect(wrapper.find('[data-ui=monitor-no-device]').exists()).toBe(false)
+    sockets[0]!.onclose!(new CloseEvent('close'))
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(warning).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(warning).toHaveBeenCalledTimes(1)
+    sockets.at(-1)!.onmessage!(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          sampledAt: 1000,
+          cpu: {},
+          memory: {},
+          cores: {},
+          interfaces: [],
+          disks: [],
+          load: [],
+        }),
+      }),
+    )
+    await nextTick()
+    expect(wrapper.find('[data-ui=monitor-no-device]').exists()).toBe(true)
+    sockets.at(-1)!.onclose!(new CloseEvent('close'))
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(warning).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
 })

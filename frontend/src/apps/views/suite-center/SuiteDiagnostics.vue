@@ -155,8 +155,8 @@ function openProject() {
       >
     </header>
     <div v-if="offline">{{ t('app.suiteCenter.nodeUnavailable') }}</div>
-    <div v-else-if="!loading && (error || !snapshot)" role="alert">
-      {{ error || t('app.suiteCenter.readError') }}
+    <div v-else-if="!loading && !snapshot" role="alert">
+      {{ t('app.suiteCenter.readError') }}
     </div>
     <template v-else-if="snapshot">
       <div v-if="!snapshot.containers.length">{{ t('app.suiteCenter.noContainers') }}</div>

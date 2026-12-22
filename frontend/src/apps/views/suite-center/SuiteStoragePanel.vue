@@ -59,8 +59,7 @@ function resourceName(project: string, volume: string | null) {
     .join(' · ')
 }
 const writing = ref(false)
-const failed = ref(false)
-const backupError = ref(false)
+
 const confirmRestore = ref('')
 const stopped = computed(() => ['disabled', 'installed'].includes(props.instance?.status ?? ''))
 /** 绑定操作时看到的节点和版本，避免旧的确认动作覆盖其他实例。 */
@@ -79,9 +78,8 @@ async function readBackups() {
     if (token !== snapshotRequest) return
     if (!result.success || !result.data) throw new Error(result.message)
     backups.value = result.data
-    backupError.value = false
   } catch {
-    if (token === snapshotRequest) backupError.value = true
+    if (token === snapshotRequest) toast.error(t('app.suiteCenter.backupError'))
   }
 }
 /** 恢复需要用户再次确认，提交后刷新快照以显示自动保留的恢复点。 */
@@ -94,7 +92,7 @@ async function changeData(volume: string | null, id?: string) {
   const token = identity
   const api = dockerApi.forNode(props.nodeId)
   writing.value = true
-  failed.value = false
+
   confirmRestore.value = ''
   try {
     const result = id
@@ -105,7 +103,7 @@ async function changeData(volume: string | null, id?: string) {
       await Promise.all([readBackups(), load()])
     }
   } catch {
-    if (token === identity) failed.value = true
+    if (token === identity) toast.error(t('app.suiteCenter.backupError'))
   } finally {
     if (token === identity) writing.value = false
   }
@@ -121,7 +119,7 @@ watch(
   () => {
     identity++
     backups.value = []
-    failed.value = backupError.value = writing.value = false
+    writing.value = false
     confirmRestore.value = ''
     void readBackups()
   },
@@ -163,8 +161,8 @@ async function load(measure = false) {
     partial.value = result.data.partial
   } catch {
     if (current !== sequence) return
-    if (loaded.value) toast.error(t('app.suiteCenter.readError'))
-    else error.value = true
+    toast.error(t('app.suiteCenter.readError'))
+    if (!loaded.value) error.value = true
   } finally {
     if (current === sequence) {
       clearTimeout(feedbackTimer)
@@ -178,6 +176,8 @@ function resourceKey(item: SuiteStorage) {
   return JSON.stringify([item.project, item.volume, item.path])
 }
 onBeforeUnmount(() => {
+  snapshotRequest++
+  identity++
   sequence++
   clearTimeout(feedbackTimer)
 })
@@ -262,7 +262,7 @@ function browse(path: string) {
         :description="t('app.suiteCenter.noData')"
       />
       <small v-if="instance && items.length">{{ t('app.suiteCenter.backupNote') }}</small>
-      <div v-if="failed || backupError" role="alert">{{ t('app.suiteCenter.backupError') }}</div>
+
       <div v-if="writing" role="status">{{ t('app.suiteCenter.backupBusy') }}</div>
       <article
         v-for="item in visible"

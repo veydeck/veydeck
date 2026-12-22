@@ -330,6 +330,11 @@ useErrorToast(() => (overviewActive.value ? store.overviewHistoryError : undefin
 </template>
 
 <style scoped>
+/* 对话框挂载在桌面根部，长资源名需要在关闭按钮前换行。 */
+:global(.docker-resource-dialog) {
+  overflow-wrap: anywhere;
+}
+
 .docker-manager {
   display: flex;
   height: 100%;

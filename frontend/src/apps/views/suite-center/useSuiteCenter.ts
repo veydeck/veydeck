@@ -45,7 +45,7 @@ export interface SuitePackageValidation {
 
 interface RefreshSuitesOptions {
   clearInstances?: boolean
-  showLoading?: boolean
+  manual?: boolean
 }
 
 /** 校验套件包扩展名与前端允许的体积上限。 */
@@ -83,7 +83,8 @@ export function useSuiteCenter() {
   const libraryMode = ref(false)
   const onlineEnabled = ref(false)
   const syncing = ref(false)
-  const syncError = ref(false)
+  let syncSequence = 0
+  let sourceFailed = false
   const refreshedAt = ref<number | null>(null)
   const downloads = ref<Record<string, AbortController>>({})
   const testChannel = ref(false)
@@ -96,10 +97,11 @@ export function useSuiteCenter() {
   const pollingErrors = sharedPollingErrors
   const activeOperations = sharedActiveOperations
   const phase = ref<SuiteCenterPhase>('loading')
-  const loadError = ref('')
+  let loadedContext = ''
+  let failedContext = ''
   const refreshing = ref(false)
   const requestSequence = ref(0)
-  const visibleRefreshSequence = ref<number | null>(null)
+
   const pollTimers = sharedPollTimers
   const pollingTasks = sharedPollingTasks
 
@@ -160,12 +162,11 @@ export function useSuiteCenter() {
   }
 
   /** 每次目录刷新后独立获取节点快照，诊断失败不能阻断本地套件。 */
-  async function refreshHealth() {
+  async function refreshHealth(manual = false) {
     if (disposed) return
     clearTimeout(healthTimer)
     const seq = ++healthSequence
     const node = currentNodeId.value
-    healthError.value = ''
     if (currentNodeUnavailable.value || libraryMode.value || !instances.value.length) {
       resetHealth()
       return
@@ -175,17 +176,19 @@ export function useSuiteCenter() {
       const response = await dockerApi.forNode(node).suiteHealth()
       if (seq !== healthSequence || node !== currentNodeId.value) return
       if (!response.success || !response.data) {
-        health.value = {}
-        healthError.value =
+        const message =
           localizeErrorSummary(response.errorCode, response.message) ||
           t('app.suiteCenter.readError')
+        if (manual || !healthError.value) toastStore.error(message)
+        healthError.value = message
         return
       }
+      healthError.value = ''
       health.value = Object.fromEntries(response.data.map((row) => [row.instanceId, row]))
       healthUpdatedAt.value = Date.now()
     } catch {
       if (seq !== healthSequence || node !== currentNodeId.value) return
-      health.value = {}
+      if (manual || !healthError.value) toastStore.error(t('app.suiteCenter.readError'))
       healthError.value = t('app.suiteCenter.readError')
     } finally {
       if (seq === healthSequence) {
@@ -203,56 +206,56 @@ export function useSuiteCenter() {
   watch(libraryMode, resetHealth)
   watch(currentNodeUnavailable, () => void refreshHealth())
   /** 加载当前节点目录，忽略节点或语言切换产生的过期响应。 */
+  /** 只有同一目录的成功快照才能复用，空目录也属于有效快照。 */
+  function catalogContext() {
+    return JSON.stringify([currentNodeId.value, libraryMode.value, testChannel.value])
+  }
+
   async function refreshSuites(options: RefreshSuitesOptions = {}) {
+    if (disposed) return
     const sequence = ++requestSequence.value
-    const targetNodeId = currentNodeId.value
-    const showLoading = options.showLoading ?? true
+    const context = catalogContext()
+    const current = () => sequence === requestSequence.value && context === catalogContext()
     if (options.clearInstances) {
       instances.value = []
       resetHealth()
     }
-    if (showLoading) {
-      visibleRefreshSequence.value = sequence
-      refreshing.value = true
-      if (catalog.value.length === 0) phase.value = 'loading'
-      loadError.value = ''
+    if (loadedContext !== context) {
+      loadedContext = ''
+      catalog.value = []
+      hiddenPrereleaseSuites.value = 0
+      phase.value = 'loading'
     }
+    refreshing.value = !!options.manual || !loadedContext
     try {
-      const response = await suitesApi.fetchSuites(targetNodeId, libraryMode.value)
-      if (sequence !== requestSequence.value || targetNodeId !== currentNodeId.value) return
-      if (!response.success || !response.data) {
-        if (showLoading || catalog.value.length === 0) {
-          loadError.value = response.message || t('app.suiteCenter.messages.loadFailed')
-          phase.value = 'error'
-        }
-        return
-      }
+      const response = await suitesApi.fetchSuites(currentNodeId.value, libraryMode.value)
+      if (!current()) return
+      if (!response.success || !response.data) throw new Error()
       onlineEnabled.value = !!response.data.onlineEnabled
       if (!libraryMode.value) refreshedAt.value = response.data.refreshedAt ?? null
       testChannel.value = response.data.testChannel
       hiddenPrereleaseSuites.value = response.data.hiddenPrereleaseSuites
       catalog.value = response.data.catalog
       for (const task of Object.values(tasksById.value)) {
-        if (!task.isFinished && task.nodeId === targetNodeId) registerInstallOperation(task)
+        if (!task.isFinished && task.nodeId === currentNodeId.value) registerInstallOperation(task)
       }
       instances.value = normalizeInstances(response.data.instances)
+      loadedContext = catalogContext()
+      failedContext = ''
       void refreshHealth()
       phase.value = catalog.value.length > 0 ? 'ready' : 'empty'
     } catch {
-      if (sequence !== requestSequence.value || targetNodeId !== currentNodeId.value) return
-      if (showLoading || catalog.value.length === 0) {
-        loadError.value = t('app.suiteCenter.messages.loadFailed')
-        phase.value = 'error'
-      }
+      if (!current()) return
+      if (!loadedContext) phase.value = 'error'
+      if (options.manual || failedContext !== context)
+        toastStore.error(t('app.suiteCenter.messages.loadFailed'))
+      failedContext = context
     } finally {
-      if (visibleRefreshSequence.value === sequence) {
-        visibleRefreshSequence.value = null
-        refreshing.value = false
-      }
+      if (sequence === requestSequence.value) refreshing.value = false
     }
   }
 
-  /** 修改全局通道后重新读取服务端推荐，不在浏览器推算可安装性。 */
+  /** 通道切换后重新确认当前可用版本。 */
   async function saveChannel(enabled: boolean) {
     if (savingChannel.value) return false
     savingChannel.value = true
@@ -300,7 +303,8 @@ export function useSuiteCenter() {
   async function restoreActiveTasks(nodeId = currentNodeId.value) {
     try {
       const response = await suitesApi.fetchInstallTasks(nodeId, false)
-      if (!response.success || !response.data) return
+      if (disposed || nodeId !== currentNodeId.value) return
+      if (!response.success || !response.data) throw new Error()
       for (const task of response.data) {
         if (tasksById.value[task.taskId]?.isFinished && !task.isFinished) continue
         registerTask(task)
@@ -308,12 +312,15 @@ export function useSuiteCenter() {
         startInstallPolling(task.taskId)
       }
     } catch {
-      // 恢复失败时仍允许用户浏览套件列表。
+      if (!disposed && nodeId === currentNodeId.value)
+        toastStore.error(t('app.suiteCenter.restoreTasksFailed'))
     }
   }
 
   async function loadCurrentNode(clearInstances = true) {
-    await Promise.all([refreshSuites({ clearInstances }), restoreActiveTasks(currentNodeId.value)])
+    const node = currentNodeId.value
+    await Promise.all([refreshSuites({ clearInstances }), restoreActiveTasks(node)])
+    if (disposed || currentNodeId.value !== node || phase.value === 'error') return
     if (
       onlineEnabled.value &&
       !libraryMode.value &&
@@ -324,39 +331,47 @@ export function useSuiteCenter() {
 
   /** 刷新失败不清空已经展示的版本，也不阻断本地操作。 */
   async function syncOnline(force = true) {
-    if (syncing.value) return
+    if (disposed || syncing.value) return
+    const ticket = ++syncSequence
     syncing.value = true
-    syncError.value = false
     try {
       if (onlineEnabled.value && !libraryMode.value) {
         const result = await suitesApi.refreshOnline(force)
-        syncError.value = !result.success
+        if (!result.success) throw new Error()
+        if (ticket === syncSequence) sourceFailed = false
       }
     } catch {
-      syncError.value = true
+      if (!disposed && ticket === syncSequence) {
+        if (force || !sourceFailed) toastStore.error(t('app.suiteCenter.syncError'))
+        sourceFailed = true
+      }
     } finally {
-      syncing.value = false
-      await refreshSuites({ showLoading: false })
+      if (!disposed && ticket === syncSequence) {
+        await refreshSuites({ manual: force })
+        if (ticket === syncSequence) syncing.value = false
+      }
     }
   }
 
   /** 官方源与测试通道相互独立，开启源不改变版本偏好。 */
   async function toggleOnline() {
-    if (syncing.value) return
+    if (disposed || syncing.value) return
+    const ticket = ++syncSequence
     syncing.value = true
     try {
       const result = await suitesApi.setOnline(!onlineEnabled.value)
+      if (disposed || ticket !== syncSequence) return
       if (!result.success) throw new Error(result.message)
+      sourceFailed = false
       onlineEnabled.value = !onlineEnabled.value
-      syncError.value = false
-      await refreshSuites({ showLoading: false })
+      await refreshSuites()
     } catch {
-      toastStore.error(t('app.suiteCenter.sourceError'))
+      if (!disposed && ticket === syncSequence) toastStore.error(t('app.suiteCenter.sourceError'))
       return
     } finally {
-      syncing.value = false
+      if (ticket === syncSequence) syncing.value = false
     }
-    if (onlineEnabled.value) void syncOnline(false)
+    if (ticket === syncSequence && onlineEnabled.value) void syncOnline(false)
   }
 
   function schedulePoll(taskId: string, delay: number, failures: number) {
@@ -407,7 +422,8 @@ export function useSuiteCenter() {
       }
     } catch {
       const nextFailures = failures + 1
-      if (nextFailures >= 3) {
+      if (nextFailures >= 3 && !pollingErrors.value[taskId]) {
+        toastStore.error(t('app.suiteCenter.messages.pollFailed'))
         pollingErrors.value = {
           ...pollingErrors.value,
           [taskId]: t('app.suiteCenter.messages.pollFailed'),
@@ -432,7 +448,7 @@ export function useSuiteCenter() {
       window.clearTimeout(pollTimers.get(taskId))
       pollTimers.delete(taskId)
     }
-    startInstallPolling(taskId)
+    void pollInstallTask(taskId, 2)
   }
 
   /** 下载完成后才把真实的本地包 ID 交给安装和升级接口。 */
@@ -474,7 +490,7 @@ export function useSuiteCenter() {
       toastStore.error(t('app.suiteCenter.upgradeError'))
     } finally {
       setOperating(suite.suiteId, node, false)
-      await refreshSuites({ showLoading: false })
+      await refreshSuites()
       await windowStore.refreshDesktopState()
     }
   }
@@ -607,7 +623,7 @@ export function useSuiteCenter() {
           item.instanceId === instance.instanceId ? { ...item, status: completedStatus } : item,
         )
       }
-      await refreshSuites({ showLoading: false })
+      await refreshSuites()
       await windowStore.refreshDesktopState()
       return true
     } catch {
@@ -647,21 +663,31 @@ export function useSuiteCenter() {
   }
 
   const refreshCompletedTaskNode = async (nodeId: string) => {
-    if (nodeId === currentNodeId.value) await refreshSuites({ showLoading: false })
+    if (nodeId === currentNodeId.value) await refreshSuites()
   }
 
   /** 仅轮询当前节点的活动升级。失联任务停在待确认，管理员决定何时重试。 */
   const upgrades = ref<Record<string, import('@/api/interface/suites').SuiteUpgradeTask>>({})
+  const interruptedUpgrades = new Set<string>()
   let upgradeSequence = 0
   let upgradeTimer: ReturnType<typeof setTimeout> | undefined
-  watch([instances, currentNodeId], () => {
+  watch([instances, currentNodeId], (_, previous) => {
     const epoch = ++upgradeSequence
     clearTimeout(upgradeTimer)
-    upgrades.value = {}
+    if (previous[1] !== currentNodeId.value) {
+      upgrades.value = {}
+      interruptedUpgrades.clear()
+    }
     const ids = instances.value
       .filter((i) => i.status === 'upgrading' && i.nodeId === currentNodeId.value)
       .map((i) => i.instanceId)
+    // 同一实例刷目录时保留进度，退出升级的实例立即清除。
+    const active = new Set(ids)
+    for (const id of Object.keys(upgrades.value)) if (!active.has(id)) delete upgrades.value[id]
+    for (const id of interruptedUpgrades) if (!active.has(id)) interruptedUpgrades.delete(id)
     if (!ids.length) return
+
+    /** 一次故障只提醒一次，任何有效进度都表示连接已恢复。 */
     async function poll() {
       let again = false
       let done = false
@@ -671,21 +697,24 @@ export function useSuiteCenter() {
             const result = await suitesApi.upgrades(id)
             if (epoch !== upgradeSequence) return
             const task = result.data?.[0]
-            if (!result.success || !task) {
-              again = true
-              return
-            }
+            if (!result.success || !task) throw new Error()
+            interruptedUpgrades.delete(id)
             upgrades.value[id] = task
             if (task.status === 'running') again = true
             if (task.finishedAt !== null) done = true
           } catch {
+            if (epoch !== upgradeSequence) return
+            if (!interruptedUpgrades.has(id)) {
+              interruptedUpgrades.add(id)
+              toastStore.error(t('app.suiteCenter.upgradePollFailed'))
+            }
             again = true
           }
         }),
       )
       if (epoch !== upgradeSequence) return
       if (done) {
-        await refreshSuites({ showLoading: false })
+        await refreshSuites()
         await windowStore.refreshDesktopState()
       }
       if (epoch === upgradeSequence && (again || done)) upgradeTimer = setTimeout(poll, 2500)
@@ -696,6 +725,16 @@ export function useSuiteCenter() {
     refreshSubscribers.add(refreshCompletedTaskNode)
     void loadCurrentNode()
   })
+  watch(
+    [currentNodeId, libraryMode],
+    () => {
+      syncSequence++
+      sourceFailed = false
+      syncing.value = false
+      failedContext = ''
+    },
+    { flush: 'sync' },
+  )
   watch(currentNodeId, () => void loadCurrentNode(true))
   watch(locale, () => void refreshSuites())
   onBeforeUnmount(() => {
@@ -718,7 +757,6 @@ export function useSuiteCenter() {
     onlineEnabled,
     syncOnline,
     syncing,
-    syncError,
     refreshedAt,
     toggleOnline,
     upgradeSuite,
@@ -738,7 +776,6 @@ export function useSuiteCenter() {
     installSuite,
     instances,
     isOperating,
-    loadError,
     phase,
     pollingErrors,
     refreshSuites,

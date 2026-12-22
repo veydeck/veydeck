@@ -52,7 +52,7 @@ function stepLabel() {
       <div class="install-task__bar" :style="{ width: `${percent}%` }" />
     </div>
     <div v-if="error || task.error" class="install-task__error" role="alert">
-      <span>{{ error || localizeErrorSummary(task.errorCode, task.error) }}</span>
+      <span v-if="task.error">{{ localizeErrorSummary(task.errorCode, task.error) }}</span>
       <VeyButton v-if="error" size="small" type="secondary" @click="$emit('retry')">
         {{ t('common.retry') }}
       </VeyButton>

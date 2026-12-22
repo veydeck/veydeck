@@ -110,7 +110,7 @@ const mountView = () =>
     global: {
       plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
       stubs: {
-        DockerProjectDetailDrawer: true,
+        DockerProjectDetailDialog: true,
         MonacoEditor: defineComponent({
           name: 'MonacoEditor',
           props: { modelValue: { type: String, default: '' } },
@@ -399,20 +399,21 @@ describe('DockerProjects deployment dialogs', () => {
     vm.configurationVisible = true
     await nextTick()
     const editor = document.body.querySelector(
-      '[data-ui="project-configuration-drawer"] [data-ui="monaco-editor-stub"]',
+      '[data-ui="project-configuration-dialog"] [data-ui="monaco-editor-stub"]',
     ) as HTMLTextAreaElement
     const invalidYaml = 'services:\n  app: ['
     editor.value = invalidYaml
     editor.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
 
-    const drawer = document.body.querySelector('[data-ui="project-configuration-drawer"]')
-    const syntaxErrorElement = drawer?.querySelector('[data-ui="compose-yaml-error"]')
+    const dialog = document.body.querySelector('[data-ui="project-configuration-dialog"]')
+    expect(dialog?.querySelector('[role="dialog"]')).toBeTruthy()
+    const syntaxErrorElement = dialog?.querySelector('[data-ui="compose-yaml-error"]')
     expect(syntaxErrorElement?.tagName).toBe('H4')
     expect(syntaxErrorElement?.querySelector('.vl-alert-icon')).toBeNull()
     expect(syntaxErrorElement?.textContent).toBeTruthy()
     expect(
-      (drawer?.querySelector('.vl-drawer-footer button:last-child') as HTMLButtonElement).disabled,
+      (dialog?.querySelector('.vl-dialog-footer button:last-child') as HTMLButtonElement).disabled,
     ).toBe(true)
 
     const validYaml = 'services:\n  app:\n    image: nginx:latest\n'
@@ -420,9 +421,9 @@ describe('DockerProjects deployment dialogs', () => {
     editor.dispatchEvent(new Event('input', { bubbles: true }))
     await nextTick()
 
-    expect(drawer?.querySelector('[data-ui="compose-yaml-error"]')).toBeNull()
+    expect(dialog?.querySelector('[data-ui="compose-yaml-error"]')).toBeNull()
     expect(
-      (drawer?.querySelector('.vl-drawer-footer button:last-child') as HTMLButtonElement).disabled,
+      (dialog?.querySelector('.vl-dialog-footer button:last-child') as HTMLButtonElement).disabled,
     ).toBe(false)
     wrapper.unmount()
   })
