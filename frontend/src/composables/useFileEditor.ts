@@ -203,7 +203,7 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
         return false
       }
       if (!response.success || !response.data) {
-        const message = response.message || t('app.common.unknownError')
+        const message = response.message || t('common.unknownError')
         if (response.errorCode === 'FILE_CHANGED') {
           tab.saveState = 'conflict'
           tab.saveError = message

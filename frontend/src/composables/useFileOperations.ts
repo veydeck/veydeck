@@ -22,7 +22,7 @@ export function useFileOperations(nodeId: Readonly<Ref<string>>) {
     const generation = center.captureSession()
     const res = await fsClient.value.createFile({ path, content })
     if (!center.isCurrentSession(generation)) return false
-    if (!res.success) toastStore.error(res.message || t('app.fileManager.writeFailed'))
+    if (!res.success) toastStore.error(res.message || t('app.fileManager.createFileFailed'))
     return res.success
   }
   /** 创建目录属于短请求，保留原有同步反馈。 */
