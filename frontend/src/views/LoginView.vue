@@ -266,6 +266,16 @@ onMounted(() => {
   min-height: 560px;
   overflow: hidden;
   background-color: var(--vdl-bg-canvas);
+  background-image:
+    linear-gradient(var(--vdl-border-subtle) 1px, transparent 1px),
+    linear-gradient(90deg, var(--vdl-border-subtle) 1px, transparent 1px),
+    radial-gradient(circle at 50% 26%, rgba(0, 200, 255, 0.14), transparent 34%),
+    radial-gradient(circle at 18% 82%, rgba(0, 212, 180, 0.08), transparent 28%);
+  background-size:
+    48px 48px,
+    48px 48px,
+    100% 100%,
+    100% 100%;
   display: flex;
   justify-content: center;
   align-items: center;
