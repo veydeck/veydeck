@@ -4927,6 +4927,7 @@ version = "0.1.0-alpha.5"
 dependencies = [
  "anyhow",
  "bcrypt",
+ "chrono",
  "clap",
  "libc",
  "rusqlite",

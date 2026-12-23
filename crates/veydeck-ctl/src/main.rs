@@ -2,12 +2,14 @@
 //! 支持服务的停止、重启、状态查询、系统信息展示及服务的卸载等操作。
 
 mod agent_dependencies;
+mod output;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use output::ServiceStatus;
 use rusqlite::OpenFlags;
 use serde::Deserialize;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const RESERVED_SAFE_ENTRY_PREFIXES: &[&str] = &[
@@ -139,7 +141,7 @@ fn check_privilege() -> Result<bool> {
     if uid == 0 {
         return Ok(false);
     }
-    eprintln!("veydeckctl: must run as root");
+    output::error("Must run as root");
     std::process::exit(1);
 }
 
@@ -340,8 +342,7 @@ where
 
 /// 读取一行交互输入。
 fn prompt_line(prompt: &str) -> Result<String> {
-    print!("{}", prompt);
-    io::stdout().flush()?;
+    output::prompt(prompt)?;
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
     Ok(input.trim_end_matches(['\r', '\n']).to_string())
@@ -565,6 +566,7 @@ impl Context {
         }
 
         let service = build_service_name(target);
+        output::info(format_args!("Restarting {service}..."));
         self.run_command("systemctl", &["restart", &service])?;
         let status_output =
             self.run_command_output("systemctl", &["status", &service, "--no-pager"])?;
@@ -585,8 +587,9 @@ impl Context {
         )?;
         for target in targets {
             let service = build_service_name(target);
+            output::info(format_args!("Stopping {service}..."));
             self.stop_service_and_verify(&service)?;
-            println!("veydeckctl: {service} stopped");
+            output::success(format_args!("{service} stopped"));
         }
         Ok(())
     }
@@ -597,54 +600,33 @@ impl Context {
             return Err(anyhow::anyhow!("systemctl not found"));
         }
 
-        let display_name = if target == "veydeck" {
-            "veydeck"
-        } else {
-            "veydeck-agent"
-        };
-
-        if !self.service_installed(target) {
-            println!(
-                "  \x1b[90m○\x1b[0m  \x1b[1;37m{:<15}\x1b[0m : \x1b[90mNot Installed\x1b[0m",
-                display_name
-            );
-            return Ok(());
-        }
-
         let service = build_service_name(target);
-        let status = self.run_command_silent("systemctl", &["is-active", "--quiet", &service])?;
-        if status.success() {
-            println!(
-                "  \x1b[32m●\x1b[0m  \x1b[1;37m{:<15}\x1b[0m : \x1b[32mRunning\x1b[0m",
-                display_name
-            );
+        let status = if !self.service_installed(target) {
+            ServiceStatus::NotInstalled
+        } else if self
+            .run_command_silent("systemctl", &["is-active", "--quiet", &service])?
+            .success()
+        {
+            ServiceStatus::Running
         } else {
-            println!(
-                "  \x1b[31m●\x1b[0m  \x1b[1;37m{:<15}\x1b[0m : \x1b[31mStopped\x1b[0m",
-                display_name
-            );
-        }
+            ServiceStatus::Stopped
+        };
+        output::service(&service, status);
         Ok(())
     }
 
     /// 展示当前节点和服务的详细信息。
     fn show_info(&self) -> Result<()> {
         let role = self.detect_node_role();
-        println!("veydeckctl: node role: {}", role);
-        match role.as_str() {
-            "agent" => {
-                println!("veydeckctl: veydeck listen IP: N/A");
-                println!("veydeckctl: veydeck listen port: N/A");
-                println!("veydeckctl: admin username: N/A");
-            }
-            "veydeck" | "all" => {
-                self.show_veydeck_info()?;
-            }
-            _ => {
-                println!("veydeckctl: veydeck listen IP: unknown");
-                println!("veydeckctl: veydeck listen port: unknown");
-                println!("veydeckctl: admin username: unknown");
-            }
+        output::heading("Veydeck Information");
+        output::field("Node role", &role);
+        let unavailable = match role.as_str() {
+            "veydeck" | "all" => return self.show_veydeck_info(),
+            "agent" => "N/A",
+            _ => "unknown",
+        };
+        for label in ["Listen IP", "Listen port", "Admin username"] {
+            output::field(label, unavailable);
         }
         Ok(())
     }
@@ -716,19 +698,15 @@ impl Context {
         };
         let safe_entry = self.get_safe_entry_from_db().unwrap_or_default();
 
-        println!("veydeckctl: veydeck listen IP: {}", listen_ip);
-        println!("veydeckctl: veydeck listen port: {}", listen_port);
-        println!("veydeckctl: admin username: {}", admin_username);
-        if safe_entry.trim().is_empty() {
-            println!("veydeckctl: safe entry: disabled");
+        output::field("Listen IP", &listen_ip);
+        output::field("Listen port", &listen_port);
+        output::field("Admin username", &admin_username);
+        let entry = safe_entry.trim();
+        if entry.is_empty() {
+            output::field("Safe entry", "disabled");
         } else {
-            println!("veydeckctl: safe entry: {}", safe_entry.trim());
-            println!(
-                "veydeckctl: panel login URL: https://{}:{}/{}",
-                listen_ip,
-                listen_port,
-                safe_entry.trim()
-            );
+            output::field("Safe entry", entry);
+            output::login_url(&format!("https://{listen_ip}:{listen_port}/{entry}"));
         }
         Ok(())
     }
@@ -792,9 +770,9 @@ impl Context {
             ));
         }
         if !stop_status.success() {
-            eprintln!(
-                "veydeckctl: warning: systemctl stop {service} returned a failure, but the service is verified stopped"
-            );
+            output::warning(format_args!(
+                "systemctl stop {service} returned a failure, but the service is verified stopped"
+            ));
         }
         Ok(())
     }
@@ -806,7 +784,7 @@ impl Context {
         }
 
         let service = build_service_name(target);
-        println!("veydeckctl: start uninstall {}", target);
+        output::info(format_args!("Uninstalling {service}..."));
 
         self.stop_service_and_verify(&service)?;
         let _ = self.run_command_silent("systemctl", &["disable", &service]);
@@ -841,7 +819,7 @@ impl Context {
             self.remove_file_if_exists(&self.config_dir.join("veydeck.toml").to_string_lossy())?;
         }
 
-        println!("veydeckctl: {} uninstall completed", target);
+        output::success(format_args!("{service} uninstall completed"));
         Ok(())
     }
 
@@ -890,9 +868,10 @@ impl Context {
 
     /// 卸载 `veydeckctl` 工具自身。
     fn uninstall_self(&self) -> Result<()> {
+        output::info("Uninstalling veydeckctl...");
         self.remove_file_if_exists("/usr/local/bin/veydeckctl")?;
         self.remove_file_if_exists("/usr/bin/veydeckctl")?;
-        println!("veydeckctl: veydeckctl uninstall completed");
+        output::success("veydeckctl uninstall completed");
         Ok(())
     }
 
@@ -962,7 +941,7 @@ impl Context {
         if affected == 0 {
             return Err(anyhow::anyhow!("No admin user found in database."));
         }
-        println!("veydeckctl: password updated");
+        output::success("Password updated");
         Ok(())
     }
 
@@ -977,7 +956,7 @@ impl Context {
         if affected == 0 {
             return Err(anyhow::anyhow!("No admin user found in database."));
         }
-        println!("veydeckctl: username updated to '{}'", username);
+        output::success(format_args!("Username updated to '{username}'"));
         Ok(())
     }
 
@@ -1008,26 +987,26 @@ impl Context {
         if regenerate {
             let value = generate_safe_entry()?;
             self.set_safe_entry_in_db(&value)?;
-            println!("veydeckctl: safe entry updated: {}", value);
+            output::success(format_args!("Safe entry updated: {value}"));
             return Ok(());
         }
         if let Some(value) = set {
             validate_safe_entry_value(&value)?;
             self.set_safe_entry_in_db(&value)?;
-            println!("veydeckctl: safe entry updated: {}", value);
+            output::success(format_args!("Safe entry updated: {value}"));
             return Ok(());
         }
         if disable {
             self.set_safe_entry_in_db("")?;
-            println!("veydeckctl: safe entry disabled");
+            output::success("Safe entry disabled");
             return Ok(());
         }
 
         let entry = self.get_safe_entry_from_db()?;
         if entry.trim().is_empty() {
-            println!("veydeckctl: safe entry: disabled");
+            output::info("Safe entry: disabled");
         } else {
-            println!("veydeckctl: safe entry: {}", entry.trim());
+            output::info(format_args!("Safe entry: {}", entry.trim()));
         }
         Ok(())
     }
@@ -1048,8 +1027,7 @@ fn run_app(cli: Cli, context: Context) -> Result<()> {
             context.restart_service(&target)?;
         }
         Commands::Status => {
-            println!("\x1b[1;36mVeydeck Service Status\x1b[0m");
-            println!("\x1b[90m----------------------------------------\x1b[0m");
+            output::heading("Veydeck Service Status");
             let role = context.detect_node_role();
             match role.as_str() {
                 "agent" => {
@@ -1063,7 +1041,6 @@ fn run_app(cli: Cli, context: Context) -> Result<()> {
                     context.status_service("agent")?;
                 }
             }
-            println!("\x1b[90m----------------------------------------\x1b[0m");
         }
         Commands::Info => {
             context.show_info()?;
@@ -1132,18 +1109,24 @@ fn run_app(cli: Cli, context: Context) -> Result<()> {
 
             if check {
                 context.ensure_uninstall_allowed(&targets)?;
-                println!(
-                    "veydeckctl: uninstall checks passed; services and data were not modified"
-                );
+                output::success("Uninstall checks passed; services and data were not modified");
                 return Ok(());
             }
             run_uninstall_sequence(
                 &targets,
                 purge,
-                || context.ensure_uninstall_allowed(&targets),
+                || {
+                    context.ensure_uninstall_allowed(&targets)?;
+                    output::section("== Veydeck uninstall started");
+                    Ok(())
+                },
                 |target| context.uninstall_service(target),
-                || context.purge_common_dirs(),
+                || {
+                    output::info("Removing Veydeck data and configuration...");
+                    context.purge_common_dirs()
+                },
             )?;
+            output::section("== Uninstall completed");
         }
         Commands::SelfCmd { action } => match action {
             SelfAction::Uninstall => {
@@ -1177,13 +1160,13 @@ fn main() {
     let context = match Context::init() {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("veydeckctl error: {}", e);
+            output::error(e);
             std::process::exit(1);
         }
     };
 
     if let Err(e) = run_app(cli, context) {
-        eprintln!("veydeckctl: {}", e);
+        output::error(e);
         std::process::exit(1);
     }
 }
