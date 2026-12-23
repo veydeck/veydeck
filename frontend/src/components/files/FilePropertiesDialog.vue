@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import FileEntryIcon from './FileEntryIcon.vue'
 import { VeyButton, VeyDescriptions, VeyLoading, VeyTooltip } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
+import { useErrorToast } from '@/composables/useErrorToast'
+import { useToastStore } from '@/stores/toast'
 import { useFileProperties } from '@/composables/useFileProperties'
 import { formatBytes } from '@/utils/units'
 import { formatDateTime } from '@/utils/time'
@@ -30,7 +32,22 @@ const {
 } = useFileProperties(props.nodeId, props.path)
 const copied = ref(false)
 const copying = ref(false)
-const copyError = ref('')
+const toast = useToastStore()
+useErrorToast(error, {
+  title: () => (detail.value ? t('fileProperties.refreshFailed') : t('fileProperties.title')),
+})
+useErrorToast(statisticsError, { title: () => t('fileProperties.directoryStatistics') })
+
+// 连接状态仅在故障开始时提醒一次，恢复后再次断开才重新提醒。
+watch(connectionError, (disconnected) => {
+  if (disconnected) toast.warning(t('fileProperties.connectionError'))
+})
+watch(
+  () => (statistics.value?.status === 'failed' ? statistics.value.id : undefined),
+  (id) => {
+    if (id) toast.error(t('fileProperties.scanFailed'))
+  },
+)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 const isDirectory = computed(
@@ -148,7 +165,6 @@ const statisticsItems = computed(() =>
 async function copyPath() {
   if (copying.value) return
   copying.value = true
-  copyError.value = ''
   try {
     await navigator.clipboard.writeText(props.path)
     if (disposed) return
@@ -161,7 +177,7 @@ async function copyPath() {
     if (disposed) return
     clearTimeout(copyTimer)
     copied.value = false
-    copyError.value = t('app.fileManager.copyPathUnsupported')
+    toast.error(t('app.fileManager.copyPathUnsupported'))
   } finally {
     if (!disposed) copying.value = false
   }
@@ -191,8 +207,7 @@ async function requestClose() {
     @close="requestClose"
   >
     <div class="properties" data-ui="file-properties" :aria-busy="loading">
-      <VeyLoading v-if="loading" :loading="true" :text="t('fileBrowser.loading')" />
-      <div v-else-if="error" role="alert" data-slot="error">{{ error }}</div>
+      <VeyLoading v-if="loading && !detail" :loading="true" :text="t('fileBrowser.loading')" />
       <template v-else-if="detail">
         <div class="summary" data-slot="summary">
           <FileEntryIcon :entry="detail" :size="48" />
@@ -218,7 +233,6 @@ async function requestClose() {
               <span role="status" class="sr-only">{{
                 copied ? t('fileProperties.copied') : ''
               }}</span>
-              <div v-if="copyError" role="alert">{{ copyError }}</div>
             </div>
           </template>
         </VeyDescriptions>
@@ -226,7 +240,7 @@ async function requestClose() {
           v-if="isDirectory"
           class="section"
           data-slot="statistics"
-          :aria-busy="starting || running"
+          :aria-busy="starting || (running && !trackingStopped)"
         >
           <div class="section-heading">
             <strong>{{
@@ -238,7 +252,7 @@ async function requestClose() {
               v-if="running && !trackingStopped"
               size="small"
               type="secondary"
-              :disabled="statistics?.status === 'cancelling'"
+              :disabled="loading || statistics?.status === 'cancelling'"
               data-ui="file-statistics-cancel"
               @click="cancel"
               >{{ t('fileProperties.cancel') }}</VeyButton
@@ -247,19 +261,13 @@ async function requestClose() {
               v-else
               size="small"
               type="secondary"
-              :disabled="starting"
+              :disabled="loading || starting"
               data-ui="file-statistics-start"
               @click="calculate"
               >{{
                 statistics ? t('fileProperties.recalculate') : t('fileProperties.calculate')
               }}</VeyButton
             >
-          </div>
-          <div v-if="connectionError" role="alert" class="muted">
-            {{ t('fileProperties.connectionError') }}
-          </div>
-          <div v-if="statistics?.status === 'failed'" role="alert">
-            {{ t('fileProperties.scanFailed') }}
           </div>
           <VeyDescriptions v-if="statistics" :items="statisticsItems" :column="1" />
           <div v-if="statistics?.partial" class="warning" data-slot="partial">
@@ -279,7 +287,6 @@ async function requestClose() {
               </div>
             </details>
           </div>
-          <div v-if="statisticsError" role="alert">{{ statisticsError }}</div>
         </div>
         <div v-if="linkItems.length" class="section" data-slot="link">
           <VeyDescriptions :items="linkItems" :column="1">
@@ -308,7 +315,7 @@ async function requestClose() {
         :disabled="loading"
         data-ui="file-properties-refresh"
         @click="load"
-        >{{ t('fileBrowser.refresh') }}</VeyButton
+        >{{ !detail && error ? t('fileBrowser.retry') : t('fileBrowser.refresh') }}</VeyButton
       >
       <VeyButton type="primary" data-ui="file-properties-close" @click="requestClose">{{
         t('fileProperties.close')
@@ -335,9 +342,6 @@ async function requestClose() {
 }
 .name {
   font-weight: 600;
-}
-.muted {
-  color: var(--vdl-text-secondary);
 }
 .copy-path {
   min-width: 0;

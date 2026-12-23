@@ -5,9 +5,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import FileEditorView from '../FileEditorView.vue'
 import zh from '@/locales/zh'
 import type { EditorTab } from '@/composables/useFileEditor'
+import { useFileEditorSession, createDocumentHandoff } from '@/stores/file-editor-session'
 import { VeyTooltip } from '@/components/ui'
 
 const editor = vi.hoisted(() => ({
+  applyDocument: vi.fn(),
   loadFileContent: vi.fn(),
   saveFileContent: vi.fn(),
   nodeId: '',
@@ -22,6 +24,7 @@ vi.mock('@/composables/useFileEditor', () => ({
   useFileEditor: (nodeId: { value: string }) => {
     editor.nodeId = nodeId.value
     return {
+      applyDocument: editor.applyDocument,
       loadFileContent: editor.loadFileContent,
       saveFileContent: editor.saveFileContent,
     }
@@ -98,6 +101,43 @@ describe('FileEditorView', () => {
       return true
     })
     editor.saveFileContent.mockResolvedValue(true)
+  })
+
+  it('复用文件管理交接的文本，重复激活不覆盖未保存输入，卸载注销路径', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const session = useFileEditorSession()
+    const path = '/tmp/second.txt'
+    const document = {
+      path,
+      content: 'second',
+      revision: 'v2',
+      sizeBytes: 6,
+      encoding: 'utf8' as const,
+      loadedAt: 'now',
+      capabilities: writableCapabilities,
+    }
+    editor.applyDocument.mockImplementation((tab: EditorTab) => {
+      tab.loadState = 'ready'
+      tab.content = document.content
+      tab.originalContent = document.content
+    })
+    await wrapper.setProps({
+      payload: { nodeId: 'node-a', path, takeDocument: createDocumentHandoff(document) },
+    })
+    expect(editor.applyDocument).toHaveBeenCalledWith(expect.objectContaining({ path }), document)
+    expect(session.isOpen('node-a', path)).toBe(true)
+    expect(session.isOpen('node-b', path)).toBe(false)
+    const monaco = wrapper.getComponent({ name: 'MonacoEditor' })
+    monaco.vm.$emit('change', 'unsaved', 'node-a:' + path)
+    await wrapper.vm.$nextTick()
+    await wrapper.findAll('[role="tab"]')[0]!.trigger('click')
+    await wrapper.setProps({ payload: { nodeId: 'node-a', path } })
+    expect(monaco.props('modelValue')).toBe('unsaved')
+    expect(editor.loadFileContent).toHaveBeenCalledTimes(1)
+    expect(editor.applyDocument).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    expect(session.isOpen('node-a', path)).toBe(false)
   })
 
   it('固定使用窗口节点并提供稳定的 tab 与编辑器语义', async () => {

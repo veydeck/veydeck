@@ -52,6 +52,32 @@ describe('file directory snapshots', () => {
   afterEach(() => {
     for (const wrapper of wrappers.splice(0)) wrapper.unmount()
   })
+  it('刷新已翻页的目录时使用新快照重读已加载范围，失败保留原列表', async () => {
+    const second = page('/source', 2)
+    second.data.entries[0]!.path = '/source/second'
+    const fresh = page('/source', 2)
+    fresh.data.snapshotId = 'fresh'
+    const updated = structuredClone(second)
+    updated.data.snapshotId = 'fresh'
+    updated.data.entries[0]!.name = 'updated'
+    api.list
+      .mockResolvedValueOnce(page('/source', 2))
+      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce(updated)
+      .mockResolvedValueOnce(fresh)
+      .mockResolvedValueOnce({ success: false, message: 'offline' })
+    const { model } = setup()
+    await model.load('/source')
+    await model.more()
+    await model.refresh()
+    expect(api.list.mock.calls[3]![0]).toMatchObject({ page: 2, snapshotId: 'fresh' })
+    expect(model.entries.value[1]!.name).toBe('updated')
+    await model.refresh()
+    expect(model.entries.value).toHaveLength(2)
+    expect(model.error.value).toBe('offline')
+  })
+
   it('快速导航取消旧请求，较晚返回的旧响应不能覆盖新路径', async () => {
     let resolve!: (value: unknown) => void
     api.list
@@ -67,7 +93,7 @@ describe('file directory snapshots', () => {
     expect(model.path.value).toBe('/second')
     expect(model.entries.value[0]!.path).toBe('/second/file')
   })
-  it('过期快照不会拼接到新列表，框选结束后才重载并清理选择', async () => {
+  it('过期快照不会拼接到新列表，框选结束后才重载当前目录', async () => {
     api.list
       .mockResolvedValueOnce(page('/source', 10))
       .mockResolvedValueOnce({ success: false, errorCode: 'FILE_LIST_SNAPSHOT_EXPIRED' })

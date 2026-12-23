@@ -235,6 +235,7 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
   }
 
   return {
+    applyDocument,
     loadFileContent,
     saveFileContent,
   }

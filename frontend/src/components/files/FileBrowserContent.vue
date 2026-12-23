@@ -100,7 +100,7 @@ function context(entry: FsEntry | undefined, event: MouseEvent) {
 }
 /** 从有序模型计算方向键目标，不依赖当前是否存在对应 DOM。 */
 function keyboard(event: KeyboardEvent) {
-  if (event.altKey) return
+  if (event.altKey || event.target !== event.currentTarget) return
   if (
     !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'Enter'].includes(event.key)
   )
@@ -372,6 +372,7 @@ defineExpose({ keyboard, resetScroll, focus: () => viewport.value?.focus() })
             ><span>{{ entry.modifiedAt ? formatDateTime(entry.modifiedAt) : '—' }}</span></template
           >
         </div>
+        <slot />
         <div v-if="loading || hasMore" class="load-more" :style="{ top: rows * rowHeight + 'px' }">
           <button v-if="hasMore && !loading" @click="emit('more')">
             {{ t('fileBrowser.loadMore') }}</button

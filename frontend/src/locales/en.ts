@@ -1,5 +1,6 @@
 const en = {
   fileProperties: {
+    refreshFailed: 'Could not refresh properties. Showing the previous results.',
     title: 'Properties',
     node: 'Node',
     path: 'Full path',
@@ -41,6 +42,8 @@ const en = {
     scanFailed: 'The scan failed. Recalculate to try again.',
   },
   fileBrowser: {
+    unsupportedText: 'Cannot open “{name}”. The editor only supports UTF-8 text files.',
+    textTooLarge: 'Cannot open “{name}”. The file exceeds the 4 MiB editor limit.',
     trafficNotInstalled: 'Traffic Analyzer is not installed on this node',
     trafficEntryUnavailable: 'Traffic Analyzer entry is unavailable; check the suite status',
     trafficCaptureTooLarge: 'Traffic Analyzer accepts files up to 100 MiB',
@@ -88,7 +91,7 @@ const en = {
     operationFailed: 'Could not submit the file operation',
     movePending: 'A cut operation is being submitted or running. Wait for it to finish.',
     loadFailed: 'Could not load the directory',
-    snapshotExpired: 'Directory snapshot expired. Reloading and clearing the old selection.',
+    snapshotExpired: 'The directory snapshot expired. Reloading the directory.',
     dropCopy: 'Copy to this folder',
     dropMove: 'Move to this folder',
     dropUpload: 'Upload to this folder',

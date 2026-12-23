@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyInput, VeyEmpty } from '@/components/ui'
+import { createDocumentHandoff, useFileEditorSession } from '@/stores/file-editor-session'
+import { VeyButton, VeyInput, VeyEmpty, VeyTooltip } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { suitesApi } from '@/api/modules/suites'
@@ -10,6 +11,7 @@ import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import ApplicationConfirmationDialog from '@/components/layout/ApplicationConfirmationDialog.vue'
 import FileBrowserContent from '@/components/files/FileBrowserContent.vue'
 import FilePropertiesDialog from '@/components/files/FilePropertiesDialog.vue'
+import { useErrorToast } from '@/composables/useErrorToast'
 import { useFileDirectory } from '@/composables/useFileDirectory'
 import { useFileOperations } from '@/composables/useFileOperations'
 import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
@@ -66,7 +68,14 @@ const selected = ref(new Set<string>()),
   submitting = ref(false)
 const root = ref<HTMLElement>(),
   content = ref<InstanceType<typeof FileBrowserContent>>()
-const directory = useFileDirectory(nodeId, interacting, () => {
+const editorSession = useFileEditorSession()
+const directory = useFileDirectory(nodeId, interacting, (sameDirectory) => {
+  if (sameDirectory) {
+    selected.value = new Set(
+      entries.value.filter((entry) => selected.value.has(entry.path)).map((entry) => entry.path),
+    )
+    return
+  }
   selected.value = new Set()
   content.value?.resetScroll()
 })
@@ -83,6 +92,7 @@ const {
   historyIndex,
   history,
 } = directory
+useErrorToast(error, { title: () => t('fileBrowser.loadFailed') })
 const operations = useFileOperations(nodeId)
 const { confirmationState, showConfirmation, handleConfirmationResponse } =
   useApplicationConfirmation()
@@ -195,53 +205,62 @@ function confirmDirectory() {
   directoryPicker.value(target)
   if (props.windowId) windows.closeWindow(props.windowId)
 }
-/** 按最终目标分流链接，目录导航和编辑器保留用户的逻辑路径。 */
-function openEntry(entry: FsEntry) {
-  if (!entry.capabilities.canOpen || (entry.kind === 'symlink' && submitting.value)) return
-  const generation = ++openSequence,
-    requestedNode = nodeId.value,
-    fromPath = path.value
-  if (entry.kind === 'directory') {
-    navigate(entry.path)
-    return
-  }
-  if (entry.kind !== 'symlink') {
-    if (directoryPicker.value) return
-    windows.openWindowWithPayload('file-editor', { nodeId: requestedNode, path: entry.path })
-    return
-  }
+/** 目录和文本链接保留逻辑路径；只有 Agent 确认可读的文本才能新建编辑标签。 */
+async function openEntry(entry: FsEntry) {
+  if (!entry.capabilities.canOpen) return
+  const generation = ++openSequence
+  const requestedNode = nodeId.value
+  const fromPath = path.value
   const current = () =>
     !disposed &&
     openSequence === generation &&
     nodeId.value === requestedNode &&
     path.value === fromPath
-  return execute(async () => {
-    const client = fsApi.forNode(requestedNode)
-    const result = await client.detail(entry.path)
-    if (!current()) return
-    if (!result.success || !result.data)
-      throw new Error(result.message || t('fileBrowser.operationFailed'))
-    const detail = result.data
-    if (detail.symlinkError) throw new Error(localizeErrorSummary(detail.symlinkError))
-    // 链接可能在点击后被替换，按最新详情判断，不复用列表快照中的类型。
-    const targetKind = detail.kind === 'symlink' ? detail.symlinkTargetKind : detail.kind
-    const capabilities = detail.symlinkTargetCapabilities || detail.capabilities
-    if (targetKind === 'directory') {
-      if (!capabilities.canOpen) throw new Error(t('api.errors.FILE_PERMISSION_DENIED'))
-      navigate(entry.path)
+  if (entry.kind === 'directory') return navigate(entry.path)
+  if (directoryPicker.value && entry.kind !== 'symlink') return
+
+  const client = fsApi.forNode(requestedNode)
+  const payload = { nodeId: requestedNode, path: entry.path }
+  /** 所有打开失败都通过 Toast 反馈，不改变文件列表的可用空间。 */
+  const reportFailure = (code?: string | null, message?: string | null) => {
+    if (code === 'FILE_TYPE_UNSUPPORTED') {
+      toast.warning(t('fileBrowser.unsupportedText', { name: entry.name }))
+    } else if (code === 'FILE_CONTENT_TOO_LARGE') {
+      toast.warning(t('fileBrowser.textTooLarge', { name: entry.name }))
+    } else {
+      toast.error(localizeErrorSummary(code, message) || t('fileBrowser.operationFailed'))
+    }
+  }
+  try {
+    if (entry.kind === 'symlink') {
+      const result = await client.detail(entry.path)
+      if (!current()) return
+      if (!result.success || !result.data) return reportFailure(result.errorCode, result.message)
+      const detail = result.data
+      if (detail.symlinkError) return reportFailure(detail.symlinkError)
+      const kind = detail.kind === 'symlink' ? detail.symlinkTargetKind : detail.kind
+      const capabilities = detail.symlinkTargetCapabilities || detail.capabilities
+      if (!capabilities.canOpen) return reportFailure('FILE_PERMISSION_DENIED')
+      if (kind === 'directory') return navigate(entry.path)
+      if (directoryPicker.value) return
+      if (kind !== 'file') return reportFailure('FILE_TYPE_UNSUPPORTED')
+      if (!capabilities.canRead) return reportFailure('FILE_PERMISSION_DENIED')
+    } else if (entry.kind !== 'file') return reportFailure('FILE_TYPE_UNSUPPORTED')
+
+    if (editorSession.isOpen(requestedNode, entry.path)) {
+      windows.openWindowWithPayload('file-editor', payload)
       return
     }
-    if (directoryPicker.value) return
-    if (targetKind !== 'file') throw new Error(t('api.errors.FILE_TYPE_UNSUPPORTED'))
-    if (!capabilities.canOpen || !capabilities.canRead)
-      throw new Error(t('api.errors.FILE_PERMISSION_DENIED'))
-    // 先验证文本目标可读，失效、权限或二进制错误不会留下空白编辑器窗口。
-    const document = await client.readFile(entry.path)
+    const result = await client.readFile(entry.path)
     if (!current()) return
-    if (!document.success || !document.data)
-      throw new Error(document.message || t('fileBrowser.operationFailed'))
-    windows.openWindowWithPayload('file-editor', { nodeId: requestedNode, path: entry.path })
-  })
+    if (!result.success || !result.data) return reportFailure(result.errorCode, result.message)
+    windows.openWindowWithPayload('file-editor', {
+      ...payload,
+      takeDocument: createDocumentHandoff(result.data),
+    })
+  } catch (reason) {
+    if (current()) reportFailure(undefined, reason instanceof Error ? reason.message : undefined)
+  }
 }
 /** 开启窗口级参数输入，禁止使用全局重复 id 寻找输入框。 */
 function openDialog(type: 'file' | 'dir' | 'rename', entry?: FsEntry) {
@@ -679,6 +698,9 @@ function dragEnd() {
   dropDescription.value = ''
   interacting.value = false
 }
+watch([nodeId, path], () => {
+  openSequence++
+})
 watch(
   () => props.payload,
   (payload) => {
@@ -734,27 +756,30 @@ onUnmounted(() => {
     @drop.prevent
   >
     <div class="navigation" data-ui="file-manager-navigation">
-      <VeyButton
-        type="secondary"
-        :disabled="historyIndex <= 0"
-        :aria-label="t('fileBrowser.back')"
-        @click="directory.travel(-1)"
-        ><VeyIcon name="arrow-left" :size="16"
-      /></VeyButton>
-      <VeyButton
-        type="secondary"
-        :disabled="historyIndex >= history.length - 1"
-        :aria-label="t('fileBrowser.forward')"
-        @click="directory.travel(1)"
-        ><VeyIcon name="arrow-right" :size="16"
-      /></VeyButton>
-      <VeyButton
-        type="secondary"
-        :disabled="path === '/'"
-        :aria-label="t('fileBrowser.up')"
-        @click="navigate(fileParent(path))"
-        ><VeyIcon name="chevron-up" :size="16"
-      /></VeyButton>
+      <VeyTooltip :text="t('fileBrowser.back')" position="bottom"
+        ><VeyButton
+          type="secondary"
+          :disabled="historyIndex <= 0"
+          :aria-label="t('fileBrowser.back')"
+          @click="directory.travel(-1)"
+          ><VeyIcon name="arrow-left" :size="16" /></VeyButton
+      ></VeyTooltip>
+      <VeyTooltip :text="t('fileBrowser.forward')" position="bottom"
+        ><VeyButton
+          type="secondary"
+          :disabled="historyIndex >= history.length - 1"
+          :aria-label="t('fileBrowser.forward')"
+          @click="directory.travel(1)"
+          ><VeyIcon name="arrow-right" :size="16" /></VeyButton
+      ></VeyTooltip>
+      <VeyTooltip :text="t('fileBrowser.up')" position="bottom"
+        ><VeyButton
+          type="secondary"
+          :disabled="path === '/'"
+          :aria-label="t('fileBrowser.up')"
+          @click="navigate(fileParent(path))"
+          ><VeyIcon name="chevron-up" :size="16" /></VeyButton
+      ></VeyTooltip>
       <div
         class="address"
         data-ui="file-address"
@@ -811,9 +836,7 @@ onUnmounted(() => {
         data-ui="file-create-actions"
         aria-haspopup="menu"
         @click="toolbarMenu('create', $event)"
-        ><span class="command-content"
-          ><VeyIcon name="plus" :size="16" /><span>{{ t('common.new') }}</span></span
-        ></VeyButton
+        >{{ t('common.new') }}</VeyButton
       >
       <VeyButton
         type="secondary"
@@ -821,9 +844,7 @@ onUnmounted(() => {
         data-ui="file-upload-actions"
         aria-haspopup="menu"
         @click="toolbarMenu('upload', $event)"
-        ><span class="command-content"
-          ><VeyIcon name="upload" :size="16" /><span>{{ t('app.fileManager.upload') }}</span></span
-        ></VeyButton
+        >{{ t('app.fileManager.upload') }}</VeyButton
       >
       <VeyButton
         type="secondary"
@@ -857,10 +878,8 @@ onUnmounted(() => {
         aria-haspopup="menu"
         :aria-expanded="menu?.kind === 'view'"
         @click="toolbarMenu('view', $event)"
-        ><span class="command-content"
-          ><span>{{ t('fileBrowser.view') }}</span
-          ><VeyIcon name="chevron-down" :size="14" /></span
-      ></VeyButton>
+        >{{ t('fileBrowser.view') }}</VeyButton
+      >
     </div>
     <div class="workspace">
       <aside class="locations" data-ui="file-locations">
@@ -898,12 +917,6 @@ onUnmounted(() => {
         :class="{ 'is-drop-target': dropPath === path }"
         @dragleave="dragLeave"
       >
-        <div v-if="error" class="load-error" role="alert" data-ui="file-load-error">
-          {{ error
-          }}<VeyButton type="secondary" @click="directory.retry()">{{
-            t('fileBrowser.retry')
-          }}</VeyButton>
-        </div>
         <FileBrowserContent
           ref="content"
           :entries="entries"
@@ -926,10 +939,18 @@ onUnmounted(() => {
           @dragend="dragEnd"
           @dragover="(entry, event) => dragOver(event, entry)"
           @drop="(entry, event) => drop(event, entry)"
-        />
-        <div v-if="!entries.length && !loading && !error" class="empty-state">
-          <VeyEmpty :description="t('fileBrowser.empty')" />
-        </div>
+        >
+          <div v-if="!entries.length && !loading" class="empty-state">
+            <VeyButton
+              v-if="error"
+              type="secondary"
+              data-ui="file-load-error"
+              @click="directory.retry()"
+              >{{ t('fileBrowser.retry') }}</VeyButton
+            >
+            <VeyEmpty v-else :description="t('fileBrowser.empty')" />
+          </div>
+        </FileBrowserContent>
       </div>
     </div>
     <div class="status-bar" data-ui="file-status" role="status">
@@ -1361,17 +1382,6 @@ onUnmounted(() => {
   background: transparent;
   font-size: var(--vdl-font-caption);
 }
-.command-content {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--vdl-space-1);
-  line-height: 1;
-}
-.command-content :deep(.vl-icon) {
-  display: inline-flex;
-  flex-shrink: 0;
-}
 .file-menu {
   overflow-y: auto;
   min-width: 180px;
@@ -1451,20 +1461,16 @@ onUnmounted(() => {
   outline-offset: -2px;
   background: var(--vdl-bg-active);
 }
-.load-error {
-  padding: var(--vdl-space-2);
-  color: var(--vdl-danger);
-  display: flex;
-  align-items: center;
-  gap: var(--vdl-space-2);
-}
 .empty-state {
   position: absolute;
-  inset: 80px 0 0;
+  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
+}
+.empty-state :deep(button) {
+  pointer-events: auto;
 }
 @media (max-width: 900px) {
   .locations {

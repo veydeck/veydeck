@@ -241,15 +241,19 @@ describe('文件属性查询生命周期', () => {
     expect(model.statisticsError.value).toBe('')
   })
 
-  it('刷新先请求取消旧统计，然后清空旧累计结果；详情失败不保留旧信息', async () => {
+  it('刷新失败保留上次详情和统计值，停止旧扫描并允许重新计算', async () => {
     const { model } = setup()
     await flushPromises()
     await model.calculate()
     api.detail.mockResolvedValue({ success: false, message: 'file no longer exists' })
     await model.load()
     expect(api.cancelStatistics).toHaveBeenCalledWith('scan')
-    expect(model.statistics.value).toBeUndefined()
-    expect(model.detail.value).toBeUndefined()
+    expect(model.statistics.value?.logicalBytes).toBe(16)
+    expect(model.detail.value?.path).toBe('/logical')
+    expect(model.trackingStopped.value).toBe(true)
     expect(model.error.value).toContain('no longer exists')
+    await model.calculate()
+    expect(api.createStatistics).toHaveBeenCalledTimes(2)
+    expect(model.trackingStopped.value).toBe(false)
   })
 })

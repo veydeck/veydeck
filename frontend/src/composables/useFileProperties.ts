@@ -91,17 +91,15 @@ export function useFileProperties(nodeId: string, path: string) {
     schedule(token)
   }
 
-  /** 刷新前丢弃旧详情并取消旧统计，目录大小不会冒充实时一致性快照。 */
+  /** 刷新时终止旧统计，保留上次结果直到新详情成功返回。 */
   async function load() {
     const token = ++generation
     const previous = running(statistics.value) ? statistics.value?.id : undefined
     clearRequests()
-    detail.value = undefined
-    statistics.value = undefined
     error.value = ''
     statisticsError.value = ''
     connectionError.value = false
-    trackingStopped.value = false
+    trackingStopped.value = !!previous
     starting.value = false
     loading.value = true
     await release(previous)
@@ -113,6 +111,8 @@ export function useFileProperties(nodeId: string, path: string) {
       if (disposed || token !== generation) return
       if (!result.success || !result.data) throw new Error(message(result))
       detail.value = result.data
+      statistics.value = undefined
+      trackingStopped.value = false
     } catch (failure) {
       if (!disposed && token === generation)
         error.value = failure instanceof Error ? failure.message : t('fileProperties.loadFailed')
@@ -123,7 +123,12 @@ export function useFileProperties(nodeId: string, path: string) {
 
   /** 创建请求不被直接中断，关闭期间收到标识后立即取消，避免遗留无主扫描。 */
   async function calculate() {
-    if (!detail.value || starting.value || (running(statistics.value) && !trackingStopped.value))
+    if (
+      loading.value ||
+      !detail.value ||
+      starting.value ||
+      (running(statistics.value) && !trackingStopped.value)
+    )
       return
     const token = generation
     const revision = detail.value.revision
@@ -133,7 +138,6 @@ export function useFileProperties(nodeId: string, path: string) {
     starting.value = true
     statisticsError.value = ''
     connectionError.value = false
-    trackingStopped.value = false
     try {
       if (previous) await release(previous)
       if (disposed || token !== generation) return
@@ -144,6 +148,7 @@ export function useFileProperties(nodeId: string, path: string) {
       }
       if (!result.success || !result.data) throw new Error(message(result))
       statistics.value = result.data
+      trackingStopped.value = false
       delay = 1000
       schedule(token)
     } catch (failure) {
@@ -160,6 +165,7 @@ export function useFileProperties(nodeId: string, path: string) {
     const current = statistics.value
     if (!current || current.status !== 'running') return
     const token = generation
+    statisticsError.value = ''
     current.status = 'cancelling'
     try {
       const result = await client.cancelStatistics(current.id)

@@ -2,6 +2,7 @@ import en from './en'
 
 const zh: typeof en = {
   fileProperties: {
+    refreshFailed: '属性刷新失败，已保留上次结果',
     title: '属性',
     node: '所在节点',
     path: '完整路径',
@@ -43,6 +44,8 @@ const zh: typeof en = {
     scanFailed: '统计失败，请重新计算。',
   },
   fileBrowser: {
+    unsupportedText: '无法打开“{name}”，文件编辑器仅支持 UTF-8 文本文件。',
+    textTooLarge: '无法打开“{name}”，文件大小超过编辑器的 4 MiB 限制。',
     trafficNotInstalled: '当前节点未安装流量解析',
     trafficEntryUnavailable: '流量解析入口不可用，请检查套件状态',
     trafficCaptureTooLarge: '流量解析仅支持不超过 100 MiB 的文件',
@@ -89,7 +92,7 @@ const zh: typeof en = {
     operationFailed: '文件操作提交失败',
     movePending: '剪切任务正在提交或执行，请等待完成',
     loadFailed: '目录加载失败',
-    snapshotExpired: '目录快照已过期，正在重新加载并清理旧选择',
+    snapshotExpired: '目录快照已过期，正在重新加载',
     dropCopy: '复制到此目录',
     dropMove: '移动到此目录',
     dropUpload: '上传到此目录',

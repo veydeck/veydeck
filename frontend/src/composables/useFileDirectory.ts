@@ -11,7 +11,7 @@ import { useToastStore } from '@/stores/toast'
 export function useFileDirectory(
   node: Readonly<Ref<string>>,
   interacting: Ref<boolean>,
-  onReplace: () => void,
+  onReplace: (sameDirectory: boolean) => void,
 ) {
   const browser = useFileBrowserStore()
   const path = ref('/'),
@@ -26,6 +26,7 @@ export function useFileDirectory(
     historyIndex = ref(-1)
   const stale = ref(false)
   const hasMore = computed(() => !stale.value && entries.value.length < total.value)
+  let initialTarget: string | undefined
   let lastAttempt: { destination: string; append: boolean; historyTarget?: number } | undefined
   let snapshotId: string | undefined,
     page = 0,
@@ -49,6 +50,7 @@ export function useFileDirectory(
       controller?.abort()
       sequence++
     }
+    const sameDirectory = historyIndex.value >= 0 && path.value === normalized
     const request = sequence,
       nodeId = node.value,
       nextPage = append ? page + 1 : 1
@@ -57,35 +59,49 @@ export function useFileDirectory(
     loading.value = true
     error.value = ''
     try {
-      const result = await fsApi.forNode(nodeId).listEntries(
-        {
-          path: normalized,
-          page: nextPage,
-          pageSize: 200,
-          sortBy: browser.preferences.sortBy,
-          sortOrder: browser.preferences.sortOrder,
-          showHidden: browser.preferences.showHidden,
-          snapshotId: append ? snapshotId : undefined,
-        },
-        { signal: currentController.signal },
-      )
+      const client = fsApi.forNode(nodeId)
+      const readPage = (number: number, snapshot?: string) =>
+        client.listEntries(
+          {
+            path: normalized,
+            page: number,
+            pageSize: 200,
+            sortBy: browser.preferences.sortBy,
+            sortOrder: browser.preferences.sortOrder,
+            showHidden: browser.preferences.showHidden,
+            snapshotId: snapshot,
+          },
+          { signal: currentController.signal },
+        )
+      const result = await readPage(nextPage, append ? snapshotId : undefined)
       if (disposed || request !== sequence || nodeId !== node.value) return false
       if (!result.success || !result.data) {
         if (append && result.errorCode === 'FILE_LIST_SNAPSHOT_EXPIRED') {
           deferredRefresh = true
           useToastStore().info(i18n.global.t('fileBrowser.snapshotExpired'))
-          error.value = i18n.global.t('fileBrowser.snapshotExpired')
           return false
         }
         throw new Error(result.message || i18n.global.t('fileBrowser.loadFailed'))
       }
       const data = result.data
+      let lastPage = nextPage
       if (append && data.snapshotId !== snapshotId)
         throw new Error(i18n.global.t('fileBrowser.snapshotExpired'))
       if (!append) {
-        entries.value = data.entries
+        // 同目录刷新先收齐原先浏览的页，再一次性替换，避免中途缩短滚动区。
+        const refreshed = [...data.entries]
+        while (sameDirectory && lastPage < page && refreshed.length < data.total) {
+          const next = await readPage(++lastPage, data.snapshotId)
+          if (disposed || request !== sequence || nodeId !== node.value) return false
+          if (!next.success || !next.data)
+            throw new Error(next.message || i18n.global.t('fileBrowser.loadFailed'))
+          if (next.data.snapshotId !== data.snapshotId)
+            throw new Error(i18n.global.t('fileBrowser.snapshotExpired'))
+          refreshed.push(...next.data.entries)
+        }
+        entries.value = refreshed
         path.value = normalized
-        onReplace()
+        onReplace(sameDirectory)
         if (historyTarget !== undefined) historyIndex.value = historyTarget
         else if (history.value[historyIndex.value] !== normalized) {
           history.value = history.value.slice(0, historyIndex.value + 1)
@@ -108,7 +124,7 @@ export function useFileDirectory(
       }
       stale.value = false
       snapshotId = data.snapshotId
-      page = nextPage
+      page = lastPage
       total.value = data.total
       loadedAt.value = data.loadedAt
       return true
@@ -145,6 +161,12 @@ export function useFileDirectory(
   async function initialize(initialPath?: string) {
     const generation = ++sequence
     controller?.abort()
+    initialTarget = initialPath
+    lastAttempt = undefined
+    page = 0
+    loadedAt.value = ''
+    error.value = ''
+    loading.value = true
     history.value = []
     historyIndex.value = -1
     entries.value = []
@@ -154,12 +176,16 @@ export function useFileDirectory(
     try {
       const result = await fsApi.forNode(nodeId).home()
       if (disposed || generation !== sequence) return
-      home.value = result.data?.path || '/'
+      if (!result.success || !result.data)
+        throw new Error(result.message || i18n.global.t('fileBrowser.loadFailed'))
+      home.value = result.data.path
       await load(initialPath || home.value)
     } catch (reason) {
       if (!disposed && generation === sequence)
         error.value =
           reason instanceof Error ? reason.message : i18n.global.t('fileBrowser.loadFailed')
+    } finally {
+      if (!disposed && generation === sequence) loading.value = false
     }
   }
   watch(interacting, (value) => {
@@ -202,7 +228,7 @@ export function useFileDirectory(
     retry: () =>
       lastAttempt
         ? load(lastAttempt.destination, lastAttempt.append, lastAttempt.historyTarget)
-        : refresh(),
+        : initialize(initialTarget),
     more: () => load(path.value, true),
   }
 }

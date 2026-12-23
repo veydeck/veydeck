@@ -533,6 +533,96 @@ describe('desktop file manager', () => {
       '/home/bin',
     )
   })
+  it('套件传入的目录中双击、回车和右键打开不支持的文件只发出 Toast', async () => {
+    const toast = vi.spyOn(useToastStore(), 'warning')
+    const binary = { ...entry(0), name: 'knowtrace.db', path: '/suite/knowtrace.db' }
+    api.list.mockResolvedValue(page([binary]))
+    api.readFile.mockResolvedValue({ success: false, errorCode: 'FILE_TYPE_UNSUPPORTED' })
+    const wrapper = render({ nodeId: 'suite-node', path: '/suite' })
+    await flushPromises()
+    const item = wrapper.get('[data-ui="file-entry"]')
+    await item.trigger('dblclick')
+    await flushPromises()
+    expect(toast).toHaveBeenCalledWith(expect.stringMatching(/knowtrace\.db.*UTF-8/))
+    expect(wrapper.text()).not.toContain('UTF-8')
+    await item.trigger('click')
+    await wrapper.get('[data-ui="file-grid"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(toast).toHaveBeenCalledTimes(2)
+    api.readFile.mockResolvedValue({ success: false, errorCode: 'FILE_CONTENT_TOO_LARGE' })
+    await item.trigger('contextmenu')
+    await flushPromises()
+    const open = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(
+      (button) => button.textContent?.trim() === zh.app.fileManager.open,
+    )
+    expect(open).toBeDefined()
+    open!.click()
+    await flushPromises()
+    expect(toast).toHaveBeenLastCalledWith(expect.stringMatching(/knowtrace\.db.*4 MiB/))
+    expect(wrapper.text()).not.toContain('4 MiB')
+    expect(item.attributes('aria-selected')).toBe('true')
+    expect(api.scope).toHaveBeenLastCalledWith('suite-node')
+    expect(api.readFile).toHaveBeenCalledTimes(3)
+    expect(api.open).not.toHaveBeenCalled()
+  })
+
+  it('新文件只试读一次并交接版本，迟到的旧读取不能打开窗口', async () => {
+    let finish!: (value: unknown) => void
+    api.readFile.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    const document = { path: entry(1).path, content: 'hello', revision: 'v1' }
+    api.readFile.mockResolvedValue({ success: true, data: document })
+    const wrapper = render()
+    await flushPromises()
+    const items = wrapper.findAll('[data-ui="file-entry"]')
+    await items[0]!.trigger('dblclick')
+    await items[1]!.trigger('dblclick')
+    await flushPromises()
+    finish({ success: true, data: { path: entry(0).path, content: 'old' } })
+    await flushPromises()
+    expect(api.open).toHaveBeenCalledTimes(1)
+    const request = api.open.mock.calls[0]![1]
+    expect(request.path).toBe(entry(1).path)
+    expect(request.takeDocument()).toEqual(document)
+    expect(request.takeDocument()).toBeUndefined()
+  })
+
+  it('同目录刷新保留滚动位置与仍存在的选择，移除已消失的条目', async () => {
+    const wrapper = render()
+    await flushPromises()
+    const items = wrapper.findAll('[data-ui="file-entry"]')
+    await items[0]!.trigger('click')
+    await items[1]!.trigger('click', { ctrlKey: true })
+    const grid = wrapper.get('[data-ui="file-grid"]').element
+    grid.scrollTop = 120
+    api.list.mockResolvedValue(page([entry(1), entry(2)]))
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true }),
+    )
+    await flushPromises()
+    expect(
+      wrapper.findAll('[aria-selected="true"]').map((item) => item.attributes('data-path')),
+    ).toEqual([entry(1).path])
+    expect(grid.scrollTop).toBe(120)
+  })
+
+  it('首次目录失败通过 Toast 告知原因，重试成功后清除重试入口', async () => {
+    const toast = vi.spyOn(useToastStore(), 'showToast')
+    api.list.mockResolvedValueOnce({ success: false, message: 'offline' })
+    const wrapper = render()
+    await flushPromises()
+    expect(toast).toHaveBeenCalledWith('error', 'offline', undefined, zh.fileBrowser.loadFailed)
+    expect(wrapper.text()).not.toContain('offline')
+    await wrapper.get('[data-ui="file-load-error"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-ui="file-load-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-ui="file-entry"]').exists()).toBe(true)
+  })
+
   it('文本链接在原路径打开编辑器，失效或不可读链接不创建编辑器窗口', async () => {
     const link = { ...entry(0), kind: 'symlink' as const, path: '/home/file-link' }
     api.list.mockResolvedValue(page([link]))
@@ -552,6 +642,7 @@ describe('desktop file manager', () => {
     expect(api.open).toHaveBeenCalledWith('file-editor', {
       nodeId: 'local',
       path: '/home/file-link',
+      takeDocument: expect.any(Function),
     })
     api.open.mockClear()
     const error = vi.spyOn(useToastStore(), 'error')

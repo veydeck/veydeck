@@ -9,6 +9,8 @@ import { storeToRefs } from 'pinia'
 import EditorMenuBar from '@/apps/views/file-editor/EditorMenuBar.vue'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
 import { useFileEditor, type EditorTab } from '@/composables/useFileEditor'
+import type { FileDocument } from '@/api/generated'
+import { useFileEditorSession } from '@/stores/file-editor-session'
 import { useFileEditorPreferencesStore } from '@/stores/file-editor-preferences'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import { useNodeStore } from '@/stores/node'
@@ -19,6 +21,7 @@ const props = defineProps<{
   windowId?: string
   payload?: {
     path?: string
+    takeDocument?: () => FileDocument | undefined
     nodeId?: string
   }
 }>()
@@ -30,9 +33,12 @@ const editorPreferencesStore = useFileEditorPreferencesStore()
 const { wordWrap, fontSize, highlightAmbiguousUnicode, minimap, stickyScroll, renderWhitespace } =
   storeToRefs(editorPreferencesStore)
 const targetNodeId = ref(props.payload?.nodeId || nodeStore.currentNodeId)
-const { loadFileContent, saveFileContent } = useFileEditor(targetNodeId)
+const { applyDocument, loadFileContent, saveFileContent } = useFileEditor(targetNodeId)
 
 const tabs = ref<EditorTab[]>([])
+useFileEditorSession().register(targetNodeId.value, (path) =>
+  tabs.value.some((tab) => tab.path === path && tab.loadState !== 'initialError'),
+)
 const activePath = ref('')
 const editorRef = ref<{ disposeDocument: (documentKey: string) => void } | null>(null)
 
@@ -97,10 +103,12 @@ const statusLabel = (tab: EditorTab) => {
   return tab.isDirty ? t('app.fileEditor.unsaved') : t('app.fileEditor.saved')
 }
 
-const openTab = async (path: string) => {
+/** 优先激活已有标签，仅新标签或首次读取失败的标签可接收外部试读结果。 */
+const openTab = async (path: string, document?: FileDocument) => {
   if (!path) return
   const existingTab = tabs.value.find((t) => t.path === path)
   if (existingTab) {
+    if (document && existingTab.loadState === 'initialError') applyDocument(existingTab, document)
     activePath.value = path
     return
   }
@@ -125,7 +133,8 @@ const openTab = async (path: string) => {
 
   const reactiveTab = tabs.value.find((tab) => tab.path === path)
   if (reactiveTab) {
-    await loadFileContent(reactiveTab)
+    if (document) applyDocument(reactiveTab, document)
+    else await loadFileContent(reactiveTab)
   }
 }
 
@@ -239,11 +248,11 @@ const handleTabKeydown = async (event: KeyboardEvent, tab: EditorTab) => {
 }
 
 watch(
-  () => props.payload?.path,
-  (newPath) => {
-    if (newPath) {
-      void openTab(newPath)
-    }
+  () => props.payload,
+  (request) => {
+    if (!request?.path || (request.nodeId && request.nodeId !== targetNodeId.value)) return
+    const document = typeof request.takeDocument === 'function' ? request.takeDocument() : undefined
+    void openTab(request.path, document)
   },
   { immediate: true },
 )

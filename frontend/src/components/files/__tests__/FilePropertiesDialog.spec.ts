@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { useToastStore } from '@/stores/toast'
 import { createI18n } from 'vue-i18n'
 import FilePropertiesDialog from '../FilePropertiesDialog.vue'
 import zh from '@/locales/zh'
@@ -59,7 +61,9 @@ function render() {
     }),
     {
       attachTo: document.body,
-      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh } })],
+      },
     },
   )
   wrappers.push(wrapper)
@@ -156,16 +160,67 @@ describe('文件属性对话框', () => {
     expect(wrapper.find('[data-slot="permissions"]').exists()).toBe(true)
   })
 
-  it('详情错误不显示旧信息，保留刷新和关闭入口', async () => {
+  it('首次详情失败只发出 Toast，保留重试和关闭入口', async () => {
     api.detail.mockResolvedValue({ success: false, message: '文件已被删除' })
     const { wrapper } = render()
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('文件已被删除')
+    expect(useToastStore().activeNotifications[0]?.message).toBe('文件已被删除')
+    expect(wrapper.text()).not.toContain('文件已被删除')
+    expect(wrapper.get('[data-ui="file-properties-refresh"]').text()).toBe('重试')
     expect(wrapper.find('[data-slot="summary"]').exists()).toBe(false)
     api.detail.mockResolvedValue(detail())
     await wrapper.get('[data-ui="file-properties-refresh"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-slot="summary"]').exists()).toBe(true)
+  })
+
+  it('刷新失败时原属性不重挂，Toast 告知保留上次结果', async () => {
+    const { wrapper } = render()
+    await flushPromises()
+    const basic = wrapper.get('[data-slot="basic"]').element
+    api.detail.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.get('[data-ui="file-properties-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot="basic"]').element).toBe(basic)
+    expect(wrapper.text()).not.toContain('offline')
+    expect(useToastStore().activeNotifications[0]).toMatchObject({
+      title: zh.fileProperties.refreshFailed,
+      message: 'offline',
+    })
+  })
+
+  it('统计连续断联只提示一次，恢复后扫描失败再次通知且不插入错误行', async () => {
+    vi.useFakeTimers()
+    api.detail.mockResolvedValue(detail({ kind: 'directory' }))
+    const data = {
+      id: 'scan',
+      status: 'running',
+      fileCount: 0,
+      directoryCount: 0,
+      symlinkCount: 0,
+      logicalBytes: 10,
+      allocatedBytes: 10,
+      errors: [],
+    }
+    api.createStatistics.mockResolvedValue({ success: true, data })
+    api.statisticsDetail
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ success: true, data })
+      .mockResolvedValueOnce({ success: true, data: { ...data, status: 'failed' } })
+    const { wrapper } = render()
+    await flushPromises()
+    const toast = useToastStore()
+    const warning = vi.spyOn(toast, 'warning')
+    await wrapper.get('[data-ui="file-statistics-start"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(warning).toHaveBeenCalledExactlyOnceWith(zh.fileProperties.connectionError)
+    expect(wrapper.text()).not.toContain(zh.fileProperties.connectionError)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(toast.activeNotifications.at(-1)?.message).toBe(zh.fileProperties.scanFailed)
+    expect(wrapper.text()).not.toContain(zh.fileProperties.scanFailed)
+    expect(wrapper.find('[data-ui="file-statistics-start"]').exists()).toBe(true)
   })
 
   it('打开后聚焦关闭按钮，Escape 关闭后恢复宿主文件区域焦点', async () => {
@@ -202,7 +257,10 @@ describe('文件属性对话框', () => {
     await button.trigger('click')
     await flushPromises()
     expect(button.find('[data-slot="copy-success"]').exists()).toBe(false)
-    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(useToastStore().activeNotifications[0]?.message).toBe(
+      zh.app.fileManager.copyPathUnsupported,
+    )
   })
 
   it('长链接目标通过组件库气泡展示完整原始路径', async () => {
