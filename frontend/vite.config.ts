@@ -1,6 +1,5 @@
 import { fileURLToPath, URL } from 'node:url'
-import { execSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { execFileSync, execSync } from 'node:child_process'
 import { DEFAULT_CONTROLLER_PORT } from './src/utils/constants.ts'
 
 import { defineConfig } from 'vite'
@@ -8,12 +7,23 @@ import vue from '@vitejs/plugin-vue'
 import vueDevTools from 'vite-plugin-vue-devtools'
 import Components from 'unplugin-vue-components/vite'
 
-const packageJson = JSON.parse(
-  readFileSync(new URL('./package.json', import.meta.url), 'utf-8'),
-) as {
-  version?: string
+/** 主控继承工作空间版本，前端展示和静态资源缓存使用同一版本。 */
+function getAppVersion(): string {
+  const manifest = fileURLToPath(new URL('../Cargo.toml', import.meta.url))
+  const metadata = execFileSync(
+    'cargo',
+    ['metadata', '--no-deps', '--format-version', '1', '--manifest-path', manifest],
+    { encoding: 'utf-8' },
+  )
+  const { packages } = JSON.parse(metadata) as {
+    packages: Array<{ name: string; version: string }>
+  }
+  const version = packages.find((pkg) => pkg.name === 'veydeck')?.version
+  if (!version) throw new Error('无法从 Cargo 工作空间读取主控版本')
+  return version
 }
-const appVersion = packageJson.version ?? '0.0.0'
+
+const appVersion = getAppVersion()
 
 function getGitHash(): string {
   try {

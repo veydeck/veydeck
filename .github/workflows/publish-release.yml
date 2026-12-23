@@ -74,23 +74,17 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
-      - name: Verify source versions
+      - name: Verify workspace version
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
 
-          CARGO_VERSION="$(grep -E '^version[[:space:]]*=' Cargo.toml | head -n 1 | awk -F '"' '{print $2}')"
-          FRONTEND_VERSION="$(node --input-type=module -e "import pkg from './frontend/package.json' with { type: 'json' }; console.log(pkg.version)")"
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 
           if [[ "$CARGO_VERSION" != "$RELEASE_VERSION" ]]; then
             echo "Cargo.toml version is $CARGO_VERSION, expected $RELEASE_VERSION"
-            exit 1
-          fi
-
-          if [[ "$FRONTEND_VERSION" != "$RELEASE_VERSION" ]]; then
-            echo "frontend/package.json version is $FRONTEND_VERSION, expected $RELEASE_VERSION"
             exit 1
           fi
 

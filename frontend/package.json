@@ -1,6 +1,5 @@
 {
   "name": "veydeck",
-  "version": "0.1.0-alpha.5",
   "private": true,
   "type": "module",
   "engines": {

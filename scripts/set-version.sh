@@ -17,14 +17,11 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPOSITORY_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 CARGO_FILE="$REPOSITORY_ROOT/Cargo.toml"
-FRONTEND_PACKAGE_FILE="$REPOSITORY_ROOT/frontend/package.json"
 
-for version_file in "$CARGO_FILE" "$FRONTEND_PACKAGE_FILE"; do
-  if [ ! -f "$version_file" ]; then
-    echo "Required version file not found: $version_file" >&2
-    exit 1
-  fi
-done
+if [ ! -f "$CARGO_FILE" ]; then
+  echo "Required version file not found: $CARGO_FILE" >&2
+  exit 1
+fi
 
 CARGO_VERSION_COUNT="$(awk '
   /^\[workspace\.package\][[:space:]]*$/ { in_workspace_package = 1; next }
@@ -34,12 +31,6 @@ CARGO_VERSION_COUNT="$(awk '
 ' "$CARGO_FILE")"
 if [ "$CARGO_VERSION_COUNT" -ne 1 ]; then
   echo "Expected exactly one workspace.package version in Cargo.toml, found: $CARGO_VERSION_COUNT" >&2
-  exit 1
-fi
-
-FRONTEND_VERSION_COUNT="$(grep -Ec '^  "version": "[^"]+",$' "$FRONTEND_PACKAGE_FILE" || true)"
-if [ "$FRONTEND_VERSION_COUNT" -ne 1 ]; then
-  echo "Expected exactly one top-level version in frontend/package.json, found: $FRONTEND_VERSION_COUNT" >&2
   exit 1
 fi
 
@@ -57,12 +48,6 @@ awk -v new_version="$VERSION" '
   { print }
 ' "$CARGO_FILE" > "$TEMP_DIR/Cargo.toml"
 
-sed -E \
-  "s/^  \"version\": \"[^\"]+\",$/  \"version\": \"$VERSION\",/" \
-  "$FRONTEND_PACKAGE_FILE" > "$TEMP_DIR/frontend-package.json"
-
 cp "$TEMP_DIR/Cargo.toml" "$CARGO_FILE"
-cp "$TEMP_DIR/frontend-package.json" "$FRONTEND_PACKAGE_FILE"
 
 echo "Updated Cargo.toml workspace version to $VERSION"
-echo "Updated frontend/package.json version to $VERSION"
