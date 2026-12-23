@@ -117,6 +117,50 @@ describe('useScriptLibrary', () => {
 
     await wrapper.vm.dismissRun()
     expect(api.dismissRun).toHaveBeenCalledWith('run-1')
+    expect(wrapper.vm.currentRun?.runId).toBe('run-1')
+    wrapper.vm.releaseRun()
+    expect(wrapper.vm.currentRun).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('翻页失败保留原页和结果，重试后提交新页码', async () => {
+    const first = { ...page([summary('first')]), total: 101 }
+    api.list
+      .mockResolvedValueOnce(response(first))
+      .mockRejectedValueOnce(new Error('失败'))
+      .mockResolvedValueOnce(response({ ...first, items: [summary('next')], page: 2 }))
+    const wrapper = mountHarness()
+    await flushPromises()
+    await wrapper.vm.goToPage(2)
+    expect(wrapper.vm.currentPage).toBe(1)
+    expect(wrapper.vm.scripts[0]?.name).toBe('first')
+    await wrapper.vm.retryList()
+    expect(api.list.mock.calls.at(-1)?.[0]?.page).toBe(2)
+    expect(wrapper.vm.currentPage).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('非首页搜索只发出一次第一页查询', async () => {
+    api.list.mockResolvedValueOnce(response({ ...page([summary('first')]), page: 2, total: 101 }))
+    const wrapper = mountHarness()
+    await flushPromises()
+    wrapper.vm.filters.keyword = 'demo'
+    await vi.advanceTimersByTimeAsync(500)
+    expect(api.list).toHaveBeenCalledTimes(2)
+    expect(api.list.mock.calls[1]?.[0]).toMatchObject({ keyword: 'demo', page: 1 })
+    wrapper.unmount()
+  })
+
+  it('服务端拒绝销毁时保留执行，允许重新关闭', async () => {
+    api.startRun.mockResolvedValueOnce(response(run()))
+    api.dismissRun.mockResolvedValueOnce({ success: false, code: 409, message: '暂时无法关闭' })
+    const wrapper = mountHarness()
+    await flushPromises()
+    await wrapper.vm.startRun('script-1', 'local')
+    await expect(wrapper.vm.dismissRun()).rejects.toThrow('暂时无法关闭')
+    expect(wrapper.vm.currentRun?.runId).toBe('run-1')
+    await wrapper.vm.dismissRun()
+    wrapper.vm.releaseRun()
     expect(wrapper.vm.currentRun).toBeNull()
     wrapper.unmount()
   })

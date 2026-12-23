@@ -32,7 +32,6 @@ const close = () => {
   sendControl('close')
   socket?.close(1000)
 }
-defineExpose({ close })
 const closeForPageUnload = () => {
   close()
   void fetch(`/api/v1/script-runs/${encodeURIComponent(props.runId)}`, {

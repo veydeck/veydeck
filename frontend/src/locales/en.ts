@@ -2768,6 +2768,9 @@ const en = {
         discard: 'Discard Changes',
       },
       runDialog: {
+        loadingNodes: 'Loading nodes…',
+        selectNode: 'Select a target node',
+        noNodes: 'No nodes available',
         title: 'Run Script {name}',
         closeTitle: 'Cancel and close?',
         closeMessage:

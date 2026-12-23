@@ -3,6 +3,7 @@ import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ScriptDetail, ScriptRun, ScriptSummary } from '@/api/generated/scripts'
+import { useToastStore } from '@/stores/toast'
 import { nodesApi } from '@/api/modules/nodes'
 import { scriptsApi } from '@/api/modules/scripts'
 import ScriptManagerView from '@/apps/views/ScriptManagerView.vue'
@@ -31,11 +32,12 @@ vi.mock('@/apps/views/scripts/ScriptRunTerminal.vue', () => ({
     name: 'ScriptRunTerminal',
     props: { runId: String },
     emits: ['control', 'disconnected'],
-    methods: { close() {} },
     template: '<div data-ui="script-run-terminal" />',
   },
 }))
 vi.mock('@/api/modules/nodes', () => ({ nodesApi: { list: vi.fn() } }))
+const nodeStore = vi.hoisted(() => ({ currentNodeId: 'local' }))
+vi.mock('@/stores/node', () => ({ useNodeStore: () => nodeStore }))
 vi.mock('@/stores/window-manager', () => ({
   useWindowManagerStore: () => ({ updateWindowRuntimeState: vi.fn() }),
 }))
@@ -95,7 +97,7 @@ const queuedRun = (): ScriptRun => ({
   capabilities: { canCancel: true },
 })
 
-const mountView = () => {
+const mountView = (realTransition = false) => {
   const windowElement = document.createElement('section')
   windowElement.className = 'application-window'
   windowElement.innerHTML = `
@@ -107,6 +109,7 @@ const mountView = () => {
   return mount(ScriptManagerView, {
     attachTo: windowElement.querySelector<HTMLElement>('.window-content')!,
     global: {
+      stubs: realTransition ? { transition: false } : {},
       plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
     },
   })
@@ -133,6 +136,7 @@ describe('ScriptManagerView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     localStorage.clear()
+    nodeStore.currentNodeId = 'local'
     vi.mocked(nodesApi.list).mockResolvedValue(
       response([{ nodeId: 'local', name: 'Local', status: 'online' } as never]),
     )
@@ -358,6 +362,15 @@ describe('ScriptManagerView', () => {
     vi.mocked(scriptsApi.create).mockReturnValueOnce(saveRequest.promise)
     await saveButton.trigger('click')
     expect(formDialog.props('closeDisabled')).toBe(true)
+    for (const id of ['name', 'timeout', 'description']) {
+      expect(document.querySelector<HTMLInputElement>('#script-library-' + id)?.disabled).toBe(true)
+    }
+    const editor = wrapper
+      .findAllComponents({ name: 'MonacoEditor' })
+      .find((item) => item.props('id') === 'script-library-source')!
+    expect(editor.props('readOnly')).toBe(true)
+    editor.vm.$emit('save')
+    expect(scriptsApi.create).toHaveBeenCalledTimes(2)
     expect(
       document.querySelector<HTMLButtonElement>(
         '[data-ui="script-form-dialog"] .application-dialog__close',
@@ -368,6 +381,86 @@ describe('ScriptManagerView', () => {
     await flushPromises()
     expect(formDialog.props('visible')).toBe(false)
     expect(scriptsApi.list).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each([1, 2])('新建草稿不受之前的克隆或编辑请求影响（菜单项 %i）', async (index) => {
+    const pending = deferred<ReturnType<typeof response<ScriptDetail>>>()
+    vi.mocked(scriptsApi.detail).mockReturnValueOnce(pending.promise)
+    const wrapper = mountView()
+    await flushPromises()
+    wrapper.getComponent(VeyActionMenu).props('actions')[index]!.handler()
+    await wrapper.get('[data-ui="script-create"]').trigger('click')
+    await setDocumentInputValue('#script-library-name', 'Draft')
+    pending.resolve(response(detail(script())))
+    await flushPromises()
+    expect(document.querySelector<HTMLInputElement>('#script-library-name')?.value).toBe('Draft')
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('删除被拒绝时只提示失败，不触发成功刷新', async () => {
+    vi.mocked(scriptsApi.remove).mockResolvedValueOnce({
+      success: false,
+      code: 409,
+      message: '脚本正在运行',
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    wrapper.getComponent(VeyActionMenu).props('actions')[3]!.handler()
+    await flushPromises()
+    await clickDialogButton('script-confirmation-dialog', '确认删除')
+    expect(useToastStore().activeNotifications).toMatchObject([
+      { type: 'error', message: '脚本正在运行' },
+    ])
+    expect(scriptsApi.list).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('当前在线节点优先于列表首项', async () => {
+    vi.mocked(nodesApi.list).mockResolvedValueOnce(
+      response([
+        { nodeId: 'other', name: 'Other', status: 'online' },
+        { nodeId: 'local', name: 'Local', status: 'online' },
+      ] as never),
+    )
+    const wrapper = mountView()
+    await flushPromises()
+    wrapper.getComponent(VeyActionMenu).props('actions')[0]!.handler()
+    await flushPromises()
+    await clickDialogButton('run-dialog', '执行')
+    expect(scriptsApi.startRun).toHaveBeenCalledWith(
+      'script-standard',
+      expect.objectContaining({ nodeId: 'local' }),
+      expect.any(String),
+    )
+    wrapper.unmount()
+  })
+
+  it('节点加载失败支持重试，当前节点不可用时不自动选择其他节点', async () => {
+    nodeStore.currentNodeId = 'offline'
+    vi.mocked(nodesApi.list).mockRejectedValueOnce(new Error('读取节点失败'))
+    const wrapper = mountView()
+    await flushPromises()
+    wrapper.getComponent(VeyActionMenu).props('actions')[0]!.handler()
+    await flushPromises()
+    expect(useToastStore().activeNotifications[0]?.message).toBe('读取节点失败')
+    await clickDialogButton('run-dialog', '重试')
+    expect(nodesApi.list).toHaveBeenCalledTimes(2)
+    await clickDialogButton('run-dialog', '执行')
+    expect(scriptsApi.startRun).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('首次清单失败不显示错误横幅，重试后恢复表格', async () => {
+    vi.mocked(scriptsApi.list).mockRejectedValueOnce(new Error('清单读取失败'))
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('清单读取失败')
+    expect(useToastStore().activeNotifications[0]?.message).toBe('清单读取失败')
+    await wrapper.get('[data-ui="list-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-ui="table"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -406,6 +499,32 @@ describe('ScriptManagerView', () => {
     expect(activeRunDialog.querySelector('[data-ui="script-run-terminal"]')).not.toBeNull()
     expect(activeRunDialog.querySelector('.output-shell')).toBeNull()
     wrapper.unmount()
+  })
+
+  it('普通脚本结束后直接淡出终端，再次打开才显示执行表单', async () => {
+    const wrapper = mountView(true)
+    await flushPromises()
+    const menu = wrapper.getComponent(VeyActionMenu)
+    menu.props('actions')[0]!.handler()
+    await flushPromises()
+    await clickDialogButton('run-dialog', '执行')
+    wrapper.getComponent({ name: 'ScriptRunTerminal' }).vm.$emit('control', {
+      kind: 'exited',
+      payload: { status: 'succeeded', exitCode: 0 },
+    })
+    await flushPromises()
+    const terminal = document.querySelector('[data-ui="script-run-terminal"]')
+    expect(terminal).not.toBeNull()
+    await clickDialogButton('run-dialog', '关闭')
+    expect(document.querySelector('[data-ui="script-run-terminal"]')).toBe(terminal)
+    expect(document.querySelector('#script-run-node')).toBeNull()
+    await vi.waitFor(() => expect(document.querySelector('[data-ui="run-dialog"]')).toBeNull())
+    menu.props('actions')[0]!.handler()
+    await flushPromises()
+    expect(document.querySelector('#script-run-node')).not.toBeNull()
+    expect(document.querySelector('[data-ui="script-run-terminal"]')).toBeNull()
+    wrapper.unmount()
+    expect(scriptsApi.dismissRun).toHaveBeenCalledTimes(1)
   })
 
   it('提交执行期间禁止关闭执行 Dialog', async () => {
@@ -448,6 +567,35 @@ describe('ScriptManagerView', () => {
       .trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-ui="script-run-terminal"]')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('销毁请求失败时保留终端和对话框，重试成功后关闭', async () => {
+    const wrapper = mountView(true)
+    await flushPromises()
+    wrapper.getComponent(VeyActionMenu).props('actions')[0]!.handler()
+    await flushPromises()
+    await clickDialogButton('run-dialog', '执行')
+    const terminal = document.querySelector('[data-ui="script-run-terminal"]')
+    expect(terminal).not.toBeNull()
+    vi.mocked(scriptsApi.dismissRun).mockResolvedValueOnce({
+      success: false,
+      code: 409,
+      message: '销毁失败',
+    })
+    await clickDialogButton('run-dialog', '取消并关闭')
+    await clickDialogButton('script-confirmation-dialog', '取消并关闭')
+    expect(useToastStore().activeNotifications[0]?.message).toBe('销毁失败')
+    expect(document.querySelector('[data-ui="script-run-terminal"]')).toBe(terminal)
+    await clickDialogButton('run-dialog', '取消并关闭')
+    await clickDialogButton('script-confirmation-dialog', '取消并关闭')
+    const dialog = wrapper
+      .findAllComponents(ApplicationDialog)
+      .find((item) => item.props('title') === '执行脚本 Standard')!
+    expect(dialog.props('visible')).toBe(false)
+    expect(document.querySelector('[data-ui="script-run-terminal"]')).toBe(terminal)
+    expect(document.querySelector('#script-run-node')).toBeNull()
+    await vi.waitFor(() => expect(document.querySelector('[data-ui="run-dialog"]')).toBeNull())
     wrapper.unmount()
   })
 

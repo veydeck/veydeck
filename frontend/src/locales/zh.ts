@@ -2707,6 +2707,9 @@ const zh: typeof en = {
         discard: '放弃修改',
       },
       runDialog: {
+        loadingNodes: '正在加载节点…',
+        selectNode: '请选择执行节点',
+        noNodes: '暂无可用节点',
         title: '执行脚本 {name}',
         closeTitle: '取消并关闭执行？',
         closeMessage: '关闭后将取消本次脚本执行，并销毁所有临时状态和输出。',

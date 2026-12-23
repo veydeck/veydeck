@@ -9,7 +9,6 @@ import { nodesApi, type NodeSummaryResponse } from '@/api/modules/nodes'
 import {
   scriptsApi,
   type CreateScriptRequest,
-  type ScriptDetail,
   type ScriptRun,
   type ScriptSummary,
   type UpdateScriptRequest,
@@ -40,25 +39,25 @@ export function useScriptLibrary() {
   const scripts = ref<ScriptSummary[]>([])
   const total = ref(0)
   const nodes = ref<NodeSummaryResponse[]>([])
-  const detail = ref<ScriptDetail | null>(null)
+  const appliedKeyword = ref('')
+  const currentPage = ref(1)
   const currentRun = ref<ScriptRun | null>(null)
+  const runDismissed = ref(false)
   const pendingActions = ref(new Set<string>())
   const filters = reactive({
     keyword: '',
-    page: 1,
     pageSize: 50,
     sortBy: 'updatedAt' as 'name' | 'updatedAt',
     sortOrder: 'desc' as 'asc' | 'desc',
   })
   const listState = ref<ScriptRequestState>(requestState())
   const detailState = ref<ScriptRequestState>(requestState())
-  const saveState = ref<ScriptRequestState>(requestState())
   const nodesState = ref<ScriptRequestState>(requestState())
   const runState = ref<ScriptRequestState>(requestState())
 
   let mounted = false
-  let listSequence = 0
-  let detailSequence = 0
+  let nodeSequence = 0
+  let requestedPage = 1
   let listController: AbortController | null = null
   let detailController: AbortController | null = null
   let searchTimer: number | null = null
@@ -78,14 +77,13 @@ export function useScriptLibrary() {
       throw new Error(response.message || fallback)
     return response.data
   }
-  const criteriaKey = () =>
-    JSON.stringify({
-      keyword: filters.keyword.trim(),
-      page: filters.page,
-      pageSize: filters.pageSize,
-      sortBy: filters.sortBy,
-      sortOrder: filters.sortOrder,
-    })
+  /** 删除和销毁成功时接口返回空响应体，业务失败则返回带错误信息的对象。 */
+  const checkDeletion = (
+    response: { success: boolean; message: string } | undefined,
+    fallback: string,
+  ) => {
+    if (response && !response.success) throw new Error(response.message || fallback)
+  }
 
   const performAction = async <T>(key: string, action: () => Promise<T>): Promise<T> => {
     if (pendingActions.value.has(key))
@@ -101,66 +99,75 @@ export function useScriptLibrary() {
   }
   const isActionPending = (key: string) => pendingActions.value.has(key)
 
-  /** 加载在线节点候选，失败时保留已有数据。 */
+  /** 每次打开执行面板重新获取节点；旧面板的结果不能改变当前选择。 */
   const refreshNodes = async () => {
-    const hasData = nodes.value.length > 0
-    nodesState.value = {
-      ...nodesState.value,
-      initialLoading: !hasData,
-      refreshing: hasData,
-      error: hasData ? '' : nodesState.value.error,
-      warning: '',
-    }
+    const sequence = ++nodeSequence
+    nodes.value = []
+    nodesState.value = { ...requestState(), initialLoading: true }
     try {
-      nodes.value = unwrap(await nodesApi.list(), t('app.scriptManager.messages.loadNodesFailed'))
+      const data = unwrap(await nodesApi.list(), t('app.scriptManager.messages.loadNodesFailed'))
+      if (!mounted || sequence !== nodeSequence) return false
+      nodes.value = data
       nodesState.value = { ...requestState(), loadedAt: new Date() }
+      return true
     } catch (error) {
-      const message = errorMessage(error, t('app.scriptManager.messages.loadNodesFailed'))
+      if (!mounted || sequence !== nodeSequence) return false
       nodesState.value = {
-        ...nodesState.value,
-        initialLoading: false,
-        refreshing: false,
-        error: hasData ? '' : message,
-        warning: hasData ? message : '',
+        ...requestState(),
+        error: errorMessage(error, t('app.scriptManager.messages.loadNodesFailed')),
       }
+      return false
     }
   }
 
-  /** 刷新摘要列表，旧搜索响应不能覆盖最新筛选。 */
-  const refreshScripts = async () => {
+  /** 新建、删除、翻页或搜索时，撤销可能覆盖当前操作的旧正文请求。 */
+  const cancelDetail = () => {
+    detailController?.abort()
+    detailController = null
+    detailState.value = requestState()
+  }
+
+  /** 取消上一次列表请求及尚未触发的搜索。 */
+  const cancelList = () => {
     listController?.abort()
+    if (searchTimer !== null) window.clearTimeout(searchTimer)
+    searchTimer = null
+  }
+
+  /** 只在成功后一起提交页码与列表，删除末页最后一条后回到有效页。 */
+  const refreshScripts = async (targetPage = currentPage.value) => {
+    cancelList()
     const controller = new AbortController()
     listController = controller
-    const sequence = ++listSequence
-    const key = criteriaKey()
+    const keyword = filters.keyword.trim()
+    requestedPage = keyword === appliedKeyword.value ? targetPage : 1
     const hasData = listState.value.loadedAt !== null
     listState.value = {
-      ...listState.value,
+      ...requestState(),
+      loadedAt: listState.value.loadedAt,
       initialLoading: !hasData,
       refreshing: hasData,
-      error: hasData ? '' : listState.value.error,
-      warning: '',
     }
+    const query = { ...filters, keyword: keyword || undefined, page: requestedPage }
     try {
-      const page = unwrap(
-        await scriptsApi.list(
-          {
-            keyword: filters.keyword.trim() || undefined,
-            page: filters.page,
-            pageSize: filters.pageSize,
-            sortBy: filters.sortBy,
-            sortOrder: filters.sortOrder,
-          },
-          controller.signal,
-        ),
-        t('app.scriptManager.messages.loadFailed'),
-      )
-      if (!mounted || sequence !== listSequence || key !== criteriaKey()) return
+      const fallback = t('app.scriptManager.messages.loadFailed')
+      let page = unwrap(await scriptsApi.list(query, controller.signal), fallback)
+      if (controller.signal.aborted) return
+      const lastPage = Math.max(1, Math.ceil(page.total / query.pageSize))
+      if (page.page > lastPage) {
+        page = unwrap(
+          await scriptsApi.list({ ...query, page: lastPage }, controller.signal),
+          fallback,
+        )
+        if (controller.signal.aborted) return
+      }
+      currentPage.value = page.page
+      appliedKeyword.value = keyword
       scripts.value = page.items
       total.value = page.total
       listState.value = { ...requestState(), loadedAt: new Date(page.loadedAt) }
     } catch (error) {
-      if (isAbort(error) || !mounted || sequence !== listSequence || key !== criteriaKey()) return
+      if (isAbort(error) || controller.signal.aborted) return
       const message = errorMessage(error, t('app.scriptManager.messages.loadFailed'))
       listState.value = {
         ...listState.value,
@@ -172,24 +179,27 @@ export function useScriptLibrary() {
     }
   }
 
-  /** 按需加载单个脚本正文。 */
+  /** 翻页只更新请求目标，当前页以成功响应为准。 */
+  const goToPage = (page: number) => {
+    cancelDetail()
+    return refreshScripts(page)
+  }
+
+  /** 按需加载单个脚本正文，取消请求不会产生失败提示。 */
   const loadDetail = async (scriptId: string) => {
-    detailController?.abort()
+    cancelDetail()
     const controller = new AbortController()
     detailController = controller
-    const sequence = ++detailSequence
     detailState.value = { ...requestState(), initialLoading: true }
     try {
-      const value = unwrap(
-        await scriptsApi.detail(scriptId, controller.signal),
-        t('app.scriptManager.messages.loadDetailFailed'),
-      )
-      if (!mounted || sequence !== detailSequence || value.scriptId !== scriptId) return null
-      detail.value = value
+      const fallback = t('app.scriptManager.messages.loadDetailFailed')
+      const value = unwrap(await scriptsApi.detail(scriptId, controller.signal), fallback)
+      if (controller.signal.aborted) return null
+      if (value.scriptId !== scriptId) throw new Error(fallback)
       detailState.value = { ...requestState(), loadedAt: new Date() }
       return value
     } catch (error) {
-      if (isAbort(error) || !mounted || sequence !== detailSequence) return null
+      if (isAbort(error) || controller.signal.aborted) return null
       detailState.value = {
         ...requestState(),
         error: errorMessage(error, t('app.scriptManager.messages.loadDetailFailed')),
@@ -198,52 +208,23 @@ export function useScriptLibrary() {
     }
   }
 
-  const createScript = async (request: CreateScriptRequest) =>
+  /** 保存与后续列表更新共用同一把锁，避免快捷键重复提交。 */
+  const saveScript = (
+    draft: { request: CreateScriptRequest } | { scriptId: string; request: UpdateScriptRequest },
+  ) =>
     performAction('save', async () => {
-      saveState.value = { ...requestState(), refreshing: true }
-      try {
-        const value = unwrap(
-          await scriptsApi.create(request),
-          t('app.scriptManager.messages.saveFailed'),
-        )
-        saveState.value = { ...requestState(), loadedAt: new Date() }
-        await refreshScripts()
-        return value
-      } catch (error) {
-        saveState.value = {
-          ...requestState(),
-          error: errorMessage(error, t('app.scriptManager.messages.saveFailed')),
-        }
-        throw error
-      }
-    })
-
-  const updateScript = async (scriptId: string, request: UpdateScriptRequest) =>
-    performAction('save', async () => {
-      saveState.value = { ...requestState(), refreshing: true }
-      try {
-        const value = unwrap(
-          await scriptsApi.update(scriptId, request),
-          t('app.scriptManager.messages.saveFailed'),
-        )
-        detail.value = value
-        saveState.value = { ...requestState(), loadedAt: new Date() }
-        await refreshScripts()
-        return value
-      } catch (error) {
-        saveState.value = {
-          ...requestState(),
-          error: errorMessage(error, t('app.scriptManager.messages.saveFailed')),
-        }
-        throw error
-      }
+      const response =
+        'scriptId' in draft
+          ? await scriptsApi.update(draft.scriptId, draft.request)
+          : await scriptsApi.create(draft.request)
+      unwrap(response, t('app.scriptManager.messages.saveFailed'))
+      if (mounted) await refreshScripts()
     })
 
   const removeScript = async (scriptId: string) =>
     performAction(`remove:${scriptId}`, async () => {
-      await scriptsApi.remove(scriptId)
-      if (detail.value?.scriptId === scriptId) detail.value = null
-      await refreshScripts()
+      checkDeletion(await scriptsApi.remove(scriptId), t('app.scriptManager.messages.deleteFailed'))
+      if (mounted) await refreshScripts()
     })
 
   /** 创建当前 Dialog 独占的一次性终端执行。 */
@@ -267,62 +248,75 @@ export function useScriptLibrary() {
       }
     })
 
-  /** 关闭执行会话；服务端成功接受销毁后才清空本地结果。 */
+  /** 服务端接受销毁后保留终端内容，直到对话框淡出完成。 */
   const dismissRun = async () => {
     const runId = currentRun.value?.runId
-    if (!runId) return
-    await performAction(`dismiss:${runId}`, async () => scriptsApi.dismissRun(runId))
+    if (!runId || runDismissed.value) return
+    await performAction(`dismiss:${runId}`, async () => {
+      checkDeletion(
+        await scriptsApi.dismissRun(runId),
+        t('app.scriptManager.messages.dismissFailed'),
+      )
+    })
+    runDismissed.value = true
+  }
+
+  /** 仅释放已关闭的执行，避免重复提交销毁请求。 */
+  const releaseRun = () => {
+    if (!runDismissed.value) return
     currentRun.value = null
+    runDismissed.value = false
     runState.value = requestState()
   }
 
   watch(
     () => filters.keyword,
     () => {
-      filters.page = 1
-      if (searchTimer !== null) window.clearTimeout(searchTimer)
-      searchTimer = window.setTimeout(refreshScripts, SEARCH_DEBOUNCE_MS)
+      cancelList()
+      cancelDetail()
+      searchTimer = window.setTimeout(() => void refreshScripts(1), SEARCH_DEBOUNCE_MS)
     },
-  )
-  watch(
-    () => [filters.page, filters.sortBy, filters.sortOrder],
-    () => void refreshScripts(),
+    { flush: 'sync' },
   )
 
-  onMounted(async () => {
+  onMounted(() => {
     mounted = true
-    await Promise.all([refreshNodes(), refreshScripts()])
+    void refreshScripts()
   })
   onUnmounted(() => {
     mounted = false
     const runId = currentRun.value?.runId
-    if (runId) void scriptsApi.dismissRun(runId)
-    listController?.abort()
-    detailController?.abort()
-    if (searchTimer !== null) window.clearTimeout(searchTimer)
+    if (runId && !runDismissed.value && !isActionPending(`dismiss:${runId}`))
+      void scriptsApi.dismissRun(runId).catch(() => undefined)
+    cancelList()
+    cancelDetail()
   })
 
   return {
     scripts,
     total,
     nodes,
-    detail,
+    appliedKeyword,
+    currentPage,
+    goToPage,
+    retryList: () => refreshScripts(requestedPage),
+    cancelDetail,
     currentRun,
     isRunActive,
     filters,
     listState,
     detailState,
-    saveState,
     nodesState,
     runState,
     refreshNodes,
     refreshScripts,
     loadDetail,
-    createScript,
-    updateScript,
+    saveScript,
     removeScript,
     startRun,
     dismissRun,
+    releaseRun,
+    runDismissed,
     isActionPending,
   }
 }

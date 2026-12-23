@@ -10,6 +10,7 @@ import type { ScriptDetail, ScriptSummary } from '@/api/modules/scripts'
 import type { ScriptRunTerminalServerMessage } from '@/api/generated/scripts'
 import { useScriptLibrary } from '@/composables/useScriptLibrary'
 import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
+import { useNodeStore } from '@/stores/node'
 import { useToastStore } from '@/stores/toast'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import MonacoEditor from '@/components/editor/MonacoEditor.vue'
@@ -37,6 +38,7 @@ import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 const props = defineProps<{ windowId?: string }>()
 const { t } = useI18n()
 const library = useScriptLibrary()
+const nodeStore = useNodeStore()
 const { confirmationState, showConfirmation, handleConfirmationResponse } =
   useApplicationConfirmation()
 const notifications = useToastStore()
@@ -54,6 +56,7 @@ interface ScriptMenuAction {
 
 const editorMode = ref<EditorMode>('create')
 const editingScriptId = ref('')
+const editingRevision = ref(0)
 const formDialogVisible = ref(false)
 const formReturnFocusSelector = ref('')
 const readonlyDialogVisible = ref(false)
@@ -70,7 +73,6 @@ const runDialogVisible = ref(false)
 const runScript = ref<ScriptDetail | null>(null)
 const runNodeId = ref('')
 const runTimeoutSeconds = ref(300)
-const runTerminal = ref<InstanceType<typeof ScriptRunTerminal> | null>(null)
 const remainingSeconds = ref<number | null>(null)
 const confirmationReturnFocusSelector = ref('')
 let countdownTimer: number | null = null
@@ -100,9 +102,28 @@ const onlineNodeOptions = computed(() =>
     .filter((node) => node.status === 'online')
     .map((node) => ({
       value: node.nodeId,
-      label: node.nodeId === 'local' ? t('app.nodes.master') : node.name || node.nodeId,
+      label: node.nodeId === 'local' ? t('app.nodes.local') : node.name || node.nodeId,
     })),
 )
+const nodeLoading = computed(() => library.nodesState.value.initialLoading)
+const nodeUnavailable = computed(() => !nodeLoading.value && !onlineNodeOptions.value.length)
+const canSubmitRun = computed(
+  () =>
+    !runDialogBusy.value &&
+    !nodeLoading.value &&
+    onlineNodeOptions.value.some((node) => node.value === runNodeId.value),
+)
+
+/** 后台更新失败保留当前表格，错误详情只通过 Toast 展示。 */
+watch(library.listState, (state) => {
+  if (state.error) notifications.error(state.error)
+  if (state.warning)
+    notifications.error(t('app.scriptManager.messages.refreshWarning') + ' · ' + state.warning)
+})
+watch(library.detailState, (state) => {
+  if (state.error) notifications.error(state.error)
+})
+
 const formTitle = computed(() => {
   if (editorMode.value === 'create') return t('app.scriptManager.dialog.createTitle')
   if (editorMode.value === 'clone') return t('app.scriptManager.dialog.cloneTitle')
@@ -180,24 +201,15 @@ const confirmDiscard = async () => {
   )
 }
 
-const loadScriptDetail = async (script: ScriptSummary) => {
-  const detail = await library.loadDetail(script.scriptId)
-  if (!detail) {
-    notifications.error(
-      library.detailState.value.error || t('app.scriptManager.messages.loadDetailFailed'),
-    )
-  }
-  return detail
-}
-
 const openReadonly = async (script: ScriptSummary) => {
-  const detail = await loadScriptDetail(script)
+  const detail = await library.loadDetail(script.scriptId)
   if (!detail) return
   readonlyDetail.value = detail
   readonlyDialogVisible.value = true
 }
 
 const startCreate = () => {
+  library.cancelDetail()
   editorMode.value = 'create'
   editingScriptId.value = ''
   form.value = {
@@ -214,10 +226,11 @@ const startCreate = () => {
 
 const startEdit = async (script: ScriptSummary) => {
   if (!script.capabilities.canUpdate) return
-  const detail = await loadScriptDetail(script)
+  const detail = await library.loadDetail(script.scriptId)
   if (!detail) return
   editorMode.value = 'edit'
   editingScriptId.value = detail.scriptId
+  editingRevision.value = detail.revision
   fillForm(detail)
   formReturnFocusSelector.value = '[data-ui="table"]'
   formDialogVisible.value = true
@@ -225,7 +238,7 @@ const startEdit = async (script: ScriptSummary) => {
 
 const startClone = async (script: ScriptSummary) => {
   if (!script.capabilities.canClone) return
-  const detail = await loadScriptDetail(script)
+  const detail = await library.loadDetail(script.scriptId)
   if (!detail) return
   editorMode.value = 'clone'
   editingScriptId.value = ''
@@ -235,12 +248,13 @@ const startClone = async (script: ScriptSummary) => {
 }
 
 const closeForm = async () => {
-  if (!(await confirmDiscard())) return
+  if (savePending.value || !(await confirmDiscard())) return
   formDialogVisible.value = false
   editingScriptId.value = ''
 }
 
 const save = async () => {
+  if (savePending.value || !formDialogVisible.value) return
   if (!form.value.name.trim())
     return notifications.warning(t('app.scriptManager.messages.nameRequired'))
   if (!form.value.content.trim())
@@ -253,16 +267,15 @@ const save = async () => {
       content: form.value.content,
       timeoutSeconds: Number(form.value.timeoutSeconds),
     }
-    const detail =
-      editorMode.value === 'edit' && editingScriptId.value
-        ? await library.updateScript(editingScriptId.value, {
-            expectedRevision: library.detail.value?.revision ?? 0,
-            ...payload,
-          })
-        : await library.createScript(payload)
-    baseline.value = JSON.stringify(form.value)
+    if (editorMode.value === 'edit') {
+      await library.saveScript({
+        scriptId: editingScriptId.value,
+        request: { expectedRevision: editingRevision.value, ...payload },
+      })
+    } else {
+      await library.saveScript({ request: payload })
+    }
     formDialogVisible.value = false
-    library.detail.value = detail
     notifications.success(t('app.scriptManager.messages.saved'))
   } catch (error) {
     notifications.error(
@@ -272,7 +285,8 @@ const save = async () => {
 }
 
 const remove = async (script: ScriptSummary) => {
-  if (!script.capabilities.canRemove) return
+  if (!script.capabilities.canRemove || library.isActionPending(`remove:${script.scriptId}`)) return
+  library.cancelDetail()
   confirmationReturnFocusSelector.value = '[data-ui="table"]'
   const confirmed = await showConfirmation(
     t('app.scriptManager.delete.message', { name: script.name }),
@@ -292,19 +306,38 @@ const remove = async (script: ScriptSummary) => {
   }
 }
 
+/** 只预选打开面板时的在线当前节点，其他目标必须由用户明确选择。 */
+const loadRunNodes = async (currentNodeId = nodeStore.currentNodeId) => {
+  const script = runScript.value
+  runNodeId.value = ''
+  const loaded = await library.refreshNodes()
+  if (!runDialogVisible.value || script !== runScript.value) return
+  if (!loaded) {
+    if (library.nodesState.value.error) notifications.error(library.nodesState.value.error)
+    return
+  }
+  if (
+    currentNodeId === nodeStore.currentNodeId &&
+    onlineNodeOptions.value.some((node) => node.value === currentNodeId)
+  ) {
+    runNodeId.value = currentNodeId
+  }
+}
+
 const openRun = async (script: ScriptSummary) => {
-  if (!script.capabilities.canRun) return
-  const detail = await loadScriptDetail(script)
+  if (!script.capabilities.canRun || library.runDismissed.value) return
+  const currentNodeId = nodeStore.currentNodeId
+  const detail = await library.loadDetail(script.scriptId)
   if (!detail) return
   runScript.value = detail
-  runNodeId.value = onlineNodeOptions.value[0]?.value ?? ''
   runTimeoutSeconds.value = detail.executionDefaults.timeoutSeconds
   stopCountdown()
   runDialogVisible.value = true
+  await loadRunNodes(currentNodeId)
 }
 
 const submitRun = async () => {
-  if (!runScript.value || !runNodeId.value) return
+  if (!runScript.value || !canSubmitRun.value || library.currentRun.value) return
   try {
     await library.startRun(
       runScript.value.scriptId,
@@ -318,7 +351,9 @@ const submitRun = async () => {
   }
 }
 
+/** 销毁失败时保留原终端，成功后直接淡出输出面板。 */
 const closeRun = async () => {
+  if (!runDialogVisible.value) return
   const run = library.currentRun.value
   if (
     (!run && runScript.value && library.isActionPending(`run:${runScript.value.scriptId}`)) ||
@@ -337,16 +372,21 @@ const closeRun = async () => {
     if (!confirmed) return
   }
   try {
-    runTerminal.value?.close()
-    stopCountdown()
     if (run) await library.dismissRun()
+    stopCountdown()
     runDialogVisible.value = false
-    runScript.value = null
   } catch (error) {
     notifications.error(
       error instanceof Error ? error.message : t('app.scriptManager.messages.dismissFailed'),
     )
   }
+}
+
+/** 退出动画结束后再清理标题和输出，避免短暂切回节点选择表单。 */
+const finishRunClose = () => {
+  if (runDialogVisible.value) return
+  library.releaseRun()
+  runScript.value = null
 }
 
 /** 将控制事件映射到当前 Dialog 状态，不保存终端转录。 */
@@ -411,13 +451,14 @@ const rowActions = (script: ScriptSummary): ScriptMenuAction[] => [
     label: t('common.delete'),
     icon: 'trash',
     className: 'danger',
-    disabled: !script.capabilities.canRemove,
+    disabled:
+      !script.capabilities.canRemove || library.isActionPending(`remove:${script.scriptId}`),
     handler: () => void remove(script),
   },
 ]
 
 watch(
-  [isDirty, () => library.saveState.value.refreshing],
+  [isDirty, savePending],
   ([dirty, saving]) => {
     if (!props.windowId) return
     windowStore.updateWindowRuntimeState(props.windowId, {
@@ -462,6 +503,7 @@ onBeforeUnmount(() => {
           v-if="library.filters.keyword"
           type="button"
           class="search-clear"
+          :title="t('app.scriptManager.clearSearch')"
           :aria-label="t('app.scriptManager.clearSearch')"
           @click="library.filters.keyword = ''"
         >
@@ -469,31 +511,38 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <div class="toolbar-actions">
+        <VeyButton
+          v-if="library.listState.value.warning"
+          data-ui="list-retry"
+          @click="library.retryList"
+          >{{ t('common.retry') }}</VeyButton
+        >
         <VeyButton type="primary" data-ui="script-create" @click="startCreate">
           {{ t('app.scriptManager.actions.create') }}
         </VeyButton>
       </div>
     </div>
 
-    <VeyAlert
-      v-if="library.listState.value.warning"
-      data-ui="alert"
-      type="warning"
-      :title="t('app.scriptManager.messages.refreshWarning')"
-      :description="library.listState.value.warning"
-      show-icon
-    />
-    <VeyAlert
-      v-if="library.listState.value.error"
-      data-ui="alert"
-      type="error"
-      :title="t('app.scriptManager.messages.loadFailed')"
-      :description="library.listState.value.error"
-      show-icon
-    />
-
     <div class="table-shell" data-slot="content">
+      <div v-if="!library.scripts.value.length" class="table-state" data-slot="list-state">
+        <VeyLoading v-if="library.listState.value.initialLoading" :loading="true" />
+        <VeyButton
+          v-else-if="library.listState.value.error"
+          data-ui="list-retry"
+          @click="library.retryList"
+          >{{ t('common.retry') }}</VeyButton
+        >
+        <VeyEmpty
+          v-else
+          :description="
+            library.appliedKeyword.value
+              ? t('app.scriptManager.empty.filtered')
+              : t('app.scriptManager.empty.library')
+          "
+        />
+      </div>
       <VeyTable
+        v-else
         data-ui="table"
         tabindex="-1"
         :data="library.scripts.value"
@@ -532,25 +581,15 @@ onBeforeUnmount(() => {
         <template #actions="{ row }: { row: ScriptSummary }">
           <VeyActionMenu :label="t('common.actions')" :actions="rowActions(row)" />
         </template>
-        <template #empty>
-          <VeyEmpty
-            :description="
-              library.filters.keyword.trim()
-                ? t('app.scriptManager.empty.filtered')
-                : t('app.scriptManager.empty.library')
-            "
-          />
-        </template>
       </VeyTable>
-      <VeyLoading :loading="library.listState.value.initialLoading" cover />
     </div>
 
     <VeyPagination
       v-if="library.total.value > library.filters.pageSize"
       data-ui="pagination"
-      :current-page="library.filters.page"
+      :current-page="library.currentPage.value"
       :total-pages="totalPages"
-      @page-change="(page) => (library.filters.page = page)"
+      @page-change="library.goToPage"
     />
 
     <ApplicationDialog
@@ -619,6 +658,7 @@ onBeforeUnmount(() => {
               <VeyInput
                 id="script-library-name"
                 v-model="form.name"
+                :disabled="savePending"
                 name="scriptName"
                 :maxlength="80"
               />
@@ -630,6 +670,7 @@ onBeforeUnmount(() => {
                 <VeyCheckbox
                   id="script-library-interactive"
                   v-model="form.interactive"
+                  :disabled="savePending"
                   name="scriptInteractive"
                 >
                   {{ t('app.scriptManager.interactive.checkbox') }}
@@ -643,6 +684,7 @@ onBeforeUnmount(() => {
               <VeyInput
                 id="script-library-timeout"
                 v-model="form.timeoutSeconds"
+                :disabled="savePending"
                 class="timeout-input"
                 name="scriptTimeoutSeconds"
                 type="number"
@@ -658,6 +700,7 @@ onBeforeUnmount(() => {
             <MonacoEditor
               id="script-library-source"
               v-model="form.content"
+              :read-only="savePending"
               name="scriptSource"
               language="shell"
               file-path="script.sh"
@@ -676,6 +719,7 @@ onBeforeUnmount(() => {
               <VeyInput
                 id="script-library-description"
                 v-model="form.description"
+                :disabled="savePending"
                 name="scriptDescription"
                 type="textarea"
                 :rows="2"
@@ -695,6 +739,8 @@ onBeforeUnmount(() => {
 
     <ApplicationDialog
       :visible="runDialogVisible"
+      retain-on-leave
+      @closed="finishRunClose"
       data-ui="run-dialog"
       :title="t('app.scriptManager.runDialog.title', { name: runScript?.name ?? '' })"
       width="min(760px, 92vw)"
@@ -706,13 +752,6 @@ onBeforeUnmount(() => {
     >
       <div class="run-dialog" data-slot="body">
         <template v-if="!library.currentRun.value">
-          <VeyAlert
-            v-if="library.nodesState.value.error"
-            type="error"
-            :title="t('app.scriptManager.messages.loadNodesFailed')"
-            :description="library.nodesState.value.error"
-            show-icon
-          />
           <div class="run-form">
             <VeyFormItem :label="t('app.scriptManager.fields.node')" for="script-run-node" required>
               <VeySelect
@@ -720,6 +759,14 @@ onBeforeUnmount(() => {
                 v-model="runNodeId"
                 name="scriptRunNode"
                 :options="onlineNodeOptions"
+                :disabled="nodeLoading || runDialogBusy || nodeUnavailable"
+                :placeholder="
+                  nodeLoading
+                    ? t('app.scriptManager.runDialog.loadingNodes')
+                    : nodeUnavailable
+                      ? t('app.scriptManager.runDialog.noNodes')
+                      : t('app.scriptManager.runDialog.selectNode')
+                "
               />
             </VeyFormItem>
             <VeyFormItem
@@ -730,6 +777,7 @@ onBeforeUnmount(() => {
               <VeyInput
                 id="script-run-timeout"
                 v-model="runTimeoutSeconds"
+                :disabled="runDialogBusy"
                 name="scriptRunTimeout"
                 type="number"
                 :min="1"
@@ -756,7 +804,6 @@ onBeforeUnmount(() => {
             show-icon
           />
           <ScriptRunTerminal
-            ref="runTerminal"
             :run-id="library.currentRun.value.runId"
             @control="handleTerminalControl"
             @disconnected="handleTerminalDisconnect"
@@ -765,12 +812,15 @@ onBeforeUnmount(() => {
       </div>
       <template #footer>
         <template v-if="!library.currentRun.value">
+          <VeyButton v-if="nodeUnavailable" data-ui="nodes-retry" @click="loadRunNodes()">{{
+            t('common.retry')
+          }}</VeyButton>
           <VeyButton :disabled="runDialogBusy" @click="closeRun">
             {{ t('common.cancel') }}
           </VeyButton>
           <VeyButton
             type="primary"
-            :disabled="!runNodeId"
+            :disabled="!canSubmitRun"
             :loading="runScript ? library.isActionPending(`run:${runScript.scriptId}`) : false"
             @click="submitRun"
           >
@@ -879,6 +929,12 @@ onBeforeUnmount(() => {
 .search-clear:focus-visible {
   outline: none;
   box-shadow: var(--vdl-focus-ring);
+}
+
+.table-state {
+  display: grid;
+  height: 100%;
+  place-items: center;
 }
 
 .table-shell {

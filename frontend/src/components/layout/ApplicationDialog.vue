@@ -72,6 +72,8 @@ interface Props {
   closeOnClickOverlay?: boolean
   /** 是否禁用关闭按钮、Escape 和遮罩关闭，适用于提交或上传期间。 */
   closeDisabled?: boolean
+  /** 保持终端等有卸载清理逻辑的内容，直到淡出完成。 */
+  retainOnLeave?: boolean
   /** 打开后需要聚焦的对话框内部元素选择器。 */
   initialFocusSelector?: string
   /** 关闭后用于恢复焦点的宿主内容区元素选择器。 */
@@ -82,6 +84,7 @@ const props = withDefaults(defineProps<Props>(), {
   width: '500px',
   closeOnClickOverlay: true,
   closeDisabled: false,
+  retainOnLeave: false,
   initialFocusSelector: '',
   returnFocusSelector: '',
 })
@@ -89,10 +92,13 @@ const props = withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   /** 用户通过关闭按钮、Escape 或遮罩请求关闭。 */
   close: []
+  /** 淡出完成，可以安全释放内容。 */
+  closed: []
 }>()
 
 const { t } = useI18n()
 const attrs = useAttrs()
+const leaving = ref(false)
 const anchorElement = ref<HTMLElement | null>(null)
 const dialogElement = ref<HTMLElement | null>(null)
 const hostElement = ref<HTMLElement | null>(null)
@@ -209,10 +215,18 @@ watch(
   () => props.visible,
   (visible) => {
     if (!mounted) return
+    leaving.value = !visible && props.retainOnLeave
     if (visible) void activateDialog()
     else deactivateDialog()
   },
 )
+
+/** 先完成淡出再卸载内容，避免终端提前释放画面。 */
+function finishLeave() {
+  if (props.visible) return
+  leaving.value = false
+  emit('closed')
+}
 
 onMounted(() => {
   hostElement.value = anchorElement.value?.closest<HTMLElement>('.window-content') ?? null
@@ -228,9 +242,15 @@ onBeforeUnmount(() => {
 <template>
   <span ref="anchorElement" class="application-dialog-anchor" data-ui="application-dialog-anchor" />
   <Teleport :to="teleportTarget" :disabled="!hostElement">
-    <Transition name="application-dialog-fade">
+    <Transition
+      name="application-dialog-fade"
+      :persisted="retainOnLeave"
+      @after-leave="finishLeave"
+    >
       <div
-        v-if="visible"
+        v-if="visible || leaving"
+        v-show="visible"
+        :inert="!visible"
         class="application-dialog-overlay"
         data-ui="application-dialog-overlay"
         data-slot="overlay"
