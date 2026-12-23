@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { RuntimeLogFile, RuntimeLogLine } from '@/api/generated'
+import type { RuntimeLogFile, RuntimeLogLine, RuntimeLogQuery } from '@/api/generated'
+import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
+import { useToastStore } from '@/stores/toast'
 import { runtimeLogApi } from '@/api/modules/runtime-log'
 import { nodesApi, type NodeSummaryResponse } from '@/api/modules/nodes'
 import {
-  VeyAlert,
   VeyButton,
   VeyEmpty,
   VeyFormItem,
@@ -22,15 +23,15 @@ const files = ref<RuntimeLogFile[]>([])
 const lines = ref<RuntimeLogLine[]>([])
 const availability = ref('unavailable')
 const filesLoading = ref(false)
-const filesError = ref('')
-const filesLoadedAt = ref<string>()
+const toast = useToastStore()
+const filesFailed = ref(false)
 const queryLoading = ref(false)
-const queryError = ref('')
-const refreshWarning = ref('')
-const queryLoadedAt = ref<string>()
+const queryFailed = ref(false)
+const applied = ref<RuntimeLogQuery>()
 const nextCursor = ref<string>()
-const hasMore = ref(false)
 const scanTruncated = ref(false)
+const activeLine = ref<RuntimeLogLine>()
+let nodesSequence = 0
 const filtersExpanded = ref(false)
 const truncatedFields = reactive(new Set<string>())
 let filesSequence = 0
@@ -101,124 +102,155 @@ function updateFieldTruncation(event: PointerEvent, fieldKey: string) {
   if (field && field.scrollWidth > field.clientWidth) truncatedFields.add(fieldKey)
   else truncatedFields.delete(fieldKey)
 }
-async function loadFiles() {
-  const sequence = ++filesSequence
-  filesController?.abort()
+const source = computed(() => ({
+  service: form.service,
+  nodeId: form.service === 'agent' ? form.nodeId : undefined,
+}))
+const criteria = computed(() => ({
+  level: form.level || undefined,
+  target: form.target.trim() || undefined,
+  keyword: form.keyword.trim() || undefined,
+}))
+const changed = computed(
+  () =>
+    applied.value &&
+    (applied.value.level !== criteria.value.level ||
+      applied.value.target !== criteria.value.target ||
+      applied.value.keyword !== criteria.value.keyword),
+)
+
+/** 先使正在返回的响应失效，再清理只属于当前文件的展示状态。 */
+function resetQuery() {
+  querySequence++
   queryController?.abort()
-  filesController = new AbortController()
-  filesLoading.value = true
-  filesError.value = ''
+  queryLoading.value = false
+  queryFailed.value = false
+  applied.value = undefined
+  activeLine.value = undefined
   truncatedFields.clear()
   lines.value = []
   nextCursor.value = undefined
-  hasMore.value = false
-  const snapshot = `${form.service}:${form.nodeId}`
+  scanTruncated.value = false
+}
+
+/** 节点列表仅提供选择项，失败不应阻塞本地文件读取。 */
+async function loadNodes(report: (message: string) => void) {
+  const sequence = ++nodesSequence
   try {
-    const response = await runtimeLogApi.files(
-      { service: form.service, nodeId: form.service === 'agent' ? form.nodeId : undefined },
-      filesController.signal,
-    )
-    if (sequence !== filesSequence || snapshot !== `${form.service}:${form.nodeId}`) return
+    const response = await nodesApi.list()
+    if (sequence !== nodesSequence) return
+    if (!response.success || !response.data) throw new Error(response.message)
+    nodes.value = response.data
+  } catch (error) {
+    if (sequence === nodesSequence)
+      report((error instanceof Error && error.message) || t('app.runtimeLog.nodesFailed'))
+  }
+}
+
+/** 同来源刷新优先保留原文件，仅在文件身份改变时清空查询。 */
+async function loadFiles(report: (message: string) => void = toast.error) {
+  const sequence = ++filesSequence
+  filesController?.abort()
+  filesController = new AbortController()
+  filesLoading.value = true
+  filesFailed.value = false
+  const previous = selectedFile.value
+  try {
+    const response = await runtimeLogApi.files(source.value, filesController.signal)
+    if (sequence !== filesSequence) return
     if (!response.success || !response.data) throw new Error(response.message)
     files.value = response.data.files
     availability.value = response.data.availability
-    filesLoadedAt.value = new Date().toISOString()
-    form.fileId = files.value[0]?.fileId ?? ''
+    const file = files.value.find((item) => item.fileId === previous?.fileId) ?? files.value[0]
+    if (file && file.fileId === previous?.fileId && file.fileVersion !== previous.fileVersion)
+      resetQuery()
+    form.fileId = file?.fileId ?? ''
   } catch (error) {
-    if (
-      sequence !== filesSequence ||
-      (error instanceof DOMException && error.name === 'AbortError')
-    )
-      return
-    files.value = []
-    availability.value = 'unavailable'
-    filesError.value = error instanceof Error ? error.message : t('app.runtimeLog.filesFailed')
+    if (sequence !== filesSequence) return
+    filesFailed.value = true
+    report((error instanceof Error && error.message) || t('app.runtimeLog.filesFailed'))
   } finally {
     if (sequence === filesSequence) filesLoading.value = false
   }
 }
+
+/** 刷新文件清单时也重试节点发现，不改变仍然有效的阅读位置。 */
+function refresh() {
+  // 两个请求独立完成，同一轮刷新只通知一次相同故障。
+  const reported = new Set<string>()
+  const report = (message: string) => {
+    if (reported.has(message)) return
+    reported.add(message)
+    toast.error(message)
+  }
+  void loadNodes(report)
+  void loadFiles(report)
+}
+
+/** 游标只随成功查询的快照续用，筛选草稿不会被拼进历史结果。 */
 async function queryLogs(loadMore = false) {
   const file = selectedFile.value
-  if (!file || queryLoading.value) return
+  if (!file || filesLoading.value || queryLoading.value) return
+  if (loadMore && (!applied.value || !nextCursor.value || changed.value)) return
+  const query =
+    loadMore && applied.value
+      ? applied.value
+      : {
+          ...source.value,
+          ...criteria.value,
+          fileId: file.fileId,
+          fileName: file.fileName,
+          limit: 200,
+        }
   const sequence = ++querySequence
-  queryController?.abort()
   queryController = new AbortController()
   queryLoading.value = true
-  queryError.value = ''
-  const hadLines = lines.value.length > 0
-  const snapshot = `${form.service}:${form.nodeId}:${file.fileId}:${loadMore ? nextCursor.value : 'latest'}`
+  queryFailed.value = false
   try {
     const response = await runtimeLogApi.query(
-      {
-        service: form.service,
-        nodeId: form.service === 'agent' ? form.nodeId : undefined,
-        fileId: file.fileId,
-        fileName: file.fileName,
-        level: form.level || undefined,
-        target: form.target.trim() || undefined,
-        keyword: form.keyword.trim() || undefined,
-        cursor: loadMore ? nextCursor.value : undefined,
-        limit: 200,
-      },
+      { ...query, cursor: loadMore ? nextCursor.value : undefined },
       queryController.signal,
     )
-    if (
-      sequence !== querySequence ||
-      !snapshot.startsWith(`${form.service}:${form.nodeId}:${selectedFile.value?.fileId}`)
-    )
-      return
+    if (sequence !== querySequence) return
     if (!response.success || !response.data) {
       if (response.errorCode === 'RUNTIME_LOG_CURSOR_STALE') {
-        refreshWarning.value = t('app.runtimeLog.cursorStale')
+        resetQuery()
+        toast.warning(t('app.runtimeLog.cursorStale'))
         await loadFiles()
         return
       }
       throw new Error(response.message)
     }
     if (!loadMore) truncatedFields.clear()
+    applied.value = query
     lines.value = loadMore ? [...lines.value, ...response.data.lines] : response.data.lines
-    nextCursor.value = response.data.nextCursor
-    hasMore.value = response.data.hasMore
+    nextCursor.value = response.data.hasMore ? response.data.nextCursor : undefined
     scanTruncated.value = response.data.scanTruncated
-    queryLoadedAt.value = new Date().toISOString()
-    refreshWarning.value = ''
   } catch (error) {
-    if (
-      sequence !== querySequence ||
-      (error instanceof DOMException && error.name === 'AbortError')
-    )
-      return
-    const message = error instanceof Error ? error.message : t('app.runtimeLog.queryFailed')
-    if (hadLines) refreshWarning.value = message
-    else queryError.value = message
+    if (sequence !== querySequence) return
+    queryFailed.value = true
+    toast.error((error instanceof Error && error.message) || t('app.runtimeLog.queryFailed'))
   } finally {
     if (sequence === querySequence) queryLoading.value = false
   }
 }
+
 watch(
-  () => [form.service, form.nodeId],
+  source,
   () => {
-    if (form.service === 'master') form.nodeId = 'local'
+    files.value = []
+    form.fileId = ''
+    availability.value = 'unavailable'
     void loadFiles()
   },
+  { flush: 'sync' },
 )
-watch(
-  () => form.fileId,
-  () => {
-    queryController?.abort()
-    lines.value = []
-    nextCursor.value = undefined
-    hasMore.value = false
-    queryError.value = ''
-    refreshWarning.value = ''
-  },
-)
-onMounted(async () => {
-  const response = await nodesApi.list()
-  if (response.success && response.data) nodes.value = response.data
-  await loadFiles()
-})
+watch(() => form.fileId, resetQuery, { flush: 'sync' })
+onMounted(refresh)
 onBeforeUnmount(() => {
+  nodesSequence++
+  filesSequence++
+  querySequence++
   filesController?.abort()
   queryController?.abort()
 })
@@ -242,7 +274,8 @@ onBeforeUnmount(() => {
       <VeyFormItem class="primary-select" :label="t('app.runtimeLog.node')" for="runtime-log-node">
         <VeySelect
           id="runtime-log-node"
-          v-model="form.nodeId"
+          :model-value="source.nodeId ?? 'local'"
+          @update:model-value="(value) => (form.nodeId = String(value))"
           name="runtimeLogNode"
           :options="nodeOptions"
           :disabled="form.service === 'master'"
@@ -266,9 +299,19 @@ onBeforeUnmount(() => {
             filtersExpanded ? t('app.runtimeLog.collapseFilters') : t('app.runtimeLog.moreFilters')
           }}</VeyButton
         >
-        <VeyButton type="primary" :disabled="!selectedFile" @click="queryLogs(false)">{{
-          t('app.runtimeLog.query')
-        }}</VeyButton>
+        <VeyButton
+          type="primary"
+          data-ui="query"
+          :disabled="!selectedFile || filesLoading || queryLoading"
+          @click="queryLogs(false)"
+          >{{ t('app.runtimeLog.query') }}</VeyButton
+        >
+        <VeyButton
+          data-ui="refresh-files"
+          :disabled="queryLoading || filesLoading"
+          @click="refresh"
+          >{{ t('common.refresh') }}</VeyButton
+        >
       </div>
     </div>
 
@@ -314,38 +357,6 @@ onBeforeUnmount(() => {
       </VeyFormItem>
     </div>
 
-    <VeyAlert
-      v-if="filesError"
-      data-ui="files-error"
-      type="error"
-      :title="t('app.runtimeLog.filesFailed')"
-      :description="filesError"
-      show-icon
-    />
-    <VeyAlert
-      v-if="refreshWarning"
-      data-ui="refresh-warning"
-      type="warning"
-      :title="t('app.runtimeLog.refreshFailed')"
-      :description="refreshWarning"
-      show-icon
-    />
-    <VeyAlert
-      v-if="queryError"
-      data-ui="query-error"
-      type="error"
-      :title="t('app.runtimeLog.queryFailed')"
-      :description="queryError"
-      show-icon
-    />
-    <VeyAlert
-      v-if="scanTruncated"
-      data-ui="scan-truncated"
-      type="warning"
-      :title="t('app.runtimeLog.scanTruncated')"
-      show-icon
-    />
-
     <div class="log-shell" data-ui="runtime-log-lines" data-slot="content">
       <div v-if="lines.length" class="log-lines" role="log" aria-live="polite">
         <div
@@ -353,6 +364,11 @@ onBeforeUnmount(() => {
           :key="`${line.offset}:${line.timestamp ?? ''}`"
           class="log-line"
           data-slot="log-line"
+          role="button"
+          tabindex="0"
+          @click="activeLine = line"
+          @keydown.enter.prevent="activeLine = line"
+          @keydown.space.prevent="activeLine = line"
         >
           <time>{{ line.timestamp }}</time>
           <div class="level-cell" data-slot="log-level">
@@ -379,29 +395,76 @@ onBeforeUnmount(() => {
             <span class="message" data-slot="log-field">{{ line.message }}</span>
           </VeyTooltip>
         </div>
-        <div class="load-more" data-slot="load-more">
-          <VeyButton v-if="hasMore" :loading="queryLoading" @click="queryLogs(true)">{{
-            t('app.runtimeLog.loadMore')
-          }}</VeyButton>
-        </div>
       </div>
-      <VeyEmpty
-        v-else-if="!filesLoading && !queryLoading"
-        :description="
-          files.length
-            ? queryLoadedAt
-              ? t('app.runtimeLog.noMatches')
-              : t('app.runtimeLog.selectAndQuery')
-            : availabilityText
-        "
-      />
-      <VeyLoading :loading="filesLoading || queryLoading" cover />
+      <div
+        v-else-if="(!filesLoading || files.length) && (!queryLoading || applied)"
+        class="centered"
+        data-slot="empty"
+      >
+        <VeyButton v-if="filesFailed && !files.length" data-ui="retry-files" @click="refresh">{{
+          t('common.retry')
+        }}</VeyButton>
+        <VeyButton v-else-if="queryFailed && !applied" data-ui="retry-query" @click="queryLogs()">{{
+          t('common.retry')
+        }}</VeyButton>
+        <VeyEmpty
+          v-else
+          :description="
+            !files.length
+              ? availabilityText
+              : !applied
+                ? t('app.runtimeLog.selectAndQuery')
+                : nextCursor
+                  ? t('app.runtimeLog.noMatchesYet')
+                  : t('app.runtimeLog.noMatches')
+          "
+        />
+      </div>
+      <VeyLoading :loading="(filesLoading && !files.length) || (queryLoading && !applied)" cover />
     </div>
+    <div class="log-status" data-slot="footer">
+      <span role="status">{{
+        filesLoading || queryLoading
+          ? t('app.runtimeLog.loading')
+          : changed
+            ? t('app.runtimeLog.pending')
+            : scanTruncated
+              ? t('app.runtimeLog.scanTruncated')
+              : ''
+      }}</span>
+      <VeyButton
+        v-if="nextCursor"
+        data-slot="load-more"
+        :disabled="filesLoading || queryLoading || changed"
+        @click="queryLogs(true)"
+        >{{ t('app.runtimeLog.loadMore') }}</VeyButton
+      >
+    </div>
+    <ApplicationDialog
+      :visible="!!activeLine"
+      :title="t('app.runtimeLog.lineDetail')"
+      data-ui="line-detail"
+      width="720px"
+      @close="activeLine = undefined"
+    >
+      <template v-if="activeLine">
+        <div class="line-meta">
+          {{
+            [activeLine.timestamp, activeLine.level, activeLine.target, activeLine.source]
+              .filter(Boolean)
+              .join(' · ')
+          }}
+        </div>
+        <pre data-slot="message">{{ activeLine.message }}</pre>
+      </template>
+    </ApplicationDialog>
   </div>
 </template>
 
 <style scoped>
 .runtime-log {
+  container-type: inline-size;
+  box-sizing: border-box;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -488,12 +551,38 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: center;
 }
-.load-more {
-  display: flex;
-  justify-content: center;
-  padding: var(--vdl-space-3);
+.log-line {
+  cursor: pointer;
 }
-@media (max-width: 760px) {
+.log-line:hover,
+.log-line:focus-visible {
+  background: var(--vdl-bg-panel);
+  outline: 1px solid var(--vdl-primary);
+  outline-offset: -1px;
+}
+.line-meta,
+pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+pre {
+  font-family: var(--vdl-font-mono);
+}
+.centered {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.log-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vdl-space-2);
+  min-height: 38px;
+  color: var(--vdl-text-secondary);
+  font-size: var(--vdl-font-caption);
+}
+@container (max-width: 920px) {
   .toolbar > *,
   .advanced-filters > * {
     flex: 1 1 180px;

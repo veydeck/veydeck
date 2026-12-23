@@ -12,9 +12,9 @@ import type {
   OperationOutcome,
 } from '@/api/generated'
 import { operationLogApi } from '@/api/modules/operation-log'
+import { useToastStore } from '@/stores/toast'
 import { useNodeStore } from '@/stores/node'
 import {
-  VeyAlert,
   VeyButton,
   VeyDescriptions,
   VeyDialog,
@@ -31,6 +31,7 @@ import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 
 const { t, te, locale } = useI18n()
 const nodeStore = useNodeStore()
+const toast = useToastStore()
 const props = defineProps<{
   module?: OperationModule
   nodeId?: string
@@ -43,15 +44,16 @@ const total = ref(0)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const page = ref(1)
 const initialLoading = ref(false)
-const refreshing = ref(false)
-const initialError = ref('')
-const refreshWarning = ref('')
-const loadedAt = ref<string>()
+const loaded = ref(false)
+const initialFailed = ref(false)
+let pollFailed = false
+let nodesFailed = false
+let disposed = false
 const filtersExpanded = ref(false)
 const detailOpen = ref(false)
 const detail = ref<OperationLogDetail>()
 const detailLoading = ref(false)
-const detailError = ref('')
+const detailId = ref('')
 let listSequence = 0
 let detailSequence = 0
 let listController: AbortController | undefined
@@ -65,6 +67,12 @@ const filters = reactive({
   module: '' as OperationModule | '',
   impact: '' as OperationImpact | '',
   nodeId: '',
+})
+
+const applied = ref({ ...filters })
+const filtered = computed(() => {
+  const { keyword, outcome, module, impact, nodeId } = applied.value
+  return Boolean(keyword.trim() || outcome || module || impact || nodeId)
 })
 
 const columns = computed<VeyTableColumn[]>(() => [
@@ -253,55 +261,86 @@ function formatTime(value: string) {
   const pad = (part: number) => String(part).padStart(2, '0')
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
-function rangeStart() {
-  const hours = filters.range === '1h' ? 1 : filters.range === '7d' ? 168 : 24
+function rangeStart(range: string) {
+  const hours = range === '1h' ? 1 : range === '7d' ? 168 : 24
   return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString()
 }
-function buildQuery(): OperationLogQuery {
+function buildQuery(criteria: typeof filters, requestedPage: number): OperationLogQuery {
   return {
-    page: page.value,
+    page: requestedPage,
     pageSize: PAGE_SIZE,
-    occurredFrom: rangeStart(),
+    occurredFrom: rangeStart(criteria.range),
     occurredTo: new Date().toISOString(),
-    outcomes: filters.outcome ? [filters.outcome] : undefined,
-    modules: props.module ? [props.module] : filters.module ? [filters.module] : undefined,
-    nodeIds: props.nodeId ? [props.nodeId] : filters.nodeId ? [filters.nodeId] : undefined,
-    impacts: filters.impact ? [filters.impact] : undefined,
-    keyword: filters.keyword.trim() || undefined,
+    outcomes: criteria.outcome ? [criteria.outcome] : undefined,
+    modules: props.module ? [props.module] : criteria.module ? [criteria.module] : undefined,
+    nodeIds: props.nodeId ? [props.nodeId] : criteria.nodeId ? [criteria.nodeId] : undefined,
+    impacts: criteria.impact ? [criteria.impact] : undefined,
+    keyword: criteria.keyword.trim() || undefined,
   }
 }
-async function load(options: { silent?: boolean } = {}) {
+
+/** 上一轮结束后再计时，避免慢请求被下一次轮询中止。 */
+function schedulePoll() {
+  pollTimer = window.setTimeout(() => {
+    if (document.hidden) schedulePoll()
+    else void load(page.value, applied.value, true)
+  }, 30_000)
+}
+
+/** 成功后一起提交数据、页码与条件，翻页和轮询均不读取尚未提交的输入。 */
+async function load(
+  requestedPage = page.value,
+  criteria = applied.value,
+  silent = false,
+): Promise<void> {
+  window.clearTimeout(pollTimer)
   const sequence = ++listSequence
   listController?.abort()
   listController = new AbortController()
-  const hasData = loadedAt.value !== undefined
-  if (!hasData) initialLoading.value = true
-  else if (!options.silent) refreshing.value = true
-  initialError.value = ''
+  initialLoading.value = !loaded.value
+  initialFailed.value = false
   try {
-    const response = await operationLogApi.query(buildQuery(), listController.signal)
+    const response = await operationLogApi.query(
+      buildQuery(criteria, requestedPage),
+      listController.signal,
+    )
     if (sequence !== listSequence) return
     if (!response.success || !response.data) throw new Error(response.message)
+    const lastPage = Math.max(1, Math.ceil(response.data.total / PAGE_SIZE))
+    if (requestedPage > lastPage) return load(lastPage, criteria, silent)
+    page.value = response.data.page
+    applied.value = criteria
     items.value = response.data.items
     total.value = response.data.total
-    loadedAt.value = new Date().toISOString()
-    refreshWarning.value = ''
+    loaded.value = true
+    pollFailed = false
   } catch (error) {
-    if (sequence !== listSequence || (error instanceof DOMException && error.name === 'AbortError'))
-      return
-    const message = error instanceof Error ? error.message : t('app.operationLog.loadFailed')
-    if (hasData) refreshWarning.value = message
-    else initialError.value = message
+    if (sequence !== listSequence) return
+    initialFailed.value = !loaded.value
+    if (!silent || !pollFailed) {
+      const fallback = t(
+        loaded.value ? 'app.operationLog.refreshFailed' : 'app.operationLog.loadFailed',
+      )
+      toast.error(error instanceof Error && error.message ? error.message : fallback)
+    }
+    pollFailed = true
   } finally {
     if (sequence === listSequence) {
       initialLoading.value = false
-      refreshing.value = false
+      schedulePoll()
     }
   }
 }
+/** 节点筛选选项失败不影响事件查询，用户再次查询时重试。 */
+async function refreshNodes() {
+  const result = await nodeStore.refreshNodes().catch(() => false)
+  if (disposed || result === undefined) return
+  nodesFailed = !result
+  if (nodesFailed) toast.error(t('app.operationLog.nodesFailed'))
+}
 function applyFilters() {
-  page.value = 1
-  void load()
+  if (nodesFailed) void refreshNodes()
+  void load(1, { ...filters })
 }
 async function openDetailById(eventId: string) {
   const sequence = ++detailSequence
@@ -309,7 +348,7 @@ async function openDetailById(eventId: string) {
   detailController = new AbortController()
   detailOpen.value = true
   detail.value = undefined
-  detailError.value = ''
+  detailId.value = eventId
   detailLoading.value = true
   try {
     const response = await operationLogApi.detail(eventId, detailController.signal)
@@ -322,8 +361,11 @@ async function openDetailById(eventId: string) {
       (error instanceof DOMException && error.name === 'AbortError')
     )
       return
-    detailError.value =
-      error instanceof Error ? error.message : t('app.operationLog.detail.loadFailed')
+    toast.error(
+      error instanceof Error && error.message
+        ? error.message
+        : t('app.operationLog.detail.loadFailed'),
+    )
   } finally {
     if (sequence === detailSequence) detailLoading.value = false
   }
@@ -359,11 +401,6 @@ function itemStatusTag(value: OperationItemStatus): 'success' | 'info' | 'warnin
 function itemPath(item: OperationLogItem['source']) {
   return item.displayName ?? item.id
 }
-function poll() {
-  if (document.visibilityState === 'visible' && !initialLoading.value && !refreshing.value)
-    void load({ silent: true })
-}
-watch(page, () => void load())
 watch(
   () => props.payload,
   (payload) => {
@@ -373,11 +410,13 @@ watch(
   { immediate: true },
 )
 onMounted(() => {
-  void nodeStore.refreshNodes().catch(() => undefined)
+  void refreshNodes()
   void load()
-  pollTimer = window.setInterval(poll, 30_000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  listSequence++
+  detailSequence++
   listController?.abort()
   detailController?.abort()
   if (pollTimer) window.clearInterval(pollTimer)
@@ -436,7 +475,9 @@ onBeforeUnmount(() => {
           :aria-expanded="filtersExpanded"
           aria-controls="operation-log-advanced-filters"
           @click="filtersExpanded = !filtersExpanded"
-          >{{ t('app.operationLog.moreFilters') }}</VeyButton
+          >{{
+            t(filtersExpanded ? 'app.operationLog.collapseFilters' : 'app.operationLog.moreFilters')
+          }}</VeyButton
         >
         <VeyButton type="primary" @click="applyFilters">{{
           t('app.operationLog.query')
@@ -518,23 +559,6 @@ onBeforeUnmount(() => {
       </VeyFormItem>
     </div>
 
-    <VeyAlert
-      v-if="refreshWarning"
-      data-ui="refresh-warning"
-      type="warning"
-      :title="t('app.operationLog.refreshFailed')"
-      :description="refreshWarning"
-      show-icon
-    />
-    <VeyAlert
-      v-if="initialError"
-      data-ui="initial-error"
-      type="error"
-      :title="t('app.operationLog.loadFailed')"
-      :description="initialError"
-      show-icon
-    />
-
     <div class="table-shell" data-ui="table" data-slot="content">
       <VeyTable v-if="items.length" :data="items" :columns="columns" row-key="eventId" border>
         <template #index="{ index }: { index: number }">
@@ -563,25 +587,23 @@ onBeforeUnmount(() => {
           }}</VeyTag></template
         >
         <template #actions="{ row }: { row: OperationLogSummary }"
-          ><VeyButton size="small" @click="openDetail(row)">{{
-            t('common.details')
-          }}</VeyButton></template
+          ><VeyButton
+            size="small"
+            :disabled="!row.capabilities.canViewDetails"
+            @click="openDetail(row)"
+            >{{ t('common.details') }}</VeyButton
+          ></template
         >
       </VeyTable>
-      <VeyEmpty
-        v-else-if="!initialLoading"
-        :description="
-          initialError
-            ? t('app.operationLog.unavailable')
-            : filters.keyword ||
-                filters.outcome ||
-                filters.module ||
-                filters.impact ||
-                filters.nodeId
-              ? t('app.operationLog.noMatches')
-              : t('app.operationLog.empty')
-        "
-      />
+      <div v-else-if="!initialLoading" class="centered" data-slot="empty">
+        <VeyButton v-if="initialFailed" data-ui="retry-list" @click="applyFilters">{{
+          t('common.retry')
+        }}</VeyButton>
+        <VeyEmpty
+          v-else
+          :description="t(filtered ? 'app.operationLog.noMatches' : 'app.operationLog.empty')"
+        />
+      </div>
       <VeyLoading :loading="initialLoading" cover />
     </div>
     <VeyPagination
@@ -589,7 +611,7 @@ onBeforeUnmount(() => {
       :current-page="page"
       :total-pages="totalPages"
       data-ui="pagination"
-      @page-change="(value) => (page = value)"
+      @page-change="(value) => load(value)"
     />
 
     <VeyDialog
@@ -600,13 +622,11 @@ onBeforeUnmount(() => {
       @close="closeDetail"
     >
       <div class="detail-content" data-slot="detail">
-        <VeyAlert
-          v-if="detailError"
-          type="error"
-          :title="t('app.operationLog.detail.loadFailed')"
-          :description="detailError"
-          show-icon
-        />
+        <div v-if="!detail && !detailLoading" class="centered">
+          <VeyButton data-ui="retry-detail" @click="openDetailById(detailId)">{{
+            t('common.retry')
+          }}</VeyButton>
+        </div>
         <template v-if="detail">
           <VeyDescriptions :items="detailItems" :column="2" border />
           <VeyDescriptions
@@ -652,7 +672,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.centered {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
 .operation-log {
+  container-type: inline-size;
+  box-sizing: border-box;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -739,7 +766,7 @@ small {
   color: var(--vdl-text-muted);
   margin-top: var(--vdl-space-1);
 }
-@media (max-width: 760px) {
+@container (max-width: 760px) {
   .toolbar > *,
   .advanced-filters > * {
     flex: 1 1 180px;

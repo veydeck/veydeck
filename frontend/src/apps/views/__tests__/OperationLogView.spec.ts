@@ -1,6 +1,8 @@
+import { createPinia, setActivePinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useToastStore } from '@/stores/toast'
 import { operationLogApi } from '@/api/modules/operation-log'
 import OperationLogView from '@/apps/views/OperationLogView.vue'
 import { VeyDialog } from '@/components/ui'
@@ -57,10 +59,14 @@ function deferred<T>() {
 
 enableAutoUnmount(afterEach)
 afterEach(() => {
+  vi.useRealTimers()
   document.body.innerHTML = ''
 })
 
 describe('OperationLogView', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
   it('使用标准中英文名称展示节点离线与恢复事件', async () => {
     const result = response('node-offline-event')
     result.data.total = 2
@@ -186,6 +192,56 @@ describe('OperationLogView', () => {
     wrapper.unmount()
   })
 
+  it('翻页失败不提交页码或套用未查询的草稿', async () => {
+    const first = response('kept')
+    first.data.total = 40
+    const api = vi
+      .mocked(operationLogApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mount(OperationLogView, {
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })] },
+    })
+    await flushPromises()
+    await wrapper.get('#operation-log-keyword').setValue('draft')
+    await wrapper.get('[aria-label="第 2 页"]').trigger('click')
+    await flushPromises()
+    expect(api.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, keyword: undefined })
+    expect(wrapper.get('tbody td').text()).toBe('1')
+    expect(wrapper.text()).toContain('kept')
+    expect(useToastStore().activeNotifications.at(-1)?.message).toBe('offline')
+  })
+
+  it('慢轮询不重叠，连续失败只提示一次，恢复后允许再次提示', async () => {
+    vi.useFakeTimers()
+    const pending = deferred<ReturnType<typeof response>>()
+    const api = vi
+      .mocked(operationLogApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(response('kept'))
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(response('back'))
+      .mockRejectedValueOnce(new Error('offline'))
+    const notify = vi.spyOn(useToastStore(), 'error')
+    const wrapper = mount(OperationLogView, {
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })] },
+    })
+    await flushPromises()
+    await wrapper.get('#operation-log-keyword').setValue('draft')
+    await vi.advanceTimersByTimeAsync(90000)
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(api.mock.calls[1]?.[0].keyword).toBeUndefined()
+    pending.resolve({ ...response('ignored'), success: false, message: 'offline' })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(notify).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(notify).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('back')
+  })
+
   it('刷新失败时保留已经加载的数据', async () => {
     vi.mocked(operationLogApi.query)
       .mockReset()
@@ -198,7 +254,8 @@ describe('OperationLogView', () => {
     await (wrapper.vm as unknown as { load: () => Promise<void> }).load()
     await flushPromises()
     expect(wrapper.text()).toContain('kept')
-    expect(wrapper.find('[data-ui="refresh-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-ui="refresh-warning"]').exists()).toBe(false)
+    expect(useToastStore().activeNotifications.at(-1)?.message).toBe('refresh failed')
     wrapper.unmount()
   })
 
