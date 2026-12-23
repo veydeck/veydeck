@@ -10,6 +10,8 @@ const api = vi.hoisted(() => ({
   listRules: vi.fn(),
   fetchRuleDetail: vi.fn(),
 }))
+const toast = vi.hoisted(() => ({ error: vi.fn() }))
+vi.mock('@/stores/toast', () => ({ useToastStore: () => toast }))
 const windowRuntime = vi.hoisted(() => ({ updateWindowRuntimeState: vi.fn() }))
 
 vi.mock('@/api/modules/firewall', () => ({ firewallApi: { forNode: api.forNode } }))
@@ -86,7 +88,7 @@ describe('FirewallManagerView', () => {
     expect(wrapper.text()).not.toContain('编辑')
     expect(windowRuntime.updateWindowRuntimeState).toHaveBeenCalledWith(
       'firewall-window',
-      expect.objectContaining({ allowsNodeSwitch: true, busy: false }),
+      expect.objectContaining({ allowsNodeSwitch: false, busy: false }),
     )
     wrapper.unmount()
   })
@@ -103,7 +105,7 @@ describe('FirewallManagerView', () => {
     wrapper.unmount()
   })
 
-  it('首次读取失败只展示本地化标题和重试操作', async () => {
+  it('首次读取失败用 Toast 提示并保留重试操作', async () => {
     api.listRules.mockResolvedValue({
       success: false,
       code: 503,
@@ -115,12 +117,61 @@ describe('FirewallManagerView', () => {
     await flushPromises()
 
     const errorState = wrapper.get('[data-ui="initial-error"]')
-    expect(errorState.get('[data-slot="error-empty"]').exists()).toBe(true)
-    expect(errorState.text()).toContain('无法读取防火墙规则')
-    expect(errorState.text()).not.toContain('could not be read')
-    expect(errorState.find('.error-message').exists()).toBe(false)
-    expect(errorState.find('.error-hint').exists()).toBe(false)
-    expect(errorState.find('.vl-alert').exists()).toBe(false)
+    expect(toast.error).toHaveBeenCalledWith(zh.api.errors.FIREWALL_UNAVAILABLE)
+    expect(errorState.text()).toBe('重试')
+    api.listRules.mockResolvedValueOnce(response(rulesPage))
+    await wrapper.get('[data-ui="list-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-ui="table"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('刷新错误仅通知并保留原表格及采集状态', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const table = wrapper.get('[data-ui="table"]').element
+    api.listRules.mockRejectedValueOnce(new Error('失败'))
+    await wrapper.get('[data-slot="refresh"]').trigger('click')
+    await flushPromises()
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-ui="table"]').element).toBe(table)
+    expect(wrapper.get('[data-ui="stale"]').text()).toContain('上次采样')
+    expect(wrapper.find('[data-ui="refresh-warning"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('展示采集来源和读取结果，详情失败可按同一规则重试', async () => {
+    const wrapper = mount(FirewallManagerView, {
+      global: {
+        plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })],
+        stubs: {
+          VeyDrawer: {
+            props: ['modelValue'],
+            template: '<section v-if="modelValue"><slot/></section>',
+          },
+          VeyDialog: { props: ['visible'], template: '<section v-if="visible"><slot/></section>' },
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-ui="collection-sources"]').trigger('click')
+    expect(wrapper.text()).toContain('iptables (IPv4)')
+    expect(wrapper.text()).toContain('读取失败')
+    api.fetchRuleDetail.mockRejectedValueOnce(new Error('失败')).mockResolvedValueOnce(
+      response({
+        summary: rulesPage.entries[0],
+        matches: [],
+        effects: [],
+        parseStatus: 'complete',
+      }),
+    )
+    await wrapper.get('tbody button').trigger('click')
+    await flushPromises()
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-ui="detail-retry"]').trigger('click')
+    await flushPromises()
+    expect(api.fetchRuleDetail).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-slot="detail"]').text()).toContain('input')
     wrapper.unmount()
   })
 

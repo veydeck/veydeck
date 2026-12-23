@@ -2099,8 +2099,8 @@ const zh: typeof en = {
       filteredEmpty: '没有符合当前筛选条件的防火墙规则',
       messages: {
         loadFailed: '防火墙规则加载失败',
-        initialError: '无法读取防火墙规则',
-        stale: '刷新失败，当前保留上一次成功读取的规则',
+        filtersPending: '筛选未应用',
+        stale: '上次采样',
       },
       filters: {
         searchLabel: '搜索防火墙规则',
@@ -2124,8 +2124,19 @@ const zh: typeof en = {
       },
       collection: {
         complete: '完整',
-        partial: '部分数据',
-        partialCoverage: '部分规则来源读取失败，当前覆盖率为 {coverage}%',
+        partialCoverage: '部分采集 {coverage}%',
+        sources: '采集来源',
+        count: '{count} 条规则',
+        parsePartial: '部分内容无法解析',
+        compatSkipped: '已由 nftables 采集',
+        status: {
+          loaded: '已读取',
+          empty: '无规则',
+          unavailable: '不可用',
+          failed: '读取失败',
+          timeout: '超时',
+          skipped: '已跳过',
+        },
       },
       families: {
         inet: 'INET',

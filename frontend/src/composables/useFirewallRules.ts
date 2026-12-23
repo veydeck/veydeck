@@ -3,7 +3,7 @@
  * @description 防火墙规则列表、详情、快照与 latest-request-wins 状态机。
  */
 
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { FirewallRuleDetail, FirewallRuleListPage } from '@/api/generated'
 import {
@@ -14,7 +14,6 @@ import {
   type FirewallRuleListParams,
   type FirewallRuleSummary,
 } from '@/api/modules/firewall'
-import { useNodeStore } from '@/stores/node'
 
 export type FirewallLoadPhase =
   | 'idle'
@@ -39,10 +38,10 @@ const responseFailure = (message: string, errorCode?: string, messageKey?: strin
   return failure
 }
 
-/** 维护当前 Node 的防火墙规则观察状态。 */
-export function useFirewallRules() {
+/** 窗口生命周期内，清单和详情始终使用同一节点客户端。 */
+export function useFirewallRules(nodeId: string) {
   const { t, te } = useI18n()
-  const nodeStore = useNodeStore()
+  const client = firewallApi.forNode(nodeId)
   const page = ref<FirewallRuleListPage | null>(null)
   const phase = ref<FirewallLoadPhase>('idle')
   const errorFailure = ref<ApiFailure | null>(null)
@@ -52,22 +51,19 @@ export function useFirewallRules() {
   const engine = ref<FirewallEngine | 'all'>('all')
   const family = ref<FirewallFamily | 'all'>('all')
   const action = ref<FirewallAction | 'all'>('all')
-  const currentPage = ref(1)
+  const currentPage = computed(() => page.value?.page ?? 1)
   const pageSize = ref(100)
   const manualRefreshing = ref(false)
   const detail = ref<FirewallRuleDetail | null>(null)
   const detailLoading = ref(false)
   const detailFailure = ref<ApiFailure | null>(null)
 
-  let requestSequence = 0
-  let queryRevision = 0
-  let detailSequence = 0
+  const selectedRule = ref<FirewallRuleSummary | null>(null)
+  const tableRevision = ref(0)
   let listController: AbortController | null = null
   let detailController: AbortController | null = null
   let filterTimer: ReturnType<typeof setTimeout> | null = null
-  let disposed = false
 
-  const currentNodeId = () => nodeStore.currentNodeId || 'local'
   const normalizeFailure = (failure: unknown): ApiFailure =>
     failure instanceof Error
       ? (failure as ApiFailure)
@@ -83,129 +79,142 @@ export function useFirewallRules() {
   const warning = computed(() => translateFailure(warningFailure.value))
   const detailError = computed(() => translateFailure(detailFailure.value))
 
-  const buildParams = (reuseSnapshot: boolean): FirewallRuleListParams => ({
-    snapshotId: reuseSnapshot ? page.value?.snapshotId : undefined,
+  const filters = computed(() => ({
     query: keyword.value.trim() || undefined,
     engine: engine.value === 'all' ? undefined : engine.value,
     family: family.value === 'all' ? undefined : family.value,
     action: action.value === 'all' ? undefined : action.value,
-    page: currentPage.value,
-    pageSize: pageSize.value,
-    sortBy: 'ruleOrder',
-    sortOrder: 'asc',
-  })
+  }))
+  // 空状态只解释已返回的数据，保留用户尚未成功应用的输入。
+  const appliedFilters = shallowRef(filters.value)
+  const filtersPending = computed(() => filters.value !== appliedFilters.value)
+  const hasAppliedFilters = computed(() => Object.values(appliedFilters.value).some(Boolean))
 
-  /** 加载列表；旧请求被取消且无法提交状态。 */
-  const loadRules = async (reuseSnapshot = true): Promise<boolean | undefined> => {
-    listController?.abort()
-    const controller = new AbortController()
-    listController = controller
-    const sequence = ++requestSequence
-    const revision = queryRevision
-    const nodeId = currentNodeId()
-    const hasData = page.value !== null
-    phase.value = hasData ? 'refreshing' : 'initialLoading'
-    if (!hasData) errorFailure.value = null
-    warningFailure.value = null
-    try {
-      const client = firewallApi.forNode(nodeId)
-      let params = buildParams(reuseSnapshot)
-      let response = await client.listRules(params, controller.signal)
-      if (
-        !response.success &&
-        response.errorCode === 'FIREWALL_SNAPSHOT_EXPIRED' &&
-        params.snapshotId
-      ) {
-        params = { ...params, snapshotId: undefined }
-        response = await client.listRules(params, controller.signal)
-      }
-      if (!response.success || !response.data) {
-        throw responseFailure(response.message, response.errorCode, response.messageKey)
-      }
-      if (
-        disposed ||
-        controller.signal.aborted ||
-        sequence !== requestSequence ||
-        revision !== queryRevision ||
-        nodeId !== currentNodeId()
-      ) {
-        return undefined
-      }
-      page.value = response.data
-      loadedAt.value = new Date(response.data.collectedAt)
-      errorFailure.value = null
-      warningFailure.value = null
-      phase.value = response.data.availableTotal === 0 ? 'empty' : 'ready'
-      return true
-    } catch (failure) {
-      if (
-        disposed ||
-        controller.signal.aborted ||
-        sequence !== requestSequence ||
-        revision !== queryRevision ||
-        nodeId !== currentNodeId()
-      ) {
-        return undefined
-      }
-      const normalized = normalizeFailure(failure)
-      if (page.value) {
-        warningFailure.value = normalized
-        phase.value = 'stale'
-      } else {
-        errorFailure.value = normalized
-        phase.value = 'initialError'
-      }
-      return false
-    } finally {
-      if (listController === controller) listController = null
-    }
-  }
-
-  /** 手动重新采集规则；重复点击不会重叠。 */
-  const refresh = async () => {
-    if (manualRefreshing.value) return
-    manualRefreshing.value = true
-    currentPage.value = 1
-    queryRevision += 1
-    try {
-      await loadRules(false)
-    } finally {
-      manualRefreshing.value = false
-    }
-  }
-
-  /** 按当前不可变快照加载规则详情。 */
-  const loadDetail = async (rule: FirewallRuleSummary) => {
-    const snapshotId = page.value?.snapshotId
-    if (!snapshotId || !rule.capabilities.canViewDetail || detailLoading.value) return
+  /** 关闭、切换规则和更换快照时，统一撤销详情请求及其抽屉状态。 */
+  const clearDetail = () => {
     detailController?.abort()
-    const controller = new AbortController()
-    detailController = controller
-    const sequence = ++detailSequence
-    const nodeId = currentNodeId()
+    detailController = null
+    selectedRule.value = null
     detail.value = null
     detailFailure.value = null
+    detailLoading.value = false
+  }
+
+  /** 在防抖期间也立即废弃旧请求，手动刷新无需等待定时器。 */
+  const cancelList = () => {
+    if (filterTimer !== null) clearTimeout(filterTimer)
+    filterTimer = null
+    listController?.abort()
+    listController = null
+    manualRefreshing.value = false
+  }
+
+  /** 快照过期时只重采一次；范围缩小时复用新快照读取最后一页。 */
+  const requestPage = async (params: FirewallRuleListParams, signal: AbortSignal) => {
+    let response = await client.listRules(params, signal)
+    if (signal.aborted) return
+    if (
+      !response.success &&
+      response.errorCode === 'FIREWALL_SNAPSHOT_EXPIRED' &&
+      params.snapshotId
+    ) {
+      response = await client.listRules({ ...params, snapshotId: undefined }, signal)
+    }
+    if (signal.aborted) return
+    if (response.success && response.data && response.data.node.nodeId === nodeId) {
+      const lastPage = Math.max(1, Math.ceil(response.data.total / params.pageSize))
+      if (response.data.page > lastPage) {
+        response = await client.listRules(
+          { ...params, snapshotId: response.data.snapshotId, page: lastPage },
+          signal,
+        )
+      }
+    }
+    if (signal.aborted) return
+    if (!response.success || !response.data || response.data.node.nodeId !== nodeId) {
+      throw responseFailure(response.message, response.errorCode, response.messageKey)
+    }
+    return response.data
+  }
+
+  /** 仅在读取成功后一起提交页码、筛选条件与列表；原地刷新保留滚动位置。 */
+  const loadRules = async (targetPage: number, fresh = false) => {
+    cancelList()
+    const controller = new AbortController()
+    listController = controller
+    manualRefreshing.value = fresh && !!page.value
+    phase.value = page.value ? 'refreshing' : 'initialLoading'
+    errorFailure.value = null
+    warningFailure.value = null
+    const requestedFilters = filters.value
+    try {
+      const next = await requestPage(
+        {
+          ...requestedFilters,
+          snapshotId: fresh ? undefined : page.value?.snapshotId,
+          page: targetPage,
+          pageSize: pageSize.value,
+          sortBy: 'ruleOrder',
+          sortOrder: 'asc',
+        },
+        controller.signal,
+      )
+      if (!next || controller.signal.aborted) return
+      if (next.page !== currentPage.value || requestedFilters !== appliedFilters.value)
+        tableRevision.value++
+      clearDetail()
+      appliedFilters.value = requestedFilters
+      page.value = next
+      loadedAt.value = new Date(next.collectedAt)
+      phase.value = next.availableTotal === 0 ? 'empty' : 'ready'
+    } catch (failure) {
+      if (controller.signal.aborted) return
+      if (page.value) {
+        warningFailure.value = normalizeFailure(failure)
+        phase.value = 'stale'
+      } else {
+        errorFailure.value = normalizeFailure(failure)
+        phase.value = 'initialError'
+      }
+    } finally {
+      if (listController === controller) {
+        listController = null
+        manualRefreshing.value = false
+      }
+    }
+  }
+
+  /** 有未应用的筛选时从第一页查询，否则保留已显示的页码。 */
+  const refresh = () => {
+    if (manualRefreshing.value || (listController && !page.value)) return
+    return loadRules(filtersPending.value ? 1 : currentPage.value, true)
+  }
+
+  /** 在当前快照中读取指定规则，拒绝已关闭或目标不匹配的结果。 */
+  const loadDetail = async (rule: FirewallRuleSummary) => {
+    const snapshotId = page.value?.snapshotId
+    if (
+      !snapshotId ||
+      !rule.capabilities.canViewDetail ||
+      !page.value?.entries.includes(rule) ||
+      filterTimer !== null ||
+      listController
+    )
+      return
+    clearDetail()
+    selectedRule.value = rule
+    const controller = new AbortController()
+    detailController = controller
     detailLoading.value = true
     try {
-      const response = await firewallApi
-        .forNode(nodeId)
-        .fetchRuleDetail(rule.ruleId, snapshotId, controller.signal)
-      if (!response.success || !response.data) {
+      const response = await client.fetchRuleDetail(rule.ruleId, snapshotId, controller.signal)
+      if (controller.signal.aborted) return
+      if (!response.success || response.data?.summary.ruleId !== rule.ruleId) {
         throw responseFailure(response.message, response.errorCode, response.messageKey)
-      }
-      if (
-        disposed ||
-        controller.signal.aborted ||
-        sequence !== detailSequence ||
-        nodeId !== currentNodeId() ||
-        snapshotId !== page.value?.snapshotId
-      ) {
-        return
       }
       detail.value = response.data
     } catch (failure) {
-      if (disposed || controller.signal.aborted || sequence !== detailSequence) return
-      detailFailure.value = normalizeFailure(failure)
+      if (!controller.signal.aborted) detailFailure.value = normalizeFailure(failure)
     } finally {
       if (detailController === controller) {
         detailController = null
@@ -214,63 +223,43 @@ export function useFirewallRules() {
     }
   }
 
-  const clearDetail = () => {
-    detailController?.abort()
-    detailController = null
-    detailSequence += 1
-    detail.value = null
-    detailFailure.value = null
-    detailLoading.value = false
-  }
-
-  const scheduleFilterLoad = () => {
-    if (filterTimer) clearTimeout(filterTimer)
-    filterTimer = setTimeout(() => {
-      filterTimer = null
-      currentPage.value = 1
-      queryRevision += 1
+  /** 失效快照无法原样重试，重新获取清单后由用户核对目标。 */
+  const detailNeedsRefresh = computed(
+    () =>
+      detailFailure.value?.errorCode === 'FIREWALL_SNAPSHOT_EXPIRED' ||
+      detailFailure.value?.errorCode === 'FIREWALL_RULE_NOT_FOUND',
+  )
+  const retryDetail = () => {
+    if (detailNeedsRefresh.value) {
       clearDetail()
-      void loadRules(true)
-    }, FILTER_DEBOUNCE_MS)
-  }
-
-  watch([keyword, engine, family, action], scheduleFilterLoad)
-
-  const goToPage = (nextPage: number) => {
-    if (nextPage === currentPage.value || nextPage < 1) return
-    currentPage.value = nextPage
-    queryRevision += 1
-    clearDetail()
-    void loadRules(true)
+      return refresh()
+    }
+    if (selectedRule.value) return loadDetail(selectedRule.value)
   }
 
   watch(
-    () => nodeStore.currentNodeId,
+    filters,
     () => {
-      listController?.abort()
-      requestSequence += 1
-      queryRevision += 1
-      if (filterTimer) clearTimeout(filterTimer)
-      filterTimer = null
-      page.value = null
-      errorFailure.value = null
-      warningFailure.value = null
-      loadedAt.value = null
-      currentPage.value = 1
+      cancelList()
       clearDetail()
-      void loadRules(false)
+      if (page.value) phase.value = 'refreshing'
+      filterTimer = setTimeout(() => void loadRules(1), FILTER_DEBOUNCE_MS)
     },
-    { immediate: true },
+    { flush: 'sync' },
   )
 
+  /** 翻页复用已提交的快照；待应用的筛选优先回到第一页。 */
+  const goToPage = (nextPage: number) => {
+    if (nextPage === currentPage.value || nextPage < 1 || filterTimer !== null) return
+    clearDetail()
+    void loadRules(filtersPending.value ? 1 : nextPage, manualRefreshing.value)
+  }
+
   onScopeDispose(() => {
-    disposed = true
-    requestSequence += 1
-    detailSequence += 1
-    listController?.abort()
-    detailController?.abort()
-    if (filterTimer) clearTimeout(filterTimer)
+    cancelList()
+    clearDetail()
   })
+  void loadRules(1)
 
   return {
     action,
@@ -278,6 +267,9 @@ export function useFirewallRules() {
     detail,
     detailError,
     detailLoading,
+    detailNeedsRefresh,
+    filtersPending,
+    hasAppliedFilters,
     engine,
     error,
     family,
@@ -292,7 +284,9 @@ export function useFirewallRules() {
     clearDetail,
     loadDetail,
     refresh,
-    retry: () => loadRules(false),
+    retryDetail,
+    selectedRule,
+    tableRevision,
     rules: computed(() => page.value?.entries ?? []),
   }
 }

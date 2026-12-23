@@ -8,12 +8,15 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { FirewallRuleSummary } from '@/api/modules/firewall'
 import { useFirewallRules } from '@/composables/useFirewallRules'
+import { useNodeStore } from '@/stores/node'
+import { useToastStore } from '@/stores/toast'
 import { useWindowManagerStore } from '@/stores/window-manager'
 import {
   VeyAlert,
   VeyButton,
   VeyDescriptions,
   VeyDrawer,
+  VeyDialog,
   VeyEmpty,
   VeyInput,
   VeyLoading,
@@ -32,8 +35,27 @@ const props = defineProps<{
 
 const { t } = useI18n()
 const windowStore = useWindowManagerStore()
-const manager = useFirewallRules()
-const drawerVisible = ref(false)
+const nodeStore = useNodeStore()
+const toast = useToastStore()
+const nodeId =
+  typeof props.payload?.nodeId === 'string' && props.payload.nodeId
+    ? props.payload.nodeId
+    : nodeStore.currentNodeId || 'local'
+const manager = useFirewallRules(nodeId)
+const sourcesVisible = ref(false)
+const drawerVisible = computed({
+  get: () => !!manager.selectedRule.value,
+  set: (open) => {
+    if (!open) manager.clearDetail()
+  },
+})
+
+/** 请求失败仅通知，不替换已显示的规则或挤压表格。 */
+watch([manager.error, manager.warning, manager.detailError], (messages, previous) => {
+  messages.forEach((message, index) => {
+    if (message && !previous[index]) toast.error(message)
+  })
+})
 
 watch(
   () => props.windowId,
@@ -42,7 +64,7 @@ watch(
     windowStore.updateWindowRuntimeState(windowId, {
       busy: false,
       activeSession: false,
-      allowsNodeSwitch: true,
+      allowsNodeSwitch: false,
       blockLevel: 'open',
       blockReason: t('app.firewallManager.guardOpen'),
     })
@@ -138,18 +160,32 @@ const columns = computed<VeyTableColumn[]>(() => [
 const totalPages = computed(() =>
   Math.max(1, Math.ceil((manager.page.value?.total ?? 0) / manager.pageSize.value)),
 )
-const hasFilters = computed(
-  () =>
-    Boolean(manager.keyword.value.trim()) ||
-    manager.engine.value !== 'all' ||
-    manager.family.value !== 'all' ||
-    manager.action.value !== 'all',
-)
-const collectionTag = computed(() =>
-  manager.page.value?.collection.status === 'partial'
-    ? { type: 'warning' as const, label: t('app.firewallManager.collection.partial') }
-    : { type: 'success' as const, label: t('app.firewallManager.collection.complete') },
-)
+const collection = computed(() => manager.page.value?.collection)
+
+/** 来源状态与解析警告分开呈现，区分空结果、跳过和读取失败。 */
+const sourceItems = computed(() => {
+  const data = collection.value
+  if (!data) return []
+  return data.sources.map(({ source, status, ruleCount }) => {
+    const details = [t(`app.firewallManager.collection.status.${status}`)]
+    if (status === 'loaded' || status === 'empty')
+      details.push(t('app.firewallManager.collection.count', { count: ruleCount }))
+    for (const warning of data.warnings.filter((item) => item.source === source)) {
+      if (warning.code === 'SOURCE_PARSE_PARTIAL')
+        details.push(t('app.firewallManager.collection.parsePartial'))
+      if (warning.code === 'COMPATIBILITY_BACKEND_SKIPPED')
+        details.push(t('app.firewallManager.collection.compatSkipped'))
+    }
+    return {
+      label: {
+        nftables: 'nftables',
+        iptablesV4: 'iptables (IPv4)',
+        iptablesV6: 'ip6tables (IPv6)',
+      }[source],
+      value: details.join(' · '),
+    }
+  })
+})
 const detailItems = computed(() => {
   const summary = manager.detail.value?.summary
   if (!summary) return []
@@ -221,17 +257,6 @@ function formatEndpoint(address: string | undefined, ports: string[]) {
   if (ports.length === 0) return address
   return `${address}:${ports.join(', ')}`
 }
-
-function openDetail(rule: FirewallRuleSummary) {
-  if (!rule.capabilities.canViewDetail) return
-  drawerVisible.value = true
-  void manager.loadDetail(rule)
-}
-
-function closeDetail() {
-  drawerVisible.value = false
-  manager.clearDetail()
-}
 </script>
 
 <template>
@@ -246,6 +271,7 @@ function closeDetail() {
           v-model="manager.keyword.value"
           class="search-input"
           name="firewallRuleSearch"
+          :maxlength="256"
           :aria-label="t('app.firewallManager.filters.searchLabel')"
           :placeholder="t('app.firewallManager.filters.searchPlaceholder')"
         />
@@ -291,6 +317,7 @@ function closeDetail() {
         type="secondary"
         class="refresh-button"
         :loading="manager.manualRefreshing.value"
+        :disabled="manager.phase.value === 'initialLoading'"
         data-slot="refresh"
         @click="manager.refresh"
       >
@@ -303,26 +330,6 @@ function closeDetail() {
         </span>
       </VeyButton>
     </div>
-
-    <VeyAlert
-      v-if="manager.warning.value"
-      type="warning"
-      :title="t('app.firewallManager.messages.stale')"
-      :description="manager.warning.value"
-      show-icon
-      data-ui="refresh-warning"
-    />
-    <VeyAlert
-      v-if="manager.page.value?.collection.status === 'partial'"
-      type="warning"
-      :title="
-        t('app.firewallManager.collection.partialCoverage', {
-          coverage: manager.page.value.collection.coveragePercent.toFixed(0),
-        })
-      "
-      show-icon
-      data-ui="partial-collection"
-    />
 
     <div class="content" data-slot="content">
       <div
@@ -340,33 +347,44 @@ function closeDetail() {
 
       <div
         v-else-if="manager.phase.value === 'initialError'"
-        class="center-state error-state"
+        class="center-state"
         data-ui="initial-error"
       >
-        <VeyEmpty icon="error" data-slot="error-empty">
-          <span class="error-title">{{ t('app.firewallManager.messages.initialError') }}</span>
-          <template #extra>
-            <div class="error-actions">
-              <VeyButton type="secondary" @click="manager.retry">
-                {{ t('app.firewallManager.retry') }}
-              </VeyButton>
-            </div>
-          </template>
-        </VeyEmpty>
+        <VeyButton type="secondary" data-ui="list-retry" @click="manager.refresh">
+          {{ t('app.firewallManager.retry') }}
+        </VeyButton>
       </div>
-
-      <VeyEmpty
-        v-else-if="manager.page.value?.availableTotal === 0"
-        :description="t('app.firewallManager.empty')"
-        data-ui="rules-empty"
-      />
 
       <div v-else class="table-workspace" data-ui="table-workspace">
         <div class="table-meta" data-slot="status">
           <div class="status-cluster">
-            <VeyTag :type="collectionTag.type" effect="light">
-              {{ collectionTag.label }}
+            <VeyButton
+              type="secondary"
+              size="small"
+              data-ui="collection-sources"
+              @click="sourcesVisible = true"
+            >
+              {{ t('app.firewallManager.collection.sources') }}
+            </VeyButton>
+            <VeyTag
+              v-if="collection?.status === 'partial'"
+              type="warning"
+              data-ui="partial-collection"
+            >
+              {{
+                t('app.firewallManager.collection.partialCoverage', {
+                  coverage: Math.floor(collection.coveragePercent * 10) / 10,
+                })
+              }}
             </VeyTag>
+            <VeyTag v-else type="success">{{
+              t('app.firewallManager.collection.complete')
+            }}</VeyTag>
+            <VeyTag v-if="manager.warning.value" type="warning" data-ui="stale">{{
+              manager.filtersPending.value
+                ? t('app.firewallManager.messages.filtersPending')
+                : t('app.firewallManager.messages.stale')
+            }}</VeyTag>
             <span>
               {{
                 t('app.firewallManager.ruleCount', {
@@ -385,8 +403,19 @@ function closeDetail() {
           </span>
         </div>
 
-        <div class="table-region" data-slot="table">
+        <div v-if="!manager.rules.value.length" class="center-state">
+          <VeyEmpty
+            :description="
+              manager.hasAppliedFilters.value
+                ? t('app.firewallManager.filteredEmpty')
+                : t('app.firewallManager.empty')
+            "
+            :data-ui="manager.hasAppliedFilters.value ? 'filtered-empty' : 'rules-empty'"
+          />
+        </div>
+        <div v-else class="table-region" data-slot="table">
           <VeyTable
+            :key="manager.tableRevision.value"
             :data="manager.rules.value"
             :columns="columns"
             row-key="ruleId"
@@ -424,22 +453,12 @@ function closeDetail() {
               <VeyButton
                 type="secondary"
                 size="small"
-                :disabled="!row.capabilities.canViewDetail"
+                :disabled="!row.capabilities.canViewDetail || manager.phase.value === 'refreshing'"
                 :aria-label="t('app.firewallManager.detail.openAria')"
-                @click="openDetail(row)"
+                @click="manager.loadDetail(row)"
               >
                 {{ t('app.firewallManager.detail.open') }}
               </VeyButton>
-            </template>
-            <template #empty>
-              <VeyEmpty
-                :description="
-                  hasFilters
-                    ? t('app.firewallManager.filteredEmpty')
-                    : t('app.firewallManager.empty')
-                "
-                data-ui="filtered-empty"
-              />
             </template>
           </VeyTable>
         </div>
@@ -458,12 +477,21 @@ function closeDetail() {
       </div>
     </div>
 
+    <VeyDialog
+      :visible="sourcesVisible"
+      :title="t('app.firewallManager.collection.sources')"
+      width="480px"
+      data-ui="source-dialog"
+      @close="sourcesVisible = false"
+    >
+      <VeyDescriptions :items="sourceItems" :column="1" border />
+    </VeyDialog>
+
     <VeyDrawer
       v-model="drawerVisible"
       :title="t('app.firewallManager.detail.title')"
       width="520px"
       data-ui="rule-detail-drawer"
-      @close="closeDetail"
     >
       <div data-slot="detail">
         <VeyLoading
@@ -471,13 +499,13 @@ function closeDetail() {
           :loading="true"
           :text="t('app.firewallManager.detail.loading')"
         />
-        <VeyAlert
-          v-else-if="manager.detailError.value"
-          type="error"
-          :title="manager.detailError.value"
-          show-icon
-          data-ui="detail-error"
-        />
+        <div v-else-if="manager.detailError.value" class="center-state">
+          <VeyButton data-ui="detail-retry" @click="manager.retryDetail">{{
+            manager.detailNeedsRefresh.value
+              ? t('app.firewallManager.refresh')
+              : t('app.firewallManager.retry')
+          }}</VeyButton>
+        </div>
         <template v-else-if="manager.detail.value">
           <VeyAlert
             v-if="manager.detail.value.parseStatus === 'partial'"
@@ -541,6 +569,7 @@ function closeDetail() {
 }
 
 .filters {
+  flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -548,12 +577,14 @@ function closeDetail() {
   flex-wrap: wrap;
 }
 
-.search-input {
-  width: min(280px, 34vw);
+.filters .search-input {
+  flex: 1;
+  min-width: 150px;
 }
 
-.filter-select {
-  width: 150px;
+.filters .filter-select {
+  flex: 0 0 145px;
+  width: 145px;
 }
 
 .refresh-button {
@@ -582,8 +613,13 @@ function closeDetail() {
   justify-content: center;
 }
 
-.error-state {
+[data-slot='detail'] {
+  height: 100%;
+  display: flex;
   flex-direction: column;
+}
+[data-slot='detail'] > * {
+  flex-shrink: 0;
 }
 
 .initial-loading-state,
@@ -603,23 +639,6 @@ function closeDetail() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.error-title {
-  display: block;
-}
-
-.error-title {
-  margin-bottom: var(--vdl-space-2);
-  color: var(--vdl-text-primary);
-  font-size: var(--vdl-font-subtitle);
-  font-weight: 600;
-}
-
-.error-actions {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
 }
 
 .table-workspace {
@@ -647,6 +666,10 @@ function closeDetail() {
 }
 
 .collected-at {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
   color: var(--vdl-text-muted);
 }
 
@@ -711,9 +734,7 @@ function closeDetail() {
     flex-direction: column;
   }
 
-  .filters,
-  .search-input,
-  .filter-select {
+  .filters {
     width: 100%;
   }
 

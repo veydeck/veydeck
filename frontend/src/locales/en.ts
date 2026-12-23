@@ -2145,8 +2145,8 @@ const en = {
       filteredEmpty: 'No firewall rules match the current filters.',
       messages: {
         loadFailed: 'Failed to load firewall rules',
-        initialError: 'Unable to read firewall rules',
-        stale: 'Refresh failed. The last successful rules are still shown.',
+        filtersPending: 'Filters not applied',
+        stale: 'Last sample',
       },
       filters: {
         searchLabel: 'Search firewall rules',
@@ -2170,8 +2170,19 @@ const en = {
       },
       collection: {
         complete: 'Complete',
-        partial: 'Partial',
-        partialCoverage: 'Some rule sources failed. Current coverage is {coverage}%.',
+        partialCoverage: 'Partial {coverage}%',
+        sources: 'Sources',
+        count: '{count} rules',
+        parsePartial: 'Some entries could not be parsed',
+        compatSkipped: 'Covered by nftables',
+        status: {
+          loaded: 'Loaded',
+          empty: 'No rules',
+          unavailable: 'Unavailable',
+          failed: 'Read failed',
+          timeout: 'Timed out',
+          skipped: 'Skipped',
+        },
       },
       families: {
         inet: 'INET',
