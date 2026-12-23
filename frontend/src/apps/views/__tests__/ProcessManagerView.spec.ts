@@ -110,7 +110,82 @@ describe('ProcessManagerView', () => {
     confirmation.showConfirmation.mockResolvedValue(true)
   })
 
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  /** 使用真实列表组件验证标签切换和轮询时的界面状态。 */
+  const mountView = () =>
+    mount(ProcessManagerView, {
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+    })
+
+  it('切换到网络再返回时保留进程表的双向滚动位置', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const viewport = wrapper.get('[data-slot="process-scroll"]').element
+    viewport.scrollTop = 880
+    viewport.scrollLeft = 120
+    await wrapper.get('[data-slot="network-tab"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-slot="process-tab"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot="process-scroll"]').element).toMatchObject({
+      scrollTop: 880,
+      scrollLeft: 120,
+    })
+    wrapper.unmount()
+  })
+
+  it('状态计数归零后保留筛选和对应的空状态', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    api.listProcesses.mockResolvedValue(
+      response({ ...page, entries: [], counts: {}, total: 0, availableTotal: 0 }),
+    )
+    const select = wrapper.getComponent(VeySelect)
+    select.vm.$emit('update:modelValue', 'running')
+    await flushPromises()
+    expect(select.props('modelValue')).toBe('running')
+    expect(select.props('options')).toContainEqual({ label: '运行', value: 'running' })
+    expect(wrapper.get('[data-slot="process-state"]').text()).toContain(
+      zh.app.processManager.process.filteredEmpty,
+    )
+    wrapper.unmount()
+  })
+
+  it.each(['process', 'network'])('%s 首次失败只弹通知，重试后恢复', async (tab) => {
+    const load = tab === 'process' ? api.listProcesses : api.listNetworkConnections
+    load.mockRejectedValueOnce(new Error('采样失败'))
+    const wrapper = mountView()
+    if (tab === 'network') await wrapper.get('[data-slot="network-tab"]').trigger('click')
+    await flushPromises()
+    expect(notifications.error).toHaveBeenCalledWith('采样失败')
+    expect(wrapper.text()).not.toContain('采样失败')
+    const retry = wrapper.get('[data-ui="' + tab + '-retry"]')
+    expect(wrapper.get('[data-slot="' + tab + '-state"]').text()).toBe(zh.common.retry)
+    await retry.trigger('click')
+    await flushPromises()
+    expect(load).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-ui="' + tab + '-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('轮询失败保留旧行，连续故障仅通知一次，恢复后重新通知', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wrapper = mountView()
+    await flushPromises()
+    api.listProcesses.mockRejectedValue(new Error('采样失败'))
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(notifications.error).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-slot="process-row"]').text()).toContain('worker')
+    expect(wrapper.text()).not.toContain('采样失败')
+    api.listProcesses.mockResolvedValueOnce(response(page))
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(notifications.error).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
 
   it('进程表格虚拟渲染、触底加载且筛选后回到顶部', async () => {
     vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400)
@@ -168,6 +243,11 @@ describe('ProcessManagerView', () => {
     await flushPromises()
 
     expect(confirmation.showConfirmation).toHaveBeenCalledTimes(2)
+    expect(killButton!.attributes('aria-label')).toContain('worker')
+    for (const [message] of confirmation.showConfirmation.mock.calls) {
+      expect(message).toContain('worker')
+      expect(message).toContain('PID 42')
+    }
     expect(api.createForceKillConfirmation).toHaveBeenCalledWith(processId)
     expect(api.forceKill).toHaveBeenCalledWith(
       processId,

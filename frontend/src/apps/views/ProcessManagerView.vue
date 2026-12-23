@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { ProcessSignalResult } from '@/api/generated'
 import type { NetworkConnectionSummary, ProcessSummary } from '@/api/modules/process'
@@ -9,7 +9,7 @@ import { useWindowManagerStore } from '@/stores/window-manager'
 import { useNodeStore } from '@/stores/node'
 import { useProcessManager } from '@/composables/useProcessManager'
 import {
-  VeyAlert,
+  VeyTooltip,
   VeyButton,
   VeyCard,
   VeyEmpty,
@@ -70,8 +70,9 @@ let networkSearchTimer: ReturnType<typeof setTimeout> | undefined
 const processRows = computed(() => processManager.processPage.value?.entries ?? [])
 const availableProcessStatuses = computed(() => {
   const counts = processManager.processPage.value?.counts
-  if (!counts) return []
-  return PROCESS_STATUS_OPTIONS.filter((status) => (counts[status] ?? 0) > 0)
+  return PROCESS_STATUS_OPTIONS.filter(
+    (status) => status === processStatus.value || (counts?.[status] ?? 0) > 0,
+  )
 })
 const networkRows = computed<NetworkDisplayRow[]>(() =>
   (processManager.networkPage.value?.entries ?? []).map((entry) => ({
@@ -113,14 +114,6 @@ watch(processStatus, (status) => {
   processManager.processQuery.status = status === 'ALL' ? undefined : (status as ProcessState)
   processManager.processQuery.page = 1
 })
-
-watch(
-  () => processManager.processPage.value?.counts,
-  (counts) => {
-    if (!counts || processStatus.value === 'ALL') return
-    if ((counts[processStatus.value] ?? 0) === 0) processStatus.value = 'ALL'
-  },
-)
 
 watch(networkState, (state) => {
   processManager.networkQuery.state =
@@ -169,10 +162,59 @@ watch(
   { immediate: true },
 )
 
-const networkStateOptions = computed(() => [
-  'ALL',
-  ...Object.keys(processManager.networkPage.value?.byState ?? {}).sort(),
-])
+onScopeDispose(() => clearTimeout(networkSearchTimer))
+
+/** 保留当前选项，即使新采样暂时没有匹配的连接。 */
+const networkStateOptions = computed(() => {
+  const states = new Set(Object.keys(processManager.networkPage.value?.byState ?? {}))
+  if (networkState.value !== 'ALL') states.add(networkState.value)
+  return ['ALL', ...Array.from(states).sort()]
+})
+
+/** 每个列表独立记录连续故障，恢复后才再次通知，隐藏标签不弹出错误。 */
+const watchListError = (tab: ActiveTab, error: () => string | null) => {
+  let notified = false
+  watch([activeTab, error], ([active, message]) => {
+    if (message === null) {
+      notified = false
+    } else if (active === tab && !notified) {
+      notified = true
+      toastStore.error(message || t('app.processManager.messages.loadFailed'))
+    }
+  })
+}
+watchListError('process', () => processManager.processError.value)
+watchListError('network', () => processManager.networkError.value)
+watchListError('process', () => processManager.processLoadMoreError.value)
+
+/** 数据时效和采集范围属于快照状态，固定在工具栏显示，避免挤占表格。 */
+const snapshotNotice = computed(() => {
+  if (activeTab.value === 'process') {
+    if (processManager.processPhase.value === 'stale')
+      return { id: 'process-stale-warning', text: t('app.processManager.messages.stale') }
+    if (processManager.processPartial.value)
+      return {
+        id: 'process-partial-warning',
+        text: t('app.processManager.messages.processPartial'),
+      }
+  } else {
+    if (processManager.networkPhase.value === 'stale')
+      return { id: 'network-stale-warning', text: t('app.processManager.messages.stale') }
+    if (processManager.networkPartial.value)
+      return {
+        id: 'network-partial-warning',
+        text: t('app.processManager.messages.networkPartial'),
+      }
+    if (processManager.networkOwnerPartial.value)
+      return {
+        id: 'network-owner-partial-warning',
+        text: t('app.processManager.messages.networkOwnerPartial', {
+          coverage: processManager.networkOwnerCoveragePercent.value,
+        }),
+      }
+  }
+  return null
+})
 
 const networkSummary = computed(() => {
   const page = processManager.networkPage.value
@@ -249,11 +291,23 @@ const notifySignalResult = (result: ProcessSignalResult) => {
   )
 }
 
+/** 让横向滚动后仍能在固定操作列核对目标。 */
+const actionHint = (row: ProcessSummary, signal: 'TERM' | 'KILL') =>
+  t('app.processManager.actionHint', {
+    action: formatSignalAction(signal),
+    name: row.name,
+    pid: row.pid,
+  })
+
 const terminateProcess = async (process: ProcessSummary, signal: 'TERM' | 'KILL') => {
   if (processManager.pendingProcessIds.value.has(process.processId)) return
   const actionLabel = formatSignalAction(signal)
   const confirmed = await confirmationModal.showConfirmation(
-    t('app.processManager.confirmTerminate', { pid: process.pid, signal: actionLabel }),
+    t('app.processManager.confirmTerminate', {
+      name: process.name,
+      pid: process.pid,
+      signal: actionLabel,
+    }),
     t('app.processManager.title'),
     actionLabel,
     t('app.nodes.deploy.cancel'),
@@ -267,7 +321,7 @@ const terminateProcess = async (process: ProcessSummary, signal: 'TERM' | 'KILL'
     }
     const confirmation = await processManager.createForceKillConfirmation(process.processId)
     const irreversibleConfirmed = await confirmationModal.showConfirmation(
-      t('app.processManager.confirmForceKill', { pid: process.pid }),
+      t('app.processManager.confirmForceKill', { name: process.name, pid: process.pid }),
       t('app.processManager.forceKillTitle'),
       t('app.processManager.forceKillAction'),
       t('app.nodes.deploy.cancel'),
@@ -283,12 +337,12 @@ const terminateProcess = async (process: ProcessSummary, signal: 'TERM' | 'KILL'
 }
 
 const processEmptyText = computed(() =>
-  (processManager.processPage.value?.availableTotal ?? 0) === 0
+  processStatus.value === 'ALL'
     ? t('app.processManager.process.empty')
     : t('app.processManager.process.filteredEmpty'),
 )
 const networkEmptyText = computed(() =>
-  (processManager.networkPage.value?.availableTotal ?? 0) === 0
+  !processManager.networkQuery.query && networkState.value === 'ALL'
     ? t('app.processManager.network.empty')
     : t('app.processManager.network.filteredEmpty'),
 )
@@ -426,6 +480,14 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
             </strong>
           </div>
         </div>
+        <span
+          v-if="snapshotNotice"
+          class="snapshot-notice"
+          role="status"
+          :data-ui="snapshotNotice.id"
+          :title="snapshotNotice.text"
+          >{{ snapshotNotice.text }}</span
+        >
         <div class="tabs" role="tablist" :aria-label="t('app.processManager.title')">
           <VeyButton
             role="tab"
@@ -449,65 +511,20 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
       </div>
     </VeyCard>
 
-    <VeyAlert
-      v-if="activeTab === 'process' && processManager.processPhase.value === 'initialError'"
-      type="error"
-      :title="processManager.processError.value || t('app.processManager.messages.loadFailed')"
-      show-icon
-      data-ui="process-initial-error"
-    />
-    <VeyAlert
-      v-else-if="activeTab === 'process' && processManager.processPhase.value === 'stale'"
-      type="warning"
-      :title="t('app.processManager.messages.stale')"
-      :description="processManager.processError.value || undefined"
-      show-icon
-      data-ui="process-stale-warning"
-    />
-    <VeyAlert
-      v-else-if="activeTab === 'process' && processManager.processPartial.value"
-      type="warning"
-      :title="t('app.processManager.messages.processPartial')"
-      show-icon
-      data-ui="process-partial-warning"
-    />
-    <VeyAlert
-      v-if="activeTab === 'network' && processManager.networkPhase.value === 'initialError'"
-      type="error"
-      :title="processManager.networkError.value || t('app.processManager.messages.loadFailed')"
-      show-icon
-      data-ui="network-initial-error"
-    />
-    <VeyAlert
-      v-else-if="activeTab === 'network' && processManager.networkPhase.value === 'stale'"
-      type="warning"
-      :title="t('app.processManager.messages.stale')"
-      :description="processManager.networkError.value || undefined"
-      show-icon
-      data-ui="network-stale-warning"
-    />
-    <VeyAlert
-      v-else-if="activeTab === 'network' && processManager.networkPartial.value"
-      type="warning"
-      :title="t('app.processManager.messages.networkPartial')"
-      show-icon
-      data-ui="network-partial-warning"
-    />
-    <VeyAlert
-      v-else-if="activeTab === 'network' && processManager.networkOwnerPartial.value"
-      type="warning"
-      :title="
-        t('app.processManager.messages.networkOwnerPartial', {
-          coverage: processManager.networkOwnerCoveragePercent.value,
-        })
-      "
-      show-icon
-      data-ui="network-owner-partial-warning"
-    />
-
-    <div v-if="activeTab === 'process'" class="content-wrapper" data-slot="process-panel">
+    <div v-show="activeTab === 'process'" class="content-wrapper" data-slot="process-panel">
       <VeyCard shadow="never" class="table-card" full-height>
+        <div v-if="!processRows.length" class="table-state" data-slot="process-state">
+          <VeyLoading v-if="loadingProcess" :loading="true" />
+          <VeyButton
+            v-else-if="processManager.processPhase.value === 'initialError'"
+            data-ui="process-retry"
+            @click="processManager.refresh()"
+            >{{ t('common.retry') }}</VeyButton
+          >
+          <VeyEmpty v-else :description="processEmptyText" />
+        </div>
         <ProcessVirtualTable
+          v-show="processRows.length > 0"
           :data="processRows"
           :columns="processColumns"
           :generation="processManager.processGeneration.value"
@@ -568,35 +585,40 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
           <template #startTime="{ row }">{{ formatStartTime(row.startedAt) }}</template>
           <template #actions="{ row }">
             <div class="action-buttons">
-              <VeyButton
-                type="danger"
-                size="small"
-                :disabled="
-                  !row.capabilities.canTerminate ||
-                  processManager.pendingProcessIds.value.has(row.processId)
-                "
-                @click="terminateProcess(row, 'TERM')"
-                >{{ t('app.processManager.process.actions.exit') }}</VeyButton
-              >
-              <VeyButton
-                type="danger"
-                size="small"
-                plain
-                :disabled="
-                  !row.capabilities.canForceKill ||
-                  processManager.pendingProcessIds.value.has(row.processId)
-                "
-                @click="terminateProcess(row, 'KILL')"
-                >{{ t('app.processManager.process.actions.end') }}</VeyButton
-              >
+              <VeyTooltip position="left" :delay="200" :text="actionHint(row, 'TERM')">
+                <VeyButton
+                  :aria-label="actionHint(row, 'TERM')"
+                  type="danger"
+                  size="small"
+                  :disabled="
+                    !row.capabilities.canTerminate ||
+                    processManager.pendingProcessIds.value.has(row.processId)
+                  "
+                  @click="terminateProcess(row, 'TERM')"
+                  >{{ t('app.processManager.process.actions.exit') }}</VeyButton
+                >
+              </VeyTooltip>
+              <VeyTooltip position="left" :delay="200" :text="actionHint(row, 'KILL')">
+                <VeyButton
+                  :aria-label="actionHint(row, 'KILL')"
+                  type="danger"
+                  size="small"
+                  plain
+                  :disabled="
+                    !row.capabilities.canForceKill ||
+                    processManager.pendingProcessIds.value.has(row.processId)
+                  "
+                  @click="terminateProcess(row, 'KILL')"
+                  >{{ t('app.processManager.process.actions.end') }}</VeyButton
+                >
+              </VeyTooltip>
             </div>
           </template>
-          <template #empty><VeyEmpty :description="processEmptyText" /></template>
         </ProcessVirtualTable>
       </VeyCard>
     </div>
 
-    <div v-else class="content-wrapper" data-slot="network-panel">
+    <div v-show="activeTab === 'network'" class="content-wrapper" data-slot="network-panel">
       <VeyCard shadow="never" class="toolbar-card">
         <div class="toolbar">
           <VeyInput
@@ -623,9 +645,24 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
         </div>
       </VeyCard>
       <VeyCard shadow="never" class="table-card" full-height>
-        <VeyTable :data="networkRows" :columns="networkColumns" border data-ui="network-table">
+        <div v-if="!networkRows.length" class="table-state" data-slot="network-state">
+          <VeyLoading v-if="loadingNetwork" :loading="true" />
+          <VeyButton
+            v-else-if="processManager.networkPhase.value === 'initialError'"
+            data-ui="network-retry"
+            @click="processManager.refresh()"
+            >{{ t('common.retry') }}</VeyButton
+          >
+          <VeyEmpty v-else :description="networkEmptyText" />
+        </div>
+        <VeyTable
+          v-else
+          :data="networkRows"
+          :columns="networkColumns"
+          border
+          data-ui="network-table"
+        >
           <template #state="{ row }">{{ formatNetworkState(row.state) }}</template>
-          <template #empty><VeyEmpty :description="networkEmptyText" /></template>
         </VeyTable>
       </VeyCard>
       <div class="pagination-bar" data-slot="network-pagination">
@@ -636,8 +673,6 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
         />
       </div>
     </div>
-
-    <VeyLoading :loading="activeTab === 'process' ? loadingProcess : loadingNetwork" cover />
   </div>
 </template>
 
@@ -773,15 +808,24 @@ const networkColumns = computed<VeyTableColumn[]>(() => [
   justify-content: center;
 }
 
-@media (max-width: 1024px) {
-  .header {
-    align-items: stretch;
-    flex-direction: column;
-  }
+.snapshot-notice {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vdl-warning);
+  font-size: var(--vdl-font-body-sm);
+}
 
-  .network-summary {
-    align-items: flex-start;
-    flex-wrap: wrap;
-  }
+.tabs,
+.filters,
+.network-summary {
+  flex-shrink: 0;
+}
+
+.table-state {
+  height: 100%;
+  display: grid;
+  place-items: center;
 }
 </style>

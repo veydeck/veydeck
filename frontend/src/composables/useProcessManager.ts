@@ -107,8 +107,11 @@ export const useProcessManager = (nodeId: string) => {
     const params = { ...processQuery }
     const isCurrent = () =>
       !disposed && sequence === processRequestSequence && revision === processQueryRevision
-    if (!processPage.value) processPhase.value = 'initialLoading'
-    else if (!background && !append && processPhase.value !== 'stale') {
+    if (!processPage.value) {
+      // 后台重试不替换用户正在操作的重试按钮。
+      if (!background || processPhase.value !== 'initialError')
+        processPhase.value = 'initialLoading'
+    } else if (!background && !append && processPhase.value !== 'stale') {
       processPhase.value = 'refreshing'
     }
     try {
@@ -183,8 +186,11 @@ export const useProcessManager = (nodeId: string) => {
     const revision = networkQueryRevision
     const requestNodeId = nodeId
     const params = { ...networkQuery }
-    if (!networkPage.value) networkPhase.value = 'initialLoading'
-    else if (!background && networkPhase.value !== 'stale') networkPhase.value = 'refreshing'
+    if (!networkPage.value) {
+      // 后台重试不替换用户正在操作的重试按钮。
+      if (!background || networkPhase.value !== 'initialError')
+        networkPhase.value = 'initialLoading'
+    } else if (!background && networkPhase.value !== 'stale') networkPhase.value = 'refreshing'
     try {
       const response = await scopedApi.listNetworkConnections(params)
       if (

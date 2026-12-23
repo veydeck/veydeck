@@ -2241,15 +2241,16 @@ const en = {
         outcomeUnknown:
           'The submission connection was interrupted; delivery to process {pid} is not yet known',
         loadFailed: 'Failed to load process data',
-        stale: 'Refresh failed. The last successful data is still shown.',
+        stale: 'Showing the last successful sample.',
         processPartial: 'Some process details are unavailable; process coverage is partial.',
         networkPartial:
           'Some network connection sources are unavailable; connection coverage is partial.',
         networkOwnerPartial:
           'The connection list is complete, but some active connections could not be attributed to a process. Process attribution coverage is {coverage}%.',
       },
-      confirmTerminate: 'Confirm sending {signal} signal to process {pid}?',
-      confirmForceKill: 'This will irreversibly force kill process {pid}. Continue?',
+      actionHint: '{action} “{name}” (PID {pid})',
+      confirmTerminate: 'Send the {signal} signal to “{name}” (PID {pid})?',
+      confirmForceKill: 'Force kill “{name}” (PID {pid})? This cannot be undone.',
       forceKillTitle: 'Confirm Force Kill Again',
       forceKillAction: 'Force Kill',
       guardBusy: 'A process signal is being submitted. Wait for the result.',

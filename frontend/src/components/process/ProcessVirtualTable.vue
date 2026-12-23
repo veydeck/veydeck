@@ -182,9 +182,6 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
             :style="{ height: `${(data.length - end) * ROW_HEIGHT}px` }"
           />
         </tr>
-        <tr v-if="!data.length">
-          <td :colspan="columns.length"><slot name="empty" /></td>
-        </tr>
       </tbody>
     </table>
     <div
@@ -195,7 +192,6 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
     >
       <template v-if="loadingMore">{{ t('fileBrowser.loading') }}</template>
       <template v-else-if="loadMoreError">
-        <span role="alert">{{ loadMoreError }}</span>
         <VeyButton size="small" :disabled="busy" @click="emit('loadMore')">{{
           t('common.retry')
         }}</VeyButton>
@@ -249,6 +245,10 @@ th {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+[data-slot='process-row']:is(:hover, :focus-within) > td {
+  background: var(--vdl-bg-hover);
 }
 
 td.fixed-right {
