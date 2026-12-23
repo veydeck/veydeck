@@ -1,23 +1,16 @@
 <script setup lang="ts">
 /**
- * @file ScheduledTaskFormDrawer.vue
+ * @file ScheduledTaskFormDialog.vue
  * @description 计划任务创建/编辑表单；编辑模式明确锁定执行节点。
  */
 
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { ScheduledTaskDetail } from '@/api/generated/scheduled-tasks'
 import { useCronBuilder } from '@/composables/useCronBuilder'
-import {
-  VeyAlert,
-  VeyButton,
-  VeyDrawer,
-  VeyFormItem,
-  VeyInput,
-  VeySelect,
-  VeySwitch,
-  VeyTabs,
-} from '@/components/ui'
+import { VeyButton, VeyFormItem, VeyInput, VeySelect, VeySwitch, VeyTabs } from '@/components/ui'
+import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
+import { useToastStore } from '@/stores/toast'
 
 export interface ScheduledTaskFormValue {
   name: string
@@ -40,12 +33,14 @@ const props = defineProps<{
   saving: boolean
 }>()
 const emit = defineEmits<{
-  'update:modelValue': [value: boolean]
+  dirty: [value: boolean]
+  close: []
   submit: [value: ScheduledTaskFormValue]
 }>()
 
 const { t } = useI18n()
-const validationError = ref('')
+const notifications = useToastStore()
+const baseline = ref('')
 const form = reactive({
   name: '',
   description: '',
@@ -70,7 +65,6 @@ const {
 
 /** 每次打开按模式装载表单，避免上一个任务的数据残留。 */
 const initialize = () => {
-  validationError.value = ''
   if (props.mode === 'edit' && props.detail) {
     form.name = props.detail.name
     form.description = props.detail.description ?? ''
@@ -94,25 +88,52 @@ const initialize = () => {
   resetCron()
 }
 
+const snapshot = computed(() => JSON.stringify([form, cronExprForSubmit.value]))
 watch(
-  () => [props.modelValue, props.mode, props.detail?.taskId, props.defaultNodeId],
-  () => {
-    if (props.modelValue) initialize()
+  () => props.modelValue,
+  (visible) => {
+    if (!visible) return
+    initialize()
+    baseline.value = snapshot.value
   },
+  { immediate: true },
+)
+watch(
+  () => props.modelValue && snapshot.value !== baseline.value,
+  (dirty) => emit('dirty', dirty),
 )
 
-const close = () => emit('update:modelValue', false)
+/** 无法转换时保留当前表达式和输入模式。 */
+const changeMode = (mode: string | number) => {
+  if (!switchCronMode(mode as 'simple' | 'advanced')) {
+    notifications.warning(
+      t(
+        cronMode.value === 'advanced'
+          ? 'app.taskScheduler.messages.customCron'
+          : 'app.taskScheduler.messages.invalidCron',
+      ),
+    )
+  }
+}
 const submit = () => {
-  validationError.value = ''
-  if (!form.name.trim()) validationError.value = t('app.taskScheduler.messages.nameRequired')
-  else if (!form.nodeId) validationError.value = t('app.taskScheduler.messages.nodeRequired')
-  else if (!form.timeZone.trim())
-    validationError.value = t('app.taskScheduler.messages.timeZoneRequired')
-  else if (cronExprForSubmit.value.trim().split(/\s+/).length !== 5)
-    validationError.value = t('app.taskScheduler.messages.invalidCron')
-  else if (!form.command.trim())
-    validationError.value = t('app.taskScheduler.messages.commandRequired')
-  if (validationError.value) return
+  if (props.saving) return
+  let validationError = ''
+  if (!form.name.trim()) validationError = t('app.taskScheduler.messages.nameRequired')
+  else if (!form.nodeId) validationError = t('app.taskScheduler.messages.nodeRequired')
+  else if (!form.timeZone.trim()) validationError = t('app.taskScheduler.messages.timeZoneRequired')
+  else if (
+    !Number.isInteger(Number(form.timeoutSeconds)) ||
+    Number(form.timeoutSeconds) < 1 ||
+    Number(form.timeoutSeconds) > 86400
+  )
+    validationError = t('app.taskScheduler.messages.invalidTimeout')
+  else if (
+    (cronMode.value === 'simple' && !cronSummary.value) ||
+    cronExprForSubmit.value.trim().split(/\s+/).length !== 5
+  )
+    validationError = t('app.taskScheduler.messages.invalidCron')
+  else if (!form.command.trim()) validationError = t('app.taskScheduler.messages.commandRequired')
+  if (validationError) return notifications.warning(validationError)
 
   emit('submit', {
     name: form.name.trim(),
@@ -129,8 +150,10 @@ const submit = () => {
 </script>
 
 <template>
-  <VeyDrawer
-    :model-value="modelValue"
+  <ApplicationDialog
+    :visible="modelValue"
+    :close-disabled="saving"
+    initial-focus-selector="#scheduled-task-name"
     data-ui="form"
     :title="
       mode === 'create'
@@ -138,13 +161,13 @@ const submit = () => {
         : t('app.taskScheduler.form.editTitle')
     "
     width="680px"
-    @update:model-value="emit('update:modelValue', $event)"
+    @close="emit('close')"
   >
-    <div class="task-form" data-slot="content">
-      <VeyAlert v-if="validationError" type="error" :title="validationError" show-icon />
+    <div class="task-form" data-slot="content" :inert="saving">
       <div class="form-grid">
         <VeyFormItem :label="t('app.taskScheduler.form.name')" for="scheduled-task-name" required>
           <VeyInput
+            :disabled="saving"
             id="scheduled-task-name"
             v-model="form.name"
             name="scheduledTaskName"
@@ -157,7 +180,7 @@ const submit = () => {
             v-model="form.nodeId"
             name="scheduledTaskNode"
             :options="nodeOptions"
-            :disabled="mode === 'edit'"
+            :disabled="saving || mode === 'edit'"
           />
           <span v-if="mode === 'edit'" class="field-hint">
             {{ t('app.taskScheduler.form.nodeMigrationHint') }}
@@ -169,6 +192,7 @@ const submit = () => {
           for="scheduled-task-description"
         >
           <VeyInput
+            :disabled="saving"
             id="scheduled-task-description"
             v-model="form.description"
             name="scheduledTaskDescription"
@@ -184,6 +208,7 @@ const submit = () => {
           :hint="t('app.taskScheduler.form.timeZoneHint')"
         >
           <VeyInput
+            :disabled="saving"
             id="scheduled-task-time-zone"
             v-model="form.timeZone"
             name="scheduledTaskTimeZone"
@@ -196,6 +221,7 @@ const submit = () => {
           required
         >
           <VeyInput
+            :disabled="saving"
             id="scheduled-task-timeout"
             v-model="form.timeoutSeconds"
             name="scheduledTaskTimeout"
@@ -208,12 +234,12 @@ const submit = () => {
 
       <div class="schedule-editor" data-ui="schedule-form">
         <VeyTabs
-          v-model="cronMode"
+          :model-value="cronMode"
           :tabs="[
             { name: 'simple', label: t('app.taskScheduler.form.simpleMode') },
             { name: 'advanced', label: t('app.taskScheduler.form.advancedMode') },
           ]"
-          @change="(modeValue) => switchCronMode(modeValue as 'simple' | 'advanced')"
+          @update:model-value="changeMode"
         />
         <div v-if="cronMode === 'simple'" class="form-grid schedule-fields">
           <VeyFormItem
@@ -241,6 +267,7 @@ const submit = () => {
             for="scheduled-task-interval"
           >
             <VeyInput
+              :disabled="saving"
               id="scheduled-task-interval"
               v-model="simpleCron.intervalMinutes"
               name="scheduledTaskInterval"
@@ -255,6 +282,7 @@ const submit = () => {
             for="scheduled-task-minute"
           >
             <VeyInput
+              :disabled="saving"
               id="scheduled-task-minute"
               v-model="simpleCron.minute"
               name="scheduledTaskMinute"
@@ -269,6 +297,7 @@ const submit = () => {
             for="scheduled-task-hour"
           >
             <VeyInput
+              :disabled="saving"
               id="scheduled-task-hour"
               v-model="simpleCron.hour"
               name="scheduledTaskHour"
@@ -297,6 +326,7 @@ const submit = () => {
           :hint="t('app.taskScheduler.form.cronHint')"
         >
           <VeyInput
+            :disabled="saving"
             id="scheduled-task-cron"
             v-model="advancedCronExpr"
             name="scheduledTaskCron"
@@ -316,6 +346,7 @@ const submit = () => {
         :hint="t('app.taskScheduler.form.commandHint')"
       >
         <VeyInput
+          :disabled="saving"
           id="scheduled-task-command"
           v-model="form.command"
           name="scheduledTaskCommand"
@@ -350,13 +381,13 @@ const submit = () => {
     </div>
     <template #footer>
       <div class="drawer-actions" data-slot="footer">
-        <VeyButton @click="close">{{ t('common.cancel') }}</VeyButton>
+        <VeyButton :disabled="saving" @click="emit('close')">{{ t('common.cancel') }}</VeyButton>
         <VeyButton type="primary" :loading="saving" @click="submit">
           {{ t('common.save') }}
         </VeyButton>
       </div>
     </template>
-  </VeyDrawer>
+  </ApplicationDialog>
 </template>
 
 <style scoped>
@@ -409,6 +440,7 @@ const submit = () => {
 }
 
 .schedule-preview code {
+  overflow-wrap: anywhere;
   font-family: var(--vdl-font-mono);
 }
 

@@ -178,4 +178,89 @@ describe('useTaskScheduler', () => {
     await flushPromises()
     wrapper.unmount()
   })
+
+  it('切换目标和关闭详情时废弃旧请求与输出', async () => {
+    const wrapper = mountHarness()
+    const detail = {
+      ...summary('a'),
+      execution: {
+        kind: 'shell' as const,
+        command: 'example',
+        timeoutSeconds: 30,
+        preventOverlap: true,
+      },
+    }
+    api.detail.mockResolvedValueOnce(response(detail))
+    await wrapper.vm.loadDetail('a')
+    expect(wrapper.vm.detail?.taskId).toBe('a')
+    api.detail.mockRejectedValueOnce(new Error('failed'))
+    await wrapper.vm.loadDetail('b')
+    expect(wrapper.vm.detail).toBeNull()
+    api.detail.mockResolvedValueOnce(response(detail))
+    const pending = wrapper.vm.loadDetail('a')
+    wrapper.vm.clearDetail()
+    await pending
+    expect(wrapper.vm.detail).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('翻页失败保留页码，筛选从首页重新加载', async () => {
+    const wrapper = mountHarness()
+    await flushPromises()
+    api.list.mockResolvedValueOnce(response({ ...page([summary('b')]), page: 2, total: 51 }))
+    await wrapper.vm.loadPage(2)
+    api.list.mockRejectedValueOnce(new Error('failed'))
+    await wrapper.vm.loadPage(1)
+    expect(wrapper.vm.currentPage).toBe(2)
+    expect(wrapper.vm.tasks[0]?.taskId).toBe('b')
+    wrapper.vm.filters.keyword = 'abc'
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(api.list.mock.calls.at(-1)?.[0]).toMatchObject({ page: 1, keyword: 'abc' })
+    expect(wrapper.vm.currentPage).toBe(1)
+    wrapper.unmount()
+  })
+
+  it('输出按字节偏移续载，失败和重试均不丢失已读内容', async () => {
+    const wrapper = mountHarness()
+    const chunk = {
+      runId: 'r',
+      content: '前',
+      offsetBytes: 0,
+      nextOffsetBytes: 3,
+      sizeBytes: 6,
+      truncated: false,
+    }
+    api.runOutput
+      .mockResolvedValueOnce(response(chunk))
+      .mockRejectedValueOnce(new Error('failed'))
+      .mockResolvedValueOnce(
+        response({ ...chunk, offsetBytes: 3, content: '后', nextOffsetBytes: undefined }),
+      )
+    await wrapper.vm.loadOutput('a', 'r')
+    await wrapper.vm.loadOutput('a', 'r', 3)
+    expect(wrapper.vm.output?.content).toBe('前')
+    await wrapper.vm.loadOutput('a', 'r', 3)
+    expect(wrapper.vm.output?.content).toBe('前后')
+    wrapper.vm.clearDetail()
+    expect(wrapper.vm.output).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('恢复跟踪失败后继续轮询，其他已完成项可以独立移除', async () => {
+    const key = 'veydeck.scheduledTasks.activeTracking'
+    sessionStorage.setItem(key, JSON.stringify({ operations: ['a', 'b'] }))
+    api.operation
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(response({ ...operation(), operationId: 'b', status: 'succeeded' }))
+      .mockResolvedValueOnce(response({ ...operation(), operationId: 'a', status: 'succeeded' }))
+    const wrapper = mountHarness()
+    await flushPromises()
+    expect(wrapper.vm.trackingFailed).toBe(true)
+    expect(JSON.parse(sessionStorage.getItem(key)!).operations).toEqual(['a'])
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(wrapper.vm.trackingFailed).toBe(false)
+    expect(JSON.parse(sessionStorage.getItem(key)!).operations).toEqual([])
+    wrapper.unmount()
+  })
 })

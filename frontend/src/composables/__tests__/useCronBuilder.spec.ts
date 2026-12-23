@@ -46,4 +46,21 @@ describe('useCronBuilder', () => {
     expect(wrapper.vm.simpleCron.weekday).toBe(1)
     expect(wrapper.vm.cronExprForSubmit).toBe('15 8 * * 1')
   })
+
+  it('模式切换与预览使用当前表达式，复杂计划不回退到默认值', () => {
+    const wrapper = mountHarness()
+    const vm = wrapper.vm
+    vm.simpleCron.intervalMinutes = 17
+    vm.switchCronMode('advanced')
+    expect(vm.advancedCronExpr).toBe('*/17 * * * *')
+    vm.advancedCronExpr = '5 2 * * *'
+    expect(vm.cronSummary).toBe('每天 2:05 执行')
+    vm.switchCronMode('simple')
+    expect(vm.simpleCron.type).toBe('daily')
+    expect(vm.simpleCron.minute).toBe(5)
+    vm.loadCron('0 0 1 * *')
+    expect(vm.switchCronMode('simple')).toBe(false)
+    expect(vm.cronExprForSubmit).toBe('0 0 1 * *')
+    wrapper.unmount()
+  })
 })

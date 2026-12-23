@@ -50,12 +50,14 @@ export function useTaskScheduler() {
   const nodes = ref<NodeSummaryResponse[]>([])
   const tasks = ref<ScheduledTaskSummary[]>([])
   const total = ref(0)
+  const currentPage = ref(1)
+  const runsPage = ref(1)
+  const trackingFailed = ref(false)
   const filters = reactive({
     nodeId: '',
     keyword: '',
     enabled: undefined as boolean | undefined,
     deploymentStatus: '',
-    page: 1,
     pageSize: 50,
     sortBy: 'updatedAt' as 'name' | 'nextRunAt' | 'updatedAt',
     sortOrder: 'desc' as 'asc' | 'desc',
@@ -104,11 +106,15 @@ export function useTaskScheduler() {
       keyword: filters.keyword.trim(),
       enabled: filters.enabled,
       deploymentStatus: filters.deploymentStatus,
-      page: filters.page,
       pageSize: filters.pageSize,
       sortBy: filters.sortBy,
       sortOrder: filters.sortOrder,
     })
+
+  const committedCriteria = ref('')
+  const criteriaPending = computed(() => committedCriteria.value !== criteriaKey())
+  /** 仅在筛选条件与已显示数据一致时保留页码。 */
+  const refreshTasks = () => loadPage(criteriaPending.value ? 1 : currentPage.value)
 
   /** 独立加载节点选项。 */
   const refreshNodes = async () => {
@@ -117,7 +123,7 @@ export function useTaskScheduler() {
       ...nodesState.value,
       initialLoading: !hasData,
       refreshing: hasData,
-      error: hasData ? '' : nodesState.value.error,
+      error: '',
       warning: '',
     }
     try {
@@ -143,7 +149,9 @@ export function useTaskScheduler() {
   }
 
   /** 获取任务摘要；节点、筛选快照与请求序列共同决定响应是否可提交。 */
-  const refreshTasks = async () => {
+  const loadPage = async (requestedPage: number): Promise<void> => {
+    if (searchTimer !== null) window.clearTimeout(searchTimer)
+    searchTimer = null
     listController?.abort()
     const controller = new AbortController()
     listController = controller
@@ -154,7 +162,7 @@ export function useTaskScheduler() {
       ...listState.value,
       initialLoading: !hasData,
       refreshing: hasData,
-      error: hasData ? '' : listState.value.error,
+      error: '',
       warning: '',
     }
     try {
@@ -165,7 +173,7 @@ export function useTaskScheduler() {
             keyword: filters.keyword.trim() || undefined,
             enabled: filters.enabled,
             deploymentStatus: filters.deploymentStatus || undefined,
-            page: filters.page,
+            page: requestedPage,
             pageSize: filters.pageSize,
             sortBy: filters.sortBy,
             sortOrder: filters.sortOrder,
@@ -175,6 +183,10 @@ export function useTaskScheduler() {
         t('app.taskScheduler.messages.loadTasksFailed'),
       )
       if (!mounted || sequence !== listSequence || key !== criteriaKey()) return
+      const lastPage = Math.max(1, Math.ceil(page.total / filters.pageSize))
+      if (requestedPage > lastPage) return loadPage(lastPage)
+      currentPage.value = page.page
+      committedCriteria.value = key
       tasks.value = page.items
       total.value = page.total
       listState.value = {
@@ -197,8 +209,30 @@ export function useTaskScheduler() {
     }
   }
 
+  /** 关闭抽屉也要作废请求，避免延迟响应影响下一次打开。 */
+  const clearOutput = () => {
+    outputSequence++
+    outputController?.abort()
+    output.value = null
+    outputState.value = requestState()
+  }
+  const clearDetail = () => {
+    detailSequence++
+    runsSequence++
+    detailController?.abort()
+    runsController?.abort()
+    detail.value = null
+    detailState.value = requestState()
+    runs.value = []
+    runsPage.value = 1
+    runsTotal.value = 0
+    runsState.value = requestState()
+    clearOutput()
+  }
+
   /** 按需加载任务详情，旧详情请求不能覆盖新选择。 */
   const loadDetail = async (taskId: string) => {
+    detail.value = null
     detailController?.abort()
     const controller = new AbortController()
     detailController = controller
@@ -210,6 +244,7 @@ export function useTaskScheduler() {
         t('app.taskScheduler.messages.loadDetailFailed'),
       )
       if (!mounted || sequence !== detailSequence) return null
+      if (value.taskId !== taskId) throw new Error(t('app.taskScheduler.messages.loadDetailFailed'))
       detail.value = value
       detailState.value = { ...requestState(), loadedAt: new Date() }
       return value
@@ -229,20 +264,26 @@ export function useTaskScheduler() {
     const controller = new AbortController()
     runsController = controller
     const sequence = ++runsSequence
-    runsState.value = { ...requestState(), initialLoading: true }
+    const refreshing = runsState.value.loadedAt !== null
+    runsState.value = { ...runsState.value, error: '', initialLoading: !refreshing, refreshing }
     try {
       const value = unwrap(
         await taskApi.listRuns(taskId, page, pageSize, controller.signal),
         t('app.taskScheduler.messages.loadRunsFailed'),
       )
       if (!mounted || sequence !== runsSequence) return
+      if (value.items.some((item) => item.taskId !== taskId))
+        throw new Error(t('app.taskScheduler.messages.loadRunsFailed'))
+      runsPage.value = value.page
       runs.value = value.items
       runsTotal.value = value.total
       runsState.value = { ...requestState(), loadedAt: new Date(value.loadedAt) }
     } catch (error) {
       if (isAbort(error) || !mounted || sequence !== runsSequence) return
       runsState.value = {
-        ...requestState(),
+        ...runsState.value,
+        initialLoading: false,
+        refreshing: false,
         error: errorMessage(error, t('app.taskScheduler.messages.loadRunsFailed')),
       }
     }
@@ -250,18 +291,29 @@ export function useTaskScheduler() {
 
   /** 分页读取受限输出；切换运行记录时旧输出不会被提交。 */
   const loadOutput = async (taskId: string, runId: string, offsetBytes = 0) => {
+    if (!offsetBytes) clearOutput()
+    const previous = output.value
+    if (offsetBytes && (previous?.runId !== runId || previous.nextOffsetBytes !== offsetBytes))
+      return null
     outputController?.abort()
     const controller = new AbortController()
     outputController = controller
     const sequence = ++outputSequence
-    outputState.value = { ...requestState(), initialLoading: true }
+    outputState.value = { ...requestState(), initialLoading: !previous, refreshing: !!previous }
     try {
       const value = unwrap(
         await taskApi.runOutput(taskId, runId, offsetBytes, 65_536, controller.signal),
         t('app.taskScheduler.messages.loadOutputFailed'),
       )
       if (!mounted || sequence !== outputSequence) return null
-      output.value = value
+      if (
+        value.runId !== runId ||
+        value.offsetBytes !== offsetBytes ||
+        (value.nextOffsetBytes !== undefined && value.nextOffsetBytes <= offsetBytes)
+      ) {
+        throw new Error(t('app.taskScheduler.messages.loadOutputFailed'))
+      }
+      output.value = { ...value, content: (previous?.content ?? '') + value.content }
       outputState.value = { ...requestState(), loadedAt: new Date() }
       return value
     } catch (error) {
@@ -290,67 +342,72 @@ export function useTaskScheduler() {
     }
   }
 
+  // 恢复时可能暂时拿不到实体，单独保存待查询的标识，避免部分成功覆盖未恢复项。
+  const operationIds = new Set<string>()
+  const runIds = new Map<string, string>()
+  const batchIds = new Set<string>()
   const persistTracking = () => {
-    const operations = Object.values(trackedOperations.value)
-      .filter((item) => !terminalOperationStatuses.has(item.status))
-      .map((item) => item.operationId)
-    const activeRuns = Object.values(trackedRuns.value)
-      .filter((item) => !terminalRunStatuses.has(item.status))
-      .map((item) => ({ taskId: item.taskId, runId: item.runId }))
-    const batches = Object.values(trackedBatches.value)
-      .filter((item) => !terminalOperationStatuses.has(item.status))
-      .map((item) => item.batchId)
-    sessionStorage.setItem(TRACKING_KEY, JSON.stringify({ operations, runs: activeRuns, batches }))
+    sessionStorage.setItem(
+      TRACKING_KEY,
+      JSON.stringify({
+        operations: [...operationIds],
+        runs: Array.from(runIds, ([runId, taskId]) => ({ runId, taskId })),
+        batches: [...batchIds],
+      }),
+    )
   }
 
   const schedulePoll = () => {
     if (pollTimer !== null) window.clearTimeout(pollTimer)
-    const hasActive =
-      Object.values(trackedOperations.value).some(
-        (item) => !terminalOperationStatuses.has(item.status),
-      ) ||
-      Object.values(trackedRuns.value).some((item) => !terminalRunStatuses.has(item.status)) ||
-      Object.values(trackedBatches.value).some(
-        (item) => !terminalOperationStatuses.has(item.status),
-      )
-    if (mounted && !document.hidden && hasActive) {
+    if (mounted && !document.hidden && (operationIds.size || runIds.size || batchIds.size)) {
       pollTimer = window.setTimeout(pollTracked, POLL_INTERVAL_MS)
     }
   }
 
-  /** 活动运行与后台操作串行轮询，请求完成后才安排下一轮。 */
+  /** 单项失败只保留该项等待重试，其余跟踪项仍可推进。 */
   const pollTracked = async () => {
     if (polling || !mounted || document.hidden) return
     polling = true
     let reachedTerminal = false
-    try {
-      for (const item of Object.values(trackedOperations.value)) {
-        if (terminalOperationStatuses.has(item.status)) continue
-        const response = await taskApi.operation(item.operationId)
-        if (response.success && response.data) {
-          trackedOperations.value = {
-            ...trackedOperations.value,
-            [item.operationId]: response.data,
+    let failed = false
+    const poll = async <T extends { status: string }>(
+      ids: Set<string> | Map<string, string>,
+      records: Record<string, T>,
+      terminal: Set<string>,
+      request: (id: string) => Promise<{ success: boolean; data?: T }>,
+    ) => {
+      for (const id of [...ids.keys()]) {
+        if (!mounted || document.hidden) return
+        const previous = records[id]
+        try {
+          const response = await request(id)
+          if (!mounted || records[id] !== previous) continue
+          if (!response.success || !response.data) {
+            failed = true
+            continue
           }
-          reachedTerminal ||= terminalOperationStatuses.has(response.data.status)
+          records[id] = response.data
+          if (terminal.has(response.data.status)) {
+            ids.delete(id)
+            reachedTerminal = true
+          }
+        } catch {
+          failed = true
         }
       }
-      for (const item of Object.values(trackedRuns.value)) {
-        if (terminalRunStatuses.has(item.status)) continue
-        const response = await taskApi.runDetail(item.taskId, item.runId)
-        if (response.success && response.data) {
-          trackedRuns.value = { ...trackedRuns.value, [item.runId]: response.data }
-          reachedTerminal ||= terminalRunStatuses.has(response.data.status)
-        }
-      }
-      for (const item of Object.values(trackedBatches.value)) {
-        if (terminalOperationStatuses.has(item.status)) continue
-        const response = await taskApi.batch(item.batchId)
-        if (response.success && response.data) {
-          trackedBatches.value = { ...trackedBatches.value, [item.batchId]: response.data }
-          reachedTerminal ||= terminalOperationStatuses.has(response.data.status)
-        }
-      }
+    }
+    try {
+      await poll(operationIds, trackedOperations.value, terminalOperationStatuses, (id) =>
+        taskApi.operation(id),
+      )
+      await poll(runIds, trackedRuns.value, terminalRunStatuses, (id) =>
+        taskApi.runDetail(runIds.get(id)!, id),
+      )
+      await poll(batchIds, trackedBatches.value, terminalOperationStatuses, (id) =>
+        taskApi.batch(id),
+      )
+      if (!mounted) return
+      trackingFailed.value = failed
       persistTracking()
       if (reachedTerminal) await refreshTasks()
     } finally {
@@ -360,20 +417,23 @@ export function useTaskScheduler() {
   }
 
   const trackOperation = (operation: ScheduledTaskOperation) => {
-    trackedOperations.value = {
-      ...trackedOperations.value,
-      [operation.operationId]: operation,
-    }
+    trackedOperations.value[operation.operationId] = operation
+    if (terminalOperationStatuses.has(operation.status)) operationIds.delete(operation.operationId)
+    else operationIds.add(operation.operationId)
     persistTracking()
     schedulePoll()
   }
   const trackRun = (run: ScheduledTaskRun) => {
-    trackedRuns.value = { ...trackedRuns.value, [run.runId]: run }
+    trackedRuns.value[run.runId] = run
+    if (terminalRunStatuses.has(run.status)) runIds.delete(run.runId)
+    else runIds.set(run.runId, run.taskId)
     persistTracking()
     schedulePoll()
   }
   const trackBatch = (batch: ScheduledTaskBatch) => {
-    trackedBatches.value = { ...trackedBatches.value, [batch.batchId]: batch }
+    trackedBatches.value[batch.batchId] = batch
+    if (terminalOperationStatuses.has(batch.status)) batchIds.delete(batch.batchId)
+    else batchIds.add(batch.batchId)
     persistTracking()
     schedulePoll()
   }
@@ -474,21 +534,17 @@ export function useTaskScheduler() {
         runs?: Array<{ taskId: string; runId: string }>
         batches?: string[]
       }
-      for (const operationId of saved.operations ?? []) {
-        const response = await taskApi.operation(operationId)
-        if (response.success && response.data) trackOperation(response.data)
-      }
-      for (const item of saved.runs ?? []) {
-        const response = await taskApi.runDetail(item.taskId, item.runId)
-        if (response.success && response.data) trackRun(response.data)
-      }
-      for (const batchId of saved.batches ?? []) {
-        const response = await taskApi.batch(batchId)
-        if (response.success && response.data) trackBatch(response.data)
-      }
+      for (const id of saved.operations ?? []) operationIds.add(id)
+      for (const item of saved.runs ?? []) runIds.set(item.runId, item.taskId)
+      for (const id of saved.batches ?? []) batchIds.add(id)
     } catch {
+      operationIds.clear()
+      runIds.clear()
+      batchIds.clear()
       sessionStorage.removeItem(TRACKING_KEY)
+      return
     }
+    if (operationIds.size || runIds.size || batchIds.size) await pollTracked()
   }
 
   const handleVisibility = () => {
@@ -506,7 +562,6 @@ export function useTaskScheduler() {
       filters.keyword,
       filters.enabled,
       filters.deploymentStatus,
-      filters.page,
       filters.pageSize,
       filters.sortBy,
       filters.sortOrder,
@@ -563,6 +618,13 @@ export function useTaskScheduler() {
     tasks,
     total,
     filters,
+    criteriaPending,
+    currentPage,
+    loadPage,
+    runsPage,
+    trackingFailed,
+    clearDetail,
+    clearOutput,
     nodesState,
     listState,
     detailState,

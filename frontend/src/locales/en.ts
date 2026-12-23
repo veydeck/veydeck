@@ -2648,10 +2648,11 @@ const en = {
         lastSyncedAt: 'Last Deployed',
         command: 'Execution Command',
       },
-      delete: {
-        confirmTitle: 'Delete Task',
-        confirmMessage: 'Delete task “{name}”? Removal runs as a trackable background operation.',
-        confirmAction: 'Confirm Delete',
+      impact: {
+        enable: 'These {count} tasks will run on schedule.',
+        disable: 'Automatic scheduling will stop for these {count} tasks.',
+        run: 'Run these {count} tasks now on the listed nodes?',
+        remove: 'Permanently delete these {count} tasks?',
       },
       migration: {
         title: 'Migrate Execution Node',
@@ -2665,6 +2666,7 @@ const en = {
         empty: 'No run history',
         seconds: '{seconds} sec',
         output: 'Output Summary',
+        more: 'Load more output',
         outputTitle: 'Run Output Summary',
         outputTruncated: 'Output exceeded the retention limit and was truncated.',
         columns: {
@@ -2680,11 +2682,9 @@ const en = {
         result: 'Submission Result',
         operationCreated: 'Background operation created',
         runCreated: 'Run created',
-        removeTitle: 'Confirm Batch Delete',
-        removeConfirm: 'Delete {count} selected tasks? Each result remains individually trackable.',
       },
       activity: {
-        summary: 'Tracking {operations} background operations and {runs} runs.',
+        summary: 'Operations {operations} · Runs {runs} · Batches {batches}',
       },
       pagination: {
         total: '{total} tasks',
@@ -2699,7 +2699,14 @@ const en = {
         loadDetailFailed: 'Failed to load task details',
         loadRunsFailed: 'Failed to load run history',
         loadOutputFailed: 'Failed to load run output',
-        refreshWarning: 'Refresh failed; previously loaded data was kept',
+        dirty: 'Unsaved task changes',
+        saving: 'Saving task',
+        discard: 'Discard changes',
+        discardPrompt: 'Closing will discard unsaved changes. Continue?',
+        invalidTimeout: 'Enter a whole number between 1 and 86400 seconds',
+        customCron: 'This expression requires advanced mode.',
+        pollFailed: 'Could not update task progress. Retrying automatically.',
+        targetsChanged: 'Tasks changed. Select and confirm again.',
         saveAccepted: 'Task change submitted',
         saveFailed: 'Failed to save task',
         toggleFailed: 'Failed to update status',

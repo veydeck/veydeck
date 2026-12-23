@@ -4,7 +4,7 @@
  * @description 计划任务详情、执行记录和受限输出摘要。
  */
 
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type {
   ScheduledTaskDetail,
@@ -20,6 +20,7 @@ import {
   VeyDrawer,
   VeyEmpty,
   VeyLoading,
+  VeyPagination,
   VeyTable,
   VeyTabs,
   VeyTag,
@@ -32,6 +33,8 @@ const props = defineProps<{
   detail: ScheduledTaskDetail | null
   detailState: TaskRequestState
   runs: ScheduledTaskRun[]
+  runsPage: number
+  runsTotal: number
   runsState: TaskRequestState
   output: ScheduledTaskRunOutput | null
   outputState: TaskRequestState
@@ -39,13 +42,34 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
-  output: [run: ScheduledTaskRun]
+  output: [run: ScheduledTaskRun, offset?: number]
+  clearOutput: []
+  retryDetail: []
+  page: [page: number]
   cancel: [run: ScheduledTaskRun]
 }>()
 
 const { t } = useI18n()
 const activeTab = ref('detail')
 const outputVisible = ref(false)
+const currentRun = ref<ScheduledTaskRun | null>(null)
+watch(
+  () => [props.modelValue, props.task?.taskId],
+  () => {
+    activeTab.value = 'detail'
+    outputVisible.value = false
+  },
+)
+watch(activeTab, (tab) => {
+  if (tab === 'runs' && !props.runsState.loadedAt && !props.runsState.initialLoading)
+    emit('page', 1)
+})
+watch(outputVisible, (visible) => {
+  if (!visible) {
+    currentRun.value = null
+    emit('clearOutput')
+  }
+})
 const runColumns = computed<VeyTableColumn[]>(() => [
   {
     prop: 'queuedAt',
@@ -132,7 +156,9 @@ const detailItems = computed(() => {
   ]
 })
 
+/** 两层抽屉都会响应 Escape，查看输出期间仅允许关闭内层。 */
 const openOutput = (run: ScheduledTaskRun) => {
+  currentRun.value = run
   outputVisible.value = true
   emit('output', run)
 }
@@ -144,7 +170,7 @@ const openOutput = (run: ScheduledTaskRun) => {
     data-ui="runs"
     :title="task?.name ?? t('app.taskScheduler.detail.title')"
     width="860px"
-    @update:model-value="emit('update:modelValue', $event)"
+    @update:model-value="!currentRun && emit('update:modelValue', $event)"
   >
     <div class="detail-content" data-slot="detail">
       <VeyTabs
@@ -167,12 +193,16 @@ const openOutput = (run: ScheduledTaskRun) => {
           <span class="block-title">{{ t('app.taskScheduler.detail.command') }}</span>
           <pre>{{ detail.execution.command }}</pre>
         </div>
-        <VeyEmpty v-else-if="detailState.error" :description="detailState.error" />
+        <div v-else-if="detailState.error" class="centered">
+          <VeyButton @click="emit('retryDetail')">{{
+            t('app.taskScheduler.actions.retry')
+          }}</VeyButton>
+        </div>
         <VeyLoading :loading="detailState.initialLoading" cover />
       </template>
       <template v-else>
         <div class="runs-shell">
-          <VeyTable :data="runs" :columns="runColumns" row-key="runId" border>
+          <VeyTable v-if="runs.length" :data="runs" :columns="runColumns" row-key="runId" border>
             <template #queuedAt="{ row }: { row: ScheduledTaskRun }">
               {{ formatTime(row.queuedAt) }}
             </template>
@@ -202,12 +232,21 @@ const openOutput = (run: ScheduledTaskRun) => {
                 </VeyButton>
               </div>
             </template>
-            <template #empty>
-              <VeyEmpty :description="t('app.taskScheduler.runs.empty')" />
-            </template>
           </VeyTable>
+          <div class="centered" v-else-if="!runsState.initialLoading">
+            <VeyButton v-if="runsState.error" @click="emit('page', runsPage)">{{
+              t('app.taskScheduler.actions.retry')
+            }}</VeyButton>
+            <VeyEmpty v-else :description="t('app.taskScheduler.runs.empty')" />
+          </div>
           <VeyLoading :loading="runsState.initialLoading" cover />
         </div>
+        <VeyPagination
+          v-if="runsTotal > 50"
+          :current-page="runsPage"
+          :total-pages="Math.ceil(runsTotal / 50)"
+          @page-change="emit('page', $event)"
+        />
       </template>
     </div>
   </VeyDrawer>
@@ -226,7 +265,19 @@ const openOutput = (run: ScheduledTaskRun) => {
         show-icon
       />
       <pre v-if="output">{{ output.content }}</pre>
-      <VeyEmpty v-else-if="outputState.error" :description="outputState.error" />
+      <div
+        v-if="currentRun && (outputState.error || output?.nextOffsetBytes)"
+        :class="{ centered: !output }"
+      >
+        <VeyButton
+          :loading="outputState.refreshing"
+          @click="emit('output', currentRun, output?.nextOffsetBytes)"
+        >
+          {{
+            t(outputState.error ? 'app.taskScheduler.actions.retry' : 'app.taskScheduler.runs.more')
+          }}
+        </VeyButton>
+      </div>
       <VeyLoading :loading="outputState.initialLoading" cover />
     </div>
   </VeyDrawer>
@@ -243,9 +294,19 @@ const openOutput = (run: ScheduledTaskRun) => {
   gap: var(--vdl-space-3);
 }
 
+.detail-content {
+  height: 100%;
+}
+.centered {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  height: 100%;
+}
 .runs-shell {
   position: relative;
-  min-height: 260px;
+  min-height: 0;
+  flex: 1;
   overflow: auto;
   border: 1px solid var(--vdl-border-default);
   border-radius: var(--vdl-radius-md);
@@ -272,7 +333,7 @@ const openOutput = (run: ScheduledTaskRun) => {
 
 .output-content pre {
   flex: 1;
-  min-height: 240px;
+  min-height: 0;
 }
 
 .block-title {

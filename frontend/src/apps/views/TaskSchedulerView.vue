@@ -4,7 +4,7 @@
  * @description 自定义计划任务列表及领域操作编排。
  */
 
-import { computed, ref } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type {
   CreateScheduledTaskRequest,
@@ -14,7 +14,9 @@ import type {
   UpdateScheduledTaskRequest,
 } from '@/api/generated/scheduled-tasks'
 import { useTaskScheduler } from '@/composables/useTaskScheduler'
-import { useConfirmationModalStore } from '@/stores/confirmation-modal'
+import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
+import ApplicationConfirmationDialog from '@/components/layout/ApplicationConfirmationDialog.vue'
+import { useWindowManagerStore } from '@/stores/window-manager'
 import { useToastStore } from '@/stores/toast'
 import {
   VeyActionMenu,
@@ -31,21 +33,23 @@ import {
   VeyTable,
   VeyTag,
 } from '@/components/ui'
-import VeyIcon from '@/components/icons/VeyIcon.vue'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 import ScheduledTaskDetailDrawer from './task-scheduler/ScheduledTaskDetailDrawer.vue'
-import ScheduledTaskFormDrawer, {
+import ScheduledTaskFormDialog, {
   type ScheduledTaskFormValue,
-} from './task-scheduler/ScheduledTaskFormDrawer.vue'
+} from './task-scheduler/ScheduledTaskFormDialog.vue'
 
-defineProps<{
+const props = defineProps<{
+  windowId?: string
   isMaximized?: boolean
   payload?: Record<string, unknown>
 }>()
 
 const { t } = useI18n()
 const notifications = useToastStore()
-const confirmation = useConfirmationModalStore()
+const { confirmationState, showConfirmation, handleConfirmationResponse } =
+  useApplicationConfirmation()
+const windowStore = useWindowManagerStore()
 const scheduler = useTaskScheduler()
 const selectedTaskIds = ref<string[]>([])
 const formVisible = ref(false)
@@ -58,6 +62,128 @@ const migrationTask = ref<ScheduledTaskSummary | null>(null)
 const migrationTargetNodeId = ref('')
 const batchVisible = ref(false)
 const currentBatchId = ref('')
+
+const dirty = ref(false)
+const saving = computed(() =>
+  scheduler.isActionPending(
+    formMode.value === 'create' ? 'create' : 'update:' + editingTaskId.value,
+  ),
+)
+watch(
+  [dirty, saving],
+  ([changed, busy]) => {
+    if (!props.windowId) return
+    windowStore.updateWindowRuntimeState(props.windowId, {
+      dirty: changed,
+      busy,
+      allowsNodeSwitch: !changed && !busy,
+      blockLevel: busy ? 'busy' : changed ? 'dirty' : 'open',
+      blockReason: busy
+        ? t('app.taskScheduler.messages.saving')
+        : changed
+          ? t('app.taskScheduler.messages.dirty')
+          : '',
+    })
+  },
+  { immediate: true },
+)
+/** 刷新浏览器时同样保护尚未提交的草稿。 */
+const beforeUnload = (event: BeforeUnloadEvent) => {
+  if (dirty.value || saving.value) event.preventDefault()
+}
+window.addEventListener('beforeunload', beforeUnload)
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
+
+const closeForm = async () => {
+  if (saving.value || confirmationState.value.visible) return
+  if (
+    dirty.value &&
+    !(await showConfirmation(
+      t('app.taskScheduler.messages.discardPrompt'),
+      t('app.taskScheduler.messages.dirty'),
+      t('app.taskScheduler.messages.discard'),
+      t('common.cancel'),
+      'danger',
+    ))
+  )
+    return
+  formVisible.value = false
+}
+
+for (const state of [
+  scheduler.nodesState,
+  scheduler.listState,
+  scheduler.detailState,
+  scheduler.runsState,
+  scheduler.outputState,
+]) {
+  watch(state, (value) => {
+    const message = value.error || value.warning
+    if (message) notifications.error(message)
+  })
+}
+watch(scheduler.trackingFailed, (failed) => {
+  if (failed) notifications.warning(t('app.taskScheduler.messages.pollFailed'))
+})
+watch(detailVisible, (visible) => {
+  if (!visible) scheduler.clearDetail()
+})
+watch([scheduler.filters, scheduler.currentPage], () => {
+  selectedTaskIds.value = []
+  if (!formVisible.value && !detailVisible.value) scheduler.clearDetail()
+})
+const selectedTasks = computed(() =>
+  scheduler.tasks.value.filter((task) => selectedTaskIds.value.includes(task.taskId)),
+)
+watch(scheduler.tasks, () => {
+  selectedTaskIds.value = selectedTasks.value.map((task) => task.taskId)
+})
+
+/** 逐项列明目标，确认后再次比对当前任务版本和节点。 */
+const targetLabel = (task: ScheduledTaskSummary) =>
+  task.name + ' · ' + task.node.nodeName + ' (' + task.node.nodeId + ')'
+const confirmTargets = async (
+  action: ScheduledTaskBatchAction,
+  targets: ScheduledTaskSummary[],
+) => {
+  const label = t(
+    `app.taskScheduler.actions.${action === 'run' ? 'runNow' : action === 'remove' ? 'delete' : action}`,
+  )
+  const confirmed = await showConfirmation(
+    [
+      t('app.taskScheduler.impact.' + action, { count: targets.length }),
+      ...targets.map(targetLabel),
+    ].join('\n'),
+    label,
+    label,
+    t('common.cancel'),
+    action === 'remove' ? 'danger' : 'primary',
+  )
+  if (!confirmed) return false
+  if (
+    scheduler.criteriaPending.value ||
+    !targets.every((target) =>
+      scheduler.tasks.value.some(
+        (item) =>
+          item.taskId === target.taskId &&
+          item.updatedAt === target.updatedAt &&
+          item.desiredState === target.desiredState &&
+          (action === 'run'
+            ? item.capabilities.canRun
+            : action === 'remove'
+              ? item.capabilities.canRemove
+              : item.capabilities.canChangeState) &&
+          item.node.nodeId === target.node.nodeId &&
+          item.name === target.name &&
+          item.deployment.revision === target.deployment.revision,
+      ),
+    )
+  ) {
+    notifications.warning(t('app.taskScheduler.messages.targetsChanged'))
+    return false
+  }
+  return true
+}
 
 interface TaskMenuAction {
   label: string
@@ -87,14 +213,12 @@ const enabledFilter = computed({
         ? 'enabled'
         : 'disabled',
   set: (value: string | number | null) => {
-    scheduler.filters.page = 1
     scheduler.filters.enabled = value === '' ? undefined : value === 'enabled'
   },
 })
 const deploymentFilter = computed({
   get: () => scheduler.filters.deploymentStatus,
   set: (value: string | number | null) => {
-    scheduler.filters.page = 1
     scheduler.filters.deploymentStatus = String(value ?? '')
   },
 })
@@ -181,12 +305,13 @@ const nextRunText = (task: ScheduledTaskSummary) =>
     ? formatTime(task.nextRun.at)
     : statusLabel(task.nextRun.status)
 
+/** 手动刷新同时重试节点选项。 */
+const refresh = () => Promise.all([scheduler.refreshTasks(), scheduler.refreshNodes()])
 const resetFilters = () => {
   scheduler.filters.nodeId = ''
   scheduler.filters.keyword = ''
   scheduler.filters.enabled = undefined
   scheduler.filters.deploymentStatus = ''
-  scheduler.filters.page = 1
 }
 const toggleAll = (checked: boolean) => {
   selectedTaskIds.value = checked ? scheduler.tasks.value.map((task) => task.taskId) : []
@@ -198,11 +323,13 @@ const toggleTask = (taskId: string, checked: boolean) => {
 }
 
 const openCreate = () => {
+  scheduler.clearDetail()
   formMode.value = 'create'
   editingTaskId.value = ''
   formVisible.value = true
 }
 const openEdit = async (task: ScheduledTaskSummary) => {
+  scheduler.clearDetail()
   const detail = await scheduler.loadDetail(task.taskId)
   if (!detail) return
   formMode.value = 'edit'
@@ -236,6 +363,8 @@ const submitForm = async (value: ScheduledTaskFormValue) => {
 }
 
 const setEnabled = async (task: ScheduledTaskSummary) => {
+  if (!(await confirmTargets(task.desiredState === 'enabled' ? 'disable' : 'enable', [task])))
+    return
   try {
     await scheduler.setTaskEnabled(task.taskId, task.desiredState !== 'enabled')
   } catch (error) {
@@ -245,6 +374,7 @@ const setEnabled = async (task: ScheduledTaskSummary) => {
   }
 }
 const runNow = async (task: ScheduledTaskSummary) => {
+  if (!(await confirmTargets('run', [task]))) return
   try {
     if (await scheduler.startRun(task.taskId)) {
       notifications.success(t('app.taskScheduler.messages.runAccepted'))
@@ -256,13 +386,7 @@ const runNow = async (task: ScheduledTaskSummary) => {
   }
 }
 const removeTask = async (task: ScheduledTaskSummary) => {
-  const confirmed = await confirmation.showConfirmation(
-    t('app.taskScheduler.delete.confirmMessage', { name: task.name }),
-    t('app.taskScheduler.delete.confirmTitle'),
-    t('app.taskScheduler.delete.confirmAction'),
-    t('common.cancel'),
-  )
-  if (!confirmed) return
+  if (!(await confirmTargets('remove', [task]))) return
   try {
     if (await scheduler.removeTask(task.taskId)) {
       notifications.success(t('app.taskScheduler.messages.deleteAccepted'))
@@ -274,14 +398,16 @@ const removeTask = async (task: ScheduledTaskSummary) => {
   }
 }
 const openDetail = async (task: ScheduledTaskSummary) => {
+  scheduler.clearDetail()
   detailTask.value = task
   detailVisible.value = true
-  await Promise.all([scheduler.loadDetail(task.taskId), scheduler.loadRuns(task.taskId)])
+  await scheduler.loadDetail(task.taskId)
 }
 const cancelRun = async (run: ScheduledTaskRun) => {
   try {
     await scheduler.cancelRun(run.taskId, run.runId)
-    await scheduler.loadRuns(run.taskId)
+    if (detailVisible.value && detailTask.value?.taskId === run.taskId)
+      await scheduler.loadRuns(run.taskId, scheduler.runsPage.value)
   } catch (error) {
     notifications.error(
       error instanceof Error ? error.message : t('app.taskScheduler.messages.cancelRunFailed'),
@@ -357,18 +483,15 @@ const rowActions = (task: ScheduledTaskSummary): TaskMenuAction[] => {
 }
 
 const runBatch = async (action: ScheduledTaskBatchAction) => {
-  if (!selectedTaskIds.value.length) return
-  if (action === 'remove') {
-    const confirmed = await confirmation.showConfirmation(
-      t('app.taskScheduler.batch.removeConfirm', { count: selectedTaskIds.value.length }),
-      t('app.taskScheduler.batch.removeTitle'),
-      t('common.confirm'),
-      t('common.cancel'),
-    )
-    if (!confirmed) return
-  }
+  const targets = selectedTasks.value
+  if (!targets.length || scheduler.criteriaPending.value) return
+  if (!(await confirmTargets(action, targets))) return
+  if (!targets.every((task) => selectedTaskIds.value.includes(task.taskId))) return
   try {
-    const batch = await scheduler.createBatch({ action, taskIds: selectedTaskIds.value })
+    const batch = await scheduler.createBatch({
+      action,
+      taskIds: targets.map((task) => task.taskId),
+    })
     if (!batch) return
     currentBatchId.value = batch.batchId
     batchVisible.value = true
@@ -383,22 +506,26 @@ const batchActions = computed(() => [
   {
     label: t('app.taskScheduler.actions.batchEnable'),
     icon: 'play',
+    disabled: selectedTasks.value.some((task) => !task.capabilities.canChangeState),
     handler: () => void runBatch('enable'),
   },
   {
     label: t('app.taskScheduler.actions.batchDisable'),
     icon: 'pause',
+    disabled: selectedTasks.value.some((task) => !task.capabilities.canChangeState),
     handler: () => void runBatch('disable'),
   },
   {
     label: t('app.taskScheduler.actions.batchRun'),
     icon: 'play',
+    disabled: selectedTasks.value.some((task) => !task.capabilities.canRun),
     handler: () => void runBatch('run'),
   },
   {
     label: t('app.taskScheduler.actions.batchDelete'),
     icon: 'trash',
     className: 'is-danger',
+    disabled: selectedTasks.value.some((task) => !task.capabilities.canRemove),
     handler: () => void runBatch('remove'),
   },
 ])
@@ -407,6 +534,7 @@ const batchActions = computed(() => [
 <template>
   <div
     class="task-scheduler"
+    data-veydeck-app="task-scheduler"
     data-page="scheduled-tasks"
     data-ui="scheduled-task-page"
     data-slot="content"
@@ -457,50 +585,30 @@ const batchActions = computed(() => [
       </div>
       <div class="toolbar-actions">
         <VeyActionMenu
-          v-if="selectedTaskIds.length"
           :label="t('app.taskScheduler.actions.batch', { count: selectedTaskIds.length })"
           :actions="batchActions"
-          :disabled="scheduler.isActionPending('batch')"
+          :disabled="
+            !selectedTaskIds.length ||
+            scheduler.criteriaPending.value ||
+            scheduler.isActionPending('batch')
+          "
         />
         <VeyButton
           :loading="scheduler.listState.value.refreshing"
           :disabled="scheduler.listState.value.initialLoading"
-          @click="scheduler.refreshTasks"
+          @click="refresh"
         >
-          <VeyIcon name="refresh" :size="14" />
           {{ t('common.refresh') }}
         </VeyButton>
-        <VeyButton type="primary" @click="openCreate">
-          <VeyIcon name="plus" :size="14" />
+        <VeyButton data-ui="create-task" type="primary" @click="openCreate">
           {{ t('app.taskScheduler.actions.create') }}
         </VeyButton>
       </div>
     </div>
 
-    <VeyAlert
-      v-if="scheduler.listState.value.warning"
-      data-ui="alert"
-      type="warning"
-      :title="t('app.taskScheduler.messages.refreshWarning')"
-      :description="scheduler.listState.value.warning"
-      show-icon
-    />
-    <VeyAlert
-      v-if="scheduler.activeOperations.value.length || scheduler.activeRuns.value.length"
-      data-ui="alert"
-      type="info"
-      :title="
-        t('app.taskScheduler.activity.summary', {
-          operations: scheduler.activeOperations.value.length,
-          runs: scheduler.activeRuns.value.length,
-        })
-      "
-      show-icon
-    />
-
     <div class="table-shell" data-ui="table">
       <VeyTable
-        v-if="!scheduler.listState.value.error || scheduler.tasks.value.length"
+        v-if="scheduler.tasks.value.length"
         :data="scheduler.tasks.value"
         :columns="taskColumns"
         row-key="taskId"
@@ -508,6 +616,7 @@ const batchActions = computed(() => [
       >
         <template #selectionHeader>
           <VeyCheckbox
+            :disabled="scheduler.criteriaPending.value"
             id="scheduled-task-select-all"
             name="scheduledTaskSelectAll"
             :aria-label="t('app.taskScheduler.selection.all')"
@@ -517,6 +626,7 @@ const batchActions = computed(() => [
         </template>
         <template #selection="{ row }: { row: ScheduledTaskSummary }">
           <VeyCheckbox
+            :disabled="scheduler.criteriaPending.value"
             :id="`scheduled-task-select-${row.taskId}`"
             name="scheduledTaskSelection"
             :aria-label="t('app.taskScheduler.selection.task', { name: row.name })"
@@ -555,74 +665,96 @@ const batchActions = computed(() => [
           </VeyTag>
         </template>
         <template #actions="{ row }: { row: ScheduledTaskSummary }">
-          <VeyActionMenu :label="t('app.taskScheduler.actions.menu')" :actions="rowActions(row)" />
-        </template>
-        <template #empty>
-          <VeyEmpty
-            :description="
-              hasFilters
-                ? t('app.taskScheduler.emptyFiltered')
-                : t('app.taskScheduler.emptyInitial')
-            "
-          >
-            <template #extra>
-              <VeyButton v-if="hasFilters" @click="resetFilters">
-                {{ t('app.taskScheduler.filters.clear') }}
-              </VeyButton>
-              <VeyButton v-else type="primary" @click="openCreate">
-                {{ t('app.taskScheduler.actions.create') }}
-              </VeyButton>
-            </template>
-          </VeyEmpty>
+          <VeyActionMenu
+            :disabled="scheduler.criteriaPending.value"
+            :label="t('app.taskScheduler.actions.menu')"
+            :actions="rowActions(row)"
+          />
         </template>
       </VeyTable>
-      <VeyEmpty
-        v-if="scheduler.listState.value.error && !scheduler.tasks.value.length"
-        :description="scheduler.listState.value.error"
+      <div
+        v-else-if="!scheduler.listState.value.initialLoading"
+        class="empty-content"
+        data-slot="empty"
       >
-        <template #extra>
-          <VeyButton @click="scheduler.refreshTasks">
-            {{ t('app.taskScheduler.actions.retry') }}
-          </VeyButton>
-        </template>
-      </VeyEmpty>
+        <VeyButton
+          v-if="scheduler.listState.value.error || scheduler.listState.value.warning"
+          @click="scheduler.refreshTasks()"
+        >
+          {{ t('app.taskScheduler.actions.retry') }}
+        </VeyButton>
+        <VeyEmpty
+          v-else
+          :description="
+            hasFilters ? t('app.taskScheduler.emptyFiltered') : t('app.taskScheduler.emptyInitial')
+          "
+        >
+          <template #extra>
+            <VeyButton v-if="hasFilters" @click="resetFilters">{{
+              t('app.taskScheduler.filters.clear')
+            }}</VeyButton>
+            <VeyButton v-else type="primary" @click="openCreate">{{
+              t('app.taskScheduler.actions.create')
+            }}</VeyButton>
+          </template>
+        </VeyEmpty>
+      </div>
       <VeyLoading :loading="scheduler.listState.value.initialLoading" cover />
     </div>
 
-    <div v-if="scheduler.total.value" class="pagination-row" data-slot="footer">
+    <div class="pagination-row" data-slot="footer">
       <span class="secondary-text">
         {{ t('app.taskScheduler.pagination.total', { total: scheduler.total.value }) }}
       </span>
+      <span class="secondary-text activity" role="status" data-slot="activity">{{
+        t('app.taskScheduler.activity.summary', {
+          operations: scheduler.activeOperations.value.length,
+          runs: scheduler.activeRuns.value.length,
+          batches: scheduler.activeBatches.value.length,
+        })
+      }}</span>
       <VeyPagination
-        :current-page="scheduler.filters.page"
+        v-if="totalPages > 1"
+        :inert="scheduler.criteriaPending.value"
+        :current-page="scheduler.currentPage.value"
         :total-pages="totalPages"
-        @page-change="(page) => (scheduler.filters.page = page)"
+        @page-change="scheduler.loadPage"
       />
     </div>
 
-    <ScheduledTaskFormDrawer
-      v-model="formVisible"
+    <ScheduledTaskFormDialog
+      :model-value="formVisible"
+      @dirty="dirty = $event"
+      @close="closeForm"
       :mode="formMode"
       :detail="formMode === 'edit' ? scheduler.detail.value : null"
       :default-node-id="scheduler.filters.nodeId || 'local'"
       :node-options="executionNodeOptions"
-      :saving="
-        scheduler.isActionPending(formMode === 'create' ? 'create' : `update:${editingTaskId}`)
-      "
+      :saving="saving"
       @submit="submitForm"
     />
 
+    <ApplicationConfirmationDialog
+      v-bind="confirmationState"
+      @confirm="handleConfirmationResponse(true)"
+      @cancel="handleConfirmationResponse(false)"
+    />
     <ScheduledTaskDetailDrawer
       v-model="detailVisible"
       :task="detailTask"
       :detail="scheduler.detail.value"
       :detail-state="scheduler.detailState.value"
       :runs="scheduler.runs.value"
+      :runs-total="scheduler.runsTotal.value"
+      :runs-page="scheduler.runsPage.value"
+      @retry-detail="detailTask && scheduler.loadDetail(detailTask.taskId)"
+      @page="(page) => detailTask && scheduler.loadRuns(detailTask.taskId, page)"
+      @clear-output="scheduler.clearOutput"
       :runs-state="scheduler.runsState.value"
       :output="scheduler.output.value"
       :output-state="scheduler.outputState.value"
       :is-cancel-pending="(runId) => scheduler.isActionPending(`cancel-run:${runId}`)"
-      @output="(run) => scheduler.loadOutput(run.taskId, run.runId)"
+      @output="(run, offset) => scheduler.loadOutput(run.taskId, run.runId, offset)"
       @cancel="cancelRun"
     />
 
@@ -633,6 +765,7 @@ const batchActions = computed(() => [
       width="480px"
       @close="migrationVisible = false"
     >
+      <p v-if="migrationTask" data-slot="source">{{ targetLabel(migrationTask) }}</p>
       <VeyAlert type="info" :title="t('app.taskScheduler.migration.notice')" show-icon />
       <VeyFormItem
         :label="t('app.taskScheduler.migration.targetNode')"
@@ -696,6 +829,7 @@ const batchActions = computed(() => [
 
 <style scoped>
 .task-scheduler {
+  container-type: inline-size;
   height: 100%;
   min-height: 0;
   box-sizing: border-box;
@@ -732,6 +866,7 @@ const batchActions = computed(() => [
 
 .filter-select {
   width: 180px;
+  min-width: 0;
 }
 
 .compact-filter {
@@ -739,7 +874,9 @@ const batchActions = computed(() => [
 }
 
 .search-input {
-  width: min(300px, 28vw);
+  flex: 1 1 220px;
+  min-width: 0;
+  max-width: 300px;
 }
 
 .table-shell {
@@ -752,7 +889,19 @@ const batchActions = computed(() => [
   background: var(--vdl-bg-panel);
 }
 
+.empty-content {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+.activity {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .task-name {
+  overflow-wrap: anywhere;
   margin-right: var(--vdl-space-2);
   padding: 0;
   border: 0;
@@ -776,15 +925,9 @@ const batchActions = computed(() => [
 .pagination-row {
   flex: none;
   justify-content: space-between;
+  min-height: 32px;
 }
-
-:deep(.vl-button-content) {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--vdl-space-1);
-}
-
-@media (max-width: 900px) {
+@container (max-width: 930px) {
   .toolbar {
     align-items: stretch;
     flex-direction: column;
@@ -806,11 +949,7 @@ const batchActions = computed(() => [
   }
 }
 
-@media (max-width: 620px) {
-  .task-scheduler {
-    padding: var(--vdl-space-2);
-  }
-
+@container (max-width: 620px) {
   .toolbar-actions {
     flex-wrap: wrap;
   }

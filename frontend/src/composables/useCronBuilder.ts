@@ -29,14 +29,10 @@ export function useCronBuilder(initialExpr: string = '*/5 * * * *') {
     { value: 6, label: t('app.taskScheduler.form.weekdays.sat') },
   ])
 
-  const clampInt = (value: number, min: number, max: number) => {
-    const n = Math.floor(Number(value) || min)
-    return Math.min(max, Math.max(min, n))
-  }
-
+  /** 仅无损转换简单模式可以表达的调度。 */
   const parseSimpleCron = (expr: string) => {
     const parts = expr.trim().split(/\s+/)
-    if (parts.length !== 5) return null
+    if (parts.length !== 5 || parts.some((part) => !/^(\*|\*\/\d+|\d+)$/.test(part))) return null
     const min = parts[0] ?? ''
     const hour = parts[1] ?? ''
     const day = parts[2] ?? ''
@@ -103,11 +99,7 @@ export function useCronBuilder(initialExpr: string = '*/5 * * * *') {
     if (cronMode.value === 'advanced') {
       return advancedCronExpr.value.trim()
     }
-    const min = clampInt(simpleCron.minute, 0, 59)
-    const hour = clampInt(simpleCron.hour, 0, 23)
-    const weekday = clampInt(simpleCron.weekday, 0, 6)
-    const intervalMin = clampInt(simpleCron.intervalMinutes, 1, 59)
-
+    const { minute: min, hour, weekday, intervalMinutes: intervalMin } = simpleCron
     if (simpleCron.type === 'every_minutes') return `*/${intervalMin} * * * *`
     if (simpleCron.type === 'hourly') return `${min} * * * *`
     if (simpleCron.type === 'daily') return `${min} ${hour} * * *`
@@ -115,33 +107,39 @@ export function useCronBuilder(initialExpr: string = '*/5 * * * *') {
   })
 
   const cronSummary = computed(() => {
-    const min = clampInt(simpleCron.minute, 0, 59)
-    const hour = clampInt(simpleCron.hour, 0, 23)
-    const intervalMin = clampInt(simpleCron.intervalMinutes, 1, 59)
-    if (simpleCron.type === 'every_minutes') {
+    const parsed = parseSimpleCron(cronExprForSubmit.value)
+    if (!parsed)
+      return cronMode.value === 'advanced' ? t('app.taskScheduler.form.advancedMode') : ''
+    const { hour, intervalMinutes: intervalMin } = parsed
+    const min = String(parsed.minute).padStart(2, '0')
+    if (parsed.type === 'every_minutes') {
       return t('app.taskScheduler.form.summary.everyMinutes', { n: intervalMin })
     }
-    if (simpleCron.type === 'hourly') {
+    if (parsed.type === 'hourly') {
       return t('app.taskScheduler.form.summary.hourly', { min })
     }
-    if (simpleCron.type === 'daily') {
+    if (parsed.type === 'daily') {
       return t('app.taskScheduler.form.summary.daily', { hour, min })
     }
     return t('app.taskScheduler.form.summary.weekly', {
       weekday:
-        weekdayOptions.value.find((item) => item.value === simpleCron.weekday)?.label ??
-        simpleCron.weekday,
+        weekdayOptions.value.find((item) => item.value === parsed.weekday)?.label ?? parsed.weekday,
       hour,
       min,
     })
   })
 
   const switchCronMode = (mode: CronMode) => {
-    if (mode === cronMode.value) return
+    if (mode === cronMode.value) return true
+    const parsed = parseSimpleCron(cronExprForSubmit.value)
+    if (!parsed) return false
     if (mode === 'advanced') {
       advancedCronExpr.value = cronExprForSubmit.value
+    } else {
+      Object.assign(simpleCron, parsed)
     }
     cronMode.value = mode
+    return true
   }
 
   const loadCron = (expr: string) => {
@@ -160,15 +158,8 @@ export function useCronBuilder(initialExpr: string = '*/5 * * * *') {
     }
   }
 
-  const resetCron = () => {
-    cronMode.value = 'simple'
-    advancedCronExpr.value = '*/5 * * * *'
-    simpleCron.type = 'every_minutes'
-    simpleCron.intervalMinutes = 5
-    simpleCron.minute = 0
-    simpleCron.hour = 0
-    simpleCron.weekday = 1
-  }
+  const resetCron = () => loadCron(initialExpr)
+  resetCron()
 
   return {
     cronMode,

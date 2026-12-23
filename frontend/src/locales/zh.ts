@@ -2570,7 +2570,7 @@ const zh: typeof en = {
           everyMinutes: '每 {n} 分钟执行',
           hourly: '每小时第 {min} 分执行',
           daily: '每天 {hour}:{min} 执行',
-          weekly: '每周{weekday} {hour}:{min} 执行',
+          weekly: '每{weekday} {hour}:{min} 执行',
         },
       },
       detail: {
@@ -2588,10 +2588,11 @@ const zh: typeof en = {
         lastSyncedAt: '最近部署时间',
         command: '执行命令',
       },
-      delete: {
-        confirmTitle: '删除任务',
-        confirmMessage: '确认删除任务“{name}”吗？删除会作为可跟踪的后台操作执行。',
-        confirmAction: '确认删除',
+      impact: {
+        enable: '以下 {count} 个任务将按计划自动执行。',
+        disable: '以下 {count} 个任务将停止自动调度。',
+        run: '将在所列节点立即执行以下 {count} 个任务。',
+        remove: '将删除以下 {count} 个任务，删除后无法恢复。',
       },
       migration: {
         title: '迁移执行节点',
@@ -2604,6 +2605,7 @@ const zh: typeof en = {
         empty: '暂无执行记录',
         seconds: '{seconds} 秒',
         output: '输出摘要',
+        more: '加载更多输出',
         outputTitle: '运行输出摘要',
         outputTruncated: '输出已超过保留上限，当前内容已截断。',
         columns: {
@@ -2619,11 +2621,9 @@ const zh: typeof en = {
         result: '提交结果',
         operationCreated: '后台操作已创建',
         runCreated: '运行已创建',
-        removeTitle: '确认批量删除',
-        removeConfirm: '确认删除选中的 {count} 个任务吗？每项结果都可单独跟踪。',
       },
       activity: {
-        summary: '正在跟踪 {operations} 个后台操作和 {runs} 次运行。',
+        summary: '后台操作 {operations} · 运行 {runs} · 批次 {batches}',
       },
       pagination: {
         total: '共 {total} 个任务',
@@ -2638,7 +2638,14 @@ const zh: typeof en = {
         loadDetailFailed: '加载任务详情失败',
         loadRunsFailed: '加载执行记录失败',
         loadOutputFailed: '加载运行输出失败',
-        refreshWarning: '刷新失败，已保留上次加载的数据',
+        dirty: '计划任务有未保存的修改',
+        saving: '正在保存计划任务',
+        discard: '放弃修改',
+        discardPrompt: '关闭后将丢失未保存的修改，确定放弃吗？',
+        invalidTimeout: '超时时间必须是 1 到 86400 之间的整数',
+        customCron: '简单模式无法表示当前表达式，已保留高级模式',
+        pollFailed: '暂时无法更新任务进度，将自动重试',
+        targetsChanged: '任务已发生变化，请重新选择并确认',
         saveAccepted: '任务变更已提交',
         saveFailed: '任务保存失败',
         toggleFailed: '更新启用状态失败',
@@ -2655,7 +2662,7 @@ const zh: typeof en = {
         nodeRequired: '请选择执行节点',
         timeZoneRequired: '请输入任务时区',
         commandRequired: '请输入执行命令',
-        invalidCron: 'Cron 必须是五段分钟级表达式',
+        invalidCron: '请检查调度时间范围或五段 Cron 表达式',
       },
     },
     scriptManager: {

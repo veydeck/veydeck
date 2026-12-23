@@ -101,4 +101,50 @@ describe('TaskSchedulerView', () => {
     expect(rowMenu?.props('actions').map((action) => action.label)).toEqual(['查看详情'])
     wrapper.unmount()
   })
+
+  it('新建草稿不受迟到的编辑响应影响，关闭前需确认', async () => {
+    let resolveDetail!: (value: Awaited<ReturnType<typeof taskApi.detail>>) => void
+    vi.mocked(taskApi.detail).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveDetail = resolve
+      }),
+    )
+    const editable = { ...task, capabilities: { ...task.capabilities, canUpdate: true } }
+    vi.mocked(taskApi.list).mockResolvedValueOnce({
+      success: true,
+      code: 200,
+      message: '',
+      data: { items: [editable], total: 1, page: 1, pageSize: 50, loadedAt: task.updatedAt },
+    })
+    const wrapper = mount(TaskSchedulerView, {
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+      },
+    })
+    await flushPromises()
+    const edit = wrapper
+      .findAllComponents(VeyActionMenu)
+      .flatMap((menu) => menu.props('actions'))
+      .find((action) => action.label === '编辑')
+    expect(edit).toBeDefined()
+    edit?.handler()
+    await wrapper.get('[data-ui="create-task"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('#scheduled-task-name').setValue('草稿')
+    resolveDetail({
+      success: true,
+      code: 200,
+      message: '',
+      data: {
+        ...editable,
+        execution: { kind: 'shell', command: 'example', timeoutSeconds: 30, preventOverlap: true },
+      },
+    })
+    await flushPromises()
+    expect((wrapper.get('#scheduled-task-name').element as HTMLInputElement).value).toBe('草稿')
+    await wrapper.get('.drawer-actions button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('放弃修改')
+    wrapper.unmount()
+  })
 })
