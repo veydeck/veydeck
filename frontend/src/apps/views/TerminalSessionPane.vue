@@ -9,6 +9,7 @@ import { useI18n } from 'vue-i18n'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import type { TerminalServerMessage } from '@/api/generated'
+import { useErrorToast } from '@/composables/useErrorToast'
 import { useTerminalSession, type TerminalSessionState } from '@/composables/useTerminalSession'
 import { useThemeStore, buildTerminalTheme } from '@/stores/theme'
 import { VeyAlert, VeyButton, VeyLoading } from '@/components/ui'
@@ -39,7 +40,8 @@ let resizeFrame: number | null = null
 /** 控制事件只更新页面状态，不写入终端转录。 */
 const handleControl = (message: TerminalServerMessage) => {
   if (message.kind === 'started') {
-    if (props.active) xterm?.focus()
+    // 延迟到达的启动事件不能抢走正在导航的标签焦点。
+    if (props.active && !document.activeElement?.matches('[role="tab"]')) xterm?.focus()
   }
 }
 
@@ -53,6 +55,7 @@ const terminalSession = useTerminalSession(targetNodeId, {
 const {
   access,
   accessState,
+  accessError,
   sessionState,
   sessionError,
   exitResult,
@@ -63,6 +66,8 @@ const {
   writeInput,
   resize,
 } = terminalSession
+
+useErrorToast(accessError, { title: () => t('app.terminal.accessFailed') })
 
 const activeStates: TerminalSessionState[] = [
   'connecting',
@@ -157,7 +162,7 @@ const checkAndConnect = async () => {
   if (!disposed) await startConnection()
 }
 
-/** 切回标签时恢复网格与键盘焦点，后台标签保留会话。 */
+/** 切回标签只恢复网格，焦点由标签栏根据激活方式决定。 */
 watch(
   () => props.active,
   async (active) => {
@@ -165,11 +170,19 @@ watch(
     await nextTick()
     if (disposed) return
     scheduleFit()
-    xterm?.focus()
   },
 )
 
+/** 显式进入会话时优先聚焦可用的恢复操作。 */
+const focusSession = () => {
+  const action =
+    terminalHost.value?.parentElement?.querySelector<HTMLButtonElement>('button:enabled')
+  if (action) action.focus()
+  else xterm?.focus()
+}
+
 defineExpose({
+  focusSession,
   statusLabel,
   statusType,
   hasActiveSession,

@@ -5,6 +5,9 @@ import TerminalView from '../TerminalView.vue'
 import zh from '@/locales/zh'
 import { terminalApi } from '@/api/modules/terminal'
 
+const showToast = vi.hoisted(() => vi.fn())
+vi.mock('@/stores/toast', () => ({ useToastStore: () => ({ showToast }) }))
+
 const xtermSpies = vi.hoisted(() => ({
   write: vi.fn(),
   focus: vi.fn(),
@@ -98,6 +101,7 @@ describe('TerminalView', () => {
     vi.stubGlobal('ResizeObserver', ResizeObserverStub)
     vi.stubGlobal('WebSocket', FakeWebSocket)
     FakeWebSocket.instances = []
+    showToast.mockClear()
     xtermSpies.write.mockClear()
     xtermSpies.focus.mockClear()
     xtermSpies.clear.mockClear()
@@ -270,6 +274,33 @@ describe('TerminalView', () => {
     wrapper.unmount()
   })
 
+  it('长节点名保留独立序号，连续导航与关闭后恢复焦点', async () => {
+    const nodeName = '测试节点'.repeat(12)
+    const wrapper = mount(TerminalView, {
+      attachTo: document.body,
+      props: { payload: { nodeName } },
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+    })
+    await wrapper.get('[data-ui="terminal-add-tab"]').trigger('click')
+    await flushPromises()
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs[1]!.get('[data-slot="session-number"]').text()).toBe('· 2')
+    expect(tabs[1]!.attributes('title')).toContain(nodeName + ' · 2')
+    const close = wrapper.findAll('[data-ui="terminal-close-tab"]')[1]!
+    expect(close.attributes('title')).toBe('关闭终端 ' + nodeName + ' · 2')
+    expect(close.attributes('aria-label')).toBe(close.attributes('title'))
+    await tabs[1]!.trigger('keydown', { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(tabs[0]!.element)
+    await tabs[0]!.trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(tabs[1]!.element)
+    expect(xtermSpies.focus).not.toHaveBeenCalled()
+    await close.trigger('click')
+    expect(document.activeElement).toBe(tabs[0]!.element)
+    await wrapper.get('[data-ui="terminal-close-tab"]').trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('[data-ui="terminal-empty"] button').element)
+    wrapper.unmount()
+  })
+
   it('检查失败时不连接，重试成功后连接', async () => {
     api.fetchAccess.mockRejectedValueOnce(new Error('offline'))
     const wrapper = mount(TerminalView, {
@@ -277,6 +308,12 @@ describe('TerminalView', () => {
     })
     await flushPromises()
     expect(FakeWebSocket.instances).toHaveLength(0)
+    expect(showToast).toHaveBeenCalledWith(
+      'error',
+      'offline',
+      undefined,
+      zh.app.terminal.accessFailed,
+    )
     await wrapper.get('[data-ui="terminal-access-failed"] button').trigger('click')
     await flushPromises()
     expect(FakeWebSocket.instances).toHaveLength(1)

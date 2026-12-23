@@ -100,6 +100,46 @@ describe('useTerminalSession', () => {
     wrapper.unmount()
   })
 
+  it('连接时合并网格变化，启动后只补发最新有效尺寸', async () => {
+    const { wrapper, sockets } = mountHarness()
+    await wrapper.vm.checkAccess()
+    wrapper.vm.connect(80, 24)
+    const socket = sockets[0]!
+    wrapper.vm.resize(90, 30)
+    socket.open()
+    wrapper.vm.resize(100, 40)
+    wrapper.vm.resize(120, 45)
+    expect(wrapper.vm.resize(0, 0)).toBe(false)
+    expect(socket.sent).toHaveLength(1)
+    socket.message({
+      kind: 'started',
+      payload: { sessionId: 'demo', shell: 'bash', startedAt: '', idleTimeoutSeconds: 1800 },
+    })
+    expect(socket.sent.map((frame) => JSON.parse(String(frame)))).toEqual([
+      { type: 'start', payload: { cols: 90, rows: 30 } },
+      { type: 'resize', payload: { cols: 120, rows: 45 } },
+    ])
+    wrapper.unmount()
+  })
+
+  it('意外断开清除空闲提醒', async () => {
+    const { wrapper, sockets } = mountHarness()
+    await wrapper.vm.checkAccess()
+    wrapper.vm.connect(80, 24)
+    const socket = sockets[0]!
+    socket.open()
+    socket.message({
+      kind: 'started',
+      payload: { sessionId: 'demo', shell: 'bash', startedAt: '', idleTimeoutSeconds: 1800 },
+    })
+    socket.message({ kind: 'idleWarning', payload: { expiresInSeconds: 300 } })
+    expect(wrapper.vm.idleWarningSeconds).toBe(300)
+    socket.onclose?.()
+    expect(wrapper.vm.sessionState).toBe('failed')
+    expect(wrapper.vm.idleWarningSeconds).toBeNull()
+    wrapper.unmount()
+  })
+
   it('旧连接事件不能覆盖新的连接代次', async () => {
     const { wrapper, sockets } = mountHarness()
     await wrapper.vm.checkAccess()
@@ -177,6 +217,10 @@ describe('useTerminalSession', () => {
       },
     })
     socket.message({
+      kind: 'error',
+      payload: { code: 'TERMINAL_IO_FAILED', message: 'resize failed', recoverable: true },
+    })
+    socket.message({
       kind: 'exited',
       payload: {
         sessionId: 'session-1',
@@ -189,6 +233,7 @@ describe('useTerminalSession', () => {
     await flushPromises()
 
     expect(wrapper.vm.sessionState).toBe('ended')
+    expect(wrapper.vm.sessionError).toBeNull()
     expect(wrapper.vm.exitResult?.exitCode).toBe(7)
     wrapper.unmount()
   })

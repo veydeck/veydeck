@@ -57,6 +57,8 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
   let socket: WebSocket | null = null
   let accessSequence = 0
   let connectionAttempt = 0
+  // 启动握手期间只保留最新网格，避免 PTY 建立后仍使用旧窗口尺寸。
+  let pendingSize: { cols: number; rows: number } | null = null
   let accessPromise: Promise<void> | null = null
   const createWebSocket = options.createWebSocket ?? ((url: string) => new WebSocket(url))
 
@@ -98,6 +100,14 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
     return accessPromise
   }
 
+  /** 连接失败时一并结束空闲提醒，保留已经确认的退出结果。 */
+  const failSession = (error: TerminalErrorPayload) => {
+    if (sessionState.value === 'ended') return
+    idleWarningSeconds.value = null
+    sessionError.value = error
+    sessionState.value = 'failed'
+  }
+
   /** 提交服务端控制事件，旧连接事件由 attempt ID 丢弃。 */
   const handleControl = (attempt: number, raw: string) => {
     if (attempt !== connectionAttempt) return
@@ -105,12 +115,11 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
     try {
       message = JSON.parse(raw) as TerminalServerMessage
     } catch {
-      sessionError.value = {
+      failSession({
         code: 'TERMINAL_PROTOCOL_VIOLATION',
         message: 'Invalid terminal control frame',
         recoverable: false,
-      }
-      sessionState.value = 'failed'
+      })
       socket?.close()
       return
     }
@@ -120,6 +129,10 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
       actualShell.value = message.payload.shell
       idleWarningSeconds.value = null
       sessionState.value = 'active'
+      if (pendingSize) {
+        sendControl({ type: 'resize', payload: pendingSize })
+        pendingSize = null
+      }
       return
     }
     if (message.kind === 'idleWarning') {
@@ -129,14 +142,16 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
     }
     if (message.kind === 'exited') {
       exitResult.value = message.payload
+      sessionError.value = null
       idleWarningSeconds.value = null
       sessionState.value = 'ended'
       socket?.close()
       return
     }
-    sessionError.value = message.payload
-    if (!message.payload.recoverable) {
-      sessionState.value = 'failed'
+    if (message.payload.recoverable) {
+      sessionError.value = message.payload
+    } else {
+      failSession(message.payload)
       socket?.close()
     }
   }
@@ -165,6 +180,7 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
       return false
     }
     const attempt = ++connectionAttempt
+    pendingSize = null
     sessionError.value = null
     exitResult.value = null
     sessionId.value = null
@@ -178,30 +194,29 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
     nextSocket.onopen = () => {
       if (attempt !== connectionAttempt || socket !== nextSocket) return
       sessionState.value = 'starting'
-      sendControl({ type: 'start', payload: { cols, rows } })
+      sendControl({ type: 'start', payload: pendingSize ?? { cols, rows } })
+      pendingSize = null
     }
     nextSocket.onmessage = (event) => {
       void handleSocketData(attempt, event.data)
     }
     nextSocket.onerror = () => {
       if (attempt !== connectionAttempt || socket !== nextSocket) return
-      sessionError.value = {
+      failSession({
         code: 'TERMINAL_UNAVAILABLE',
         message: 'Terminal WebSocket failed',
         recoverable: false,
-      }
-      sessionState.value = 'failed'
+      })
     }
     nextSocket.onclose = () => {
       if (attempt !== connectionAttempt || socket !== nextSocket) return
       socket = null
       if (!['ended', 'failed', 'idle'].includes(sessionState.value)) {
-        sessionError.value = {
+        failSession({
           code: 'TERMINAL_IO_FAILED',
           message: 'Terminal connection closed unexpectedly',
           recoverable: false,
-        }
-        sessionState.value = 'failed'
+        })
       }
     }
     return true
@@ -219,11 +234,14 @@ export function useTerminalSession(nodeId: string, options: TerminalSessionOptio
     return true
   }
 
-  /** 调整活动 PTY 的尺寸。 */
+  /** 握手时合并尺寸变化，活动会话立即同步给 PTY。 */
   const resize = (cols: number, rows: number) => {
-    if (!['active', 'idleWarning'].includes(sessionState.value) || !isValidSize(cols, rows)) {
-      return false
+    if (!isValidSize(cols, rows)) return false
+    if (sessionState.value === 'connecting' || sessionState.value === 'starting') {
+      pendingSize = { cols, rows }
+      return true
     }
+    if (!['active', 'idleWarning'].includes(sessionState.value)) return false
     return sendControl({ type: 'resize', payload: { cols, rows } })
   }
 

@@ -23,11 +23,42 @@ const nodeName =
   typeof props.payload?.nodeName === 'string' && props.payload.nodeName
     ? props.payload.nodeName
     : nodeId
+const workspace = ref<HTMLElement | null>(null)
+const tablist = ref<HTMLElement | null>(null)
 const tabs = ref([{ id: 1, number: 1, nodeId, nodeName }])
 const activeId = ref(1)
 let nextId = 2
 const panes = shallowReactive<Record<number, InstanceType<typeof TerminalSessionPane>>>({})
 const hasActiveSession = computed(() => tabs.value.some((tab) => panes[tab.id]?.hasActiveSession))
+
+/** 完整名称用于悬浮提示和无障碍名称，序号与列表保持一致。 */
+const sessionName = (tab: (typeof tabs.value)[number]) => `${tab.nodeName} · ${tab.number}`
+
+/** 只滚动当前窗口的标签栏，避免移动桌面或终端输出。 */
+const revealActiveTab = () => {
+  const list = tablist.value
+  const tab = list?.querySelector<HTMLElement>('.terminal-tab.is-active')
+  if (!list || !tab) return
+  const bounds = list.getBoundingClientRect()
+  const item = tab.getBoundingClientRect()
+  if (item.left < bounds.left) list.scrollLeft += item.left - bounds.left
+  else if (item.right > bounds.right) list.scrollLeft += item.right - bounds.right
+}
+
+watch([activeId, () => tabs.value.length], revealActiveTab, { flush: 'post' })
+watch(tablist, (list, _, onCleanup) => {
+  if (!list) return
+  const observer = new ResizeObserver(revealActiveTab)
+  observer.observe(list)
+  onCleanup(() => observer.disconnect())
+})
+
+/** 点击或按 Enter 进入终端，方向键切换时焦点留在标签栏。 */
+const enterSession = async (id: number) => {
+  activeId.value = id
+  await nextTick()
+  panes[id]?.focusSession()
+}
 
 /** 登记标签实例，以汇总标签状态。 */
 const registerPane = (id: number, instance: Element | ComponentPublicInstance | null) => {
@@ -45,12 +76,18 @@ const addSession = () => {
 }
 
 /** 关闭标签并释放会话；最后一个标签关闭后等待用户新建。 */
-const closeSession = (id: number) => {
+const closeSession = async (id: number) => {
   const index = tabs.value.findIndex((tab) => tab.id === id)
   if (index < 0) return
   tabs.value.splice(index, 1)
   if (tabs.value.length > 0 && activeId.value === id)
     activeId.value = tabs.value[Math.min(index, tabs.value.length - 1)]!.id
+  await nextTick()
+  workspace.value
+    ?.querySelector<HTMLButtonElement>(
+      '[role="tab"][aria-selected="true"], [data-ui="terminal-empty"] button',
+    )
+    ?.focus()
 }
 
 /** 提供标签栏的方向键、Home 与 End 导航。 */
@@ -65,9 +102,8 @@ const navigateTabs = async (event: KeyboardEvent, id: number) => {
   else return
   event.preventDefault()
   activeId.value = tabs.value[nextIndex]!.id
-  const tablist = (event.currentTarget as HTMLElement).closest('[role="tablist"]')
   await nextTick()
-  tablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
+  tablist.value?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus()
 }
 
 watch(
@@ -87,14 +123,19 @@ watch(
 </script>
 
 <template>
-  <div class="terminal-workspace" data-page="terminal" data-ui="terminal-workspace">
+  <div ref="workspace" class="terminal-workspace" data-page="terminal" data-ui="terminal-workspace">
     <div
       v-if="tabs.length > 0"
       class="terminal-tabbar"
       data-ui="terminal-tabbar"
       data-slot="tabbar"
     >
-      <div class="terminal-tabs" role="tablist" :aria-label="t('app.terminal.sessionTabs')">
+      <div
+        ref="tablist"
+        class="terminal-tabs"
+        role="tablist"
+        :aria-label="t('app.terminal.sessionTabs')"
+      >
         <div
           v-for="tab in tabs"
           :key="tab.id"
@@ -109,8 +150,8 @@ watch(
             :aria-controls="`terminal-panel-${windowId || 'standalone'}-${tab.id}`"
             :aria-selected="tab.id === activeId"
             :tabindex="tab.id === activeId ? 0 : -1"
-            :title="panes[tab.id]?.statusLabel"
-            @click="activeId = tab.id"
+            :title="[sessionName(tab), panes[tab.id]?.statusLabel].filter(Boolean).join(' · ')"
+            @click="enterSession(tab.id)"
             @keydown="navigateTabs($event, tab.id)"
           >
             <span
@@ -118,12 +159,16 @@ watch(
               :data-status="panes[tab.id]?.statusType"
               aria-hidden="true"
             ></span>
-            <span class="terminal-tab-name">{{ tab.nodeName }} · {{ tab.number }}</span>
+            <span class="terminal-tab-name"
+              ><span data-slot="node-name">{{ tab.nodeName }}</span
+              ><span data-slot="session-number"> · {{ tab.number }}</span></span
+            >
             <span class="sr-only" data-ui="terminal-status">{{ panes[tab.id]?.statusLabel }}</span>
           </button>
           <button
             class="terminal-tab-close"
-            :aria-label="t('app.terminal.closeSession', { name: tab.nodeName })"
+            :aria-label="t('app.terminal.closeSession', { name: sessionName(tab) })"
+            :title="t('app.terminal.closeSession', { name: sessionName(tab) })"
             data-ui="terminal-close-tab"
             @click="closeSession(tab.id)"
           >
@@ -190,9 +235,13 @@ watch(
 .terminal-tab {
   display: flex;
   flex-shrink: 0;
+  max-width: 100%;
   align-items: center;
   border-right: 1px solid var(--vdl-border-subtle);
   border-bottom: 2px solid transparent;
+}
+.terminal-tab:not(.is-active):hover {
+  background: var(--vdl-bg-hover);
 }
 .terminal-tab.is-active {
   background: var(--vdl-bg-canvas);
@@ -207,6 +256,7 @@ watch(
   cursor: pointer;
 }
 .terminal-tab-select {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--vdl-space-2);
@@ -218,6 +268,11 @@ watch(
   color: var(--vdl-text-primary);
 }
 .terminal-tab-name {
+  display: flex;
+  min-width: 0;
+  white-space: pre;
+}
+.terminal-tab-name [data-slot='node-name'] {
   max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -233,7 +288,10 @@ watch(
   min-height: 36px;
   flex-shrink: 0;
 }
-.terminal-tab-close:hover,
+.terminal-tab-close:is(:hover, :focus-visible) {
+  background: var(--vdl-danger-soft);
+  color: var(--vdl-danger);
+}
 .terminal-tab-add:hover {
   background: var(--vdl-bg-panel);
   color: var(--vdl-text-primary);
