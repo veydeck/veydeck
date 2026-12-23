@@ -70,4 +70,11 @@ body {
   color: var(--vdl-text-primary);
   font-size: var(--vdl-font-body);
 }
+/* 确认信息中的完整资源 ID 和多行清单应可读，且不能挤出操作按钮。 */
+[data-ui='global-confirmation-modal'] .vl-modal-message {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  max-height: 50dvh;
+  overflow-y: auto;
+}
 </style>

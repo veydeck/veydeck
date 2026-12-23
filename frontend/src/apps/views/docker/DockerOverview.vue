@@ -405,7 +405,11 @@ function retryHistory() {
             <div ref="memoryChartRef" class="resource-chart" data-ui="memory-chart"></div>
           </div>
         </VeyCard>
-        <VeyCard shadow="never" class="resource-card resource-wide">
+        <VeyCard
+          shadow="never"
+          class="resource-card resource-wide"
+          :content-style="{ display: 'flex', flexDirection: 'column', flex: '1 0 auto' }"
+        >
           <div class="resource-toolbar" data-ui="trend-toolbar">
             <VeyTabs
               :model-value="metricType"
@@ -560,7 +564,9 @@ function retryHistory() {
 
 .resource-grid {
   display: grid;
+  flex: 1 0 auto;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto 1fr;
   gap: var(--vdl-space-3);
 }
 .resource-card {
@@ -578,6 +584,8 @@ function retryHistory() {
 }
 .trend-body {
   position: relative;
+  flex: 1;
+  min-height: 210px;
 }
 .trend-empty {
   position: absolute;
@@ -592,7 +600,10 @@ function retryHistory() {
   height: 128px;
 }
 .resource-chart-wide {
-  height: clamp(210px, 31cqi, 320px);
+  /* 让容器决定绘图区高度，避免旧画布尺寸阻碍窗口缩小。 */
+  position: absolute;
+  inset: 0;
+  height: 100%;
 }
 .resource-toolbar {
   background: var(--vdl-bg-panel);
@@ -670,6 +681,7 @@ function retryHistory() {
 @container docker-content (max-width: 640px) {
   .resource-grid {
     grid-template-columns: 1fr;
+    grid-template-rows: auto auto 1fr;
   }
   .resource-wide {
     grid-column: auto;

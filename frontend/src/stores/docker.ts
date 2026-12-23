@@ -1898,12 +1898,13 @@ export const useDockerStore = defineStore('docker', () => {
     const displayName = image?.tags[0] || id.replace(/^sha256:/, '').substring(0, 12) || id
     const confirmed = await modalStore.showConfirmation(
       t('app.docker.messages.deleteImageConfirmAllTags', {
-        name: displayName,
-        count: image?.tags.length || 0,
+        id,
+        tags: image?.tags.length ? image.tags.join('\n') : t('app.docker.images.actions.untagged'),
       }),
       t('app.docker.messages.deleteConfirmTitle'),
       t('app.docker.messages.deleteAction'),
       t('confirmation.cancel'),
+      'danger',
     )
     if (!confirmed) return false
     imageDeleteLoadingId.value = id

@@ -16,7 +16,7 @@ import { useDockerStore } from '@/stores/docker'
 import { useNodeStore } from '@/stores/node'
 import { useToastStore } from '@/stores/toast'
 import { formatImageTags, formatBytes, formatDockerImageBytes } from '@/utils/docker-format'
-import { VeyAlert, VeyButton, VeyInput, VeyTable, VeyTag } from '@/components/ui'
+import { VeyAlert, VeyButton, VeyInput, VeyTable, VeyTag, VeyTooltip } from '@/components/ui'
 import DockerContentWorkspace from './DockerContentWorkspace.vue'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 import type { DockerImageSummary } from '@/api/interface/docker'
@@ -89,6 +89,17 @@ const formatCreatedAt = (createdAt: number) =>
   new Date(createdAt * 1000).toLocaleString(locale.value === 'zh' ? 'zh-CN' : 'en-US')
 
 const shortImageId = (id: string) => id.replace(/^sha256:/, '').substring(0, 12)
+
+/** 将按钮与所在行的标签和短 ID 对应，避免相邻版本混淆。 */
+const deleteHint = (image: DockerImageSummary) => {
+  if (image.containerCount > 0) {
+    return t('app.docker.images.actions.inUse', { count: image.containerCount })
+  }
+  return t('app.docker.images.actions.deleteTarget', {
+    name: image.tags[0] || t('app.docker.images.actions.untagged'),
+    id: shortImageId(image.id),
+  })
+}
 
 const importStatusText = computed(() =>
   importStage.value === 'loading'
@@ -282,7 +293,13 @@ useErrorToast(() => store.imageListError, {
           v-if="store.imageListError && !store.imageListLoadedAt && !store.imagesList.length"
           @retry="store.fetchImagesList()"
         />
-        <VeyTable v-if="filteredImages.length" :data="filteredImages" :columns="columns" border>
+        <VeyTable
+          v-if="filteredImages.length"
+          :data="filteredImages"
+          :columns="columns"
+          row-key="id"
+          border
+        >
           <template #tags="{ row }: { row: DockerImageSummary }">
             <div class="resource-name-cell">
               <span :title="formatImageTags(row.tags)">{{ formatImageTags(row.tags) }}</span>
@@ -304,21 +321,24 @@ useErrorToast(() => store.imageListError, {
             {{ formatCreatedAt(row.createdAt) }}
           </template>
           <template #actions="{ row }: { row: DockerImageSummary }">
-            <VeyButton
-              type="danger"
-              size="small"
-              :aria-busy="store.imageDeleteLoadingId === row.id"
-              :disabled="row.containerCount > 0 || Boolean(store.imageDeleteLoadingId)"
-              :title="
-                row.containerCount > 0
-                  ? t('app.docker.images.actions.inUse', { count: row.containerCount })
-                  : undefined
-              "
-              data-ui="image-delete-button"
-              @click="store.handleDeleteImage(row.id)"
+            <VeyTooltip
+              :text="deleteHint(row)"
+              position="left"
+              :delay="200"
+              data-ui="image-delete-hint"
             >
-              {{ t('app.docker.images.actions.delete') }}
-            </VeyButton>
+              <VeyButton
+                type="danger"
+                size="small"
+                :aria-busy="store.imageDeleteLoadingId === row.id"
+                :disabled="row.containerCount > 0 || Boolean(store.imageDeleteLoadingId)"
+                :aria-label="deleteHint(row)"
+                data-ui="image-delete-button"
+                @click="store.handleDeleteImage(row.id)"
+              >
+                {{ t('app.docker.images.actions.delete') }}
+              </VeyButton>
+            </VeyTooltip>
           </template>
         </VeyTable>
         <DockerListEmpty
@@ -471,6 +491,11 @@ useErrorToast(() => store.imageListError, {
   flex: 1;
   min-height: 160px;
   overflow: auto;
+}
+
+/* 鼠标和键盘都能沿整行核对操作目标，点击后不保留旧行高亮。 */
+.image-table-shell :deep(tbody tr:is(:hover, :has(:focus-visible)) > td) {
+  background-color: var(--vdl-bg-hover);
 }
 
 .resource-name-cell {

@@ -676,7 +676,7 @@ const zh: typeof en = {
         containerCount: '{count} 个容器',
         invalidImageId: '镜像 ID 错误',
         deleteImageConfirmAllTags:
-          '确认删除镜像“{name}”及该镜像 ID 关联的全部 {count} 个标签？此操作不可撤销。',
+          '确认删除该镜像及其全部关联标签？此操作不可撤销。\n\n镜像 ID：{id}\n关联标签：\n{tags}',
         deleteImageSuccess: '镜像 {name} 已删除。',
         deleteImageFailed: '删除镜像 {name} 失败：{message}',
         deleteNetworkSuccess: '网络已删除。',
@@ -1121,6 +1121,8 @@ const zh: typeof en = {
         },
         actions: {
           delete: '删除',
+          deleteTarget: '删除镜像 {name}（{id}）',
+          untagged: '无标签',
           inUse: '该镜像正被 {count} 个容器引用，无法删除。',
         },
         archiveImport: {

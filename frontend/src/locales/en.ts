@@ -700,7 +700,7 @@ const en = {
         containerCount: '{count} containers',
         invalidImageId: 'Invalid image ID',
         deleteImageConfirmAllTags:
-          'Delete image "{name}" and all {count} tags associated with this image ID? This cannot be undone.',
+          'Delete this image and all associated tags? This cannot be undone.\n\nImage ID: {id}\nAssociated tags:\n{tags}',
         deleteImageSuccess: 'Image {name} deleted.',
         deleteImageFailed: 'Failed to delete image {name}: {message}',
         deleteNetworkSuccess: 'Network deleted.',
@@ -1150,6 +1150,8 @@ const en = {
         },
         actions: {
           delete: 'Delete',
+          deleteTarget: 'Delete image {name} ({id})',
+          untagged: 'Untagged',
           inUse: 'This image is referenced by {count} container(s) and cannot be deleted.',
         },
         archiveImport: {

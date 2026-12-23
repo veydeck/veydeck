@@ -46,7 +46,7 @@ const openImportView = async (wrapper: ReturnType<typeof mountView>) => {
   await nextTick()
 }
 
-describe('DockerImageList image archive import', () => {
+describe('DockerImageList', () => {
   beforeEach(() => {
     document.body.innerHTML = ''
     state.docker = reactive({
@@ -69,6 +69,29 @@ describe('DockerImageList image archive import', () => {
     state.toast.error.mockReset()
     state.toast.success.mockReset()
     state.toast.info.mockReset()
+  })
+
+  it('区分相邻版本、无标签镜像和占用状态，并传递对应的完整 ID', async () => {
+    const images = ['demo:1', 'demo:2', '', 'demo:3'].map((tag, index) => ({
+      id: 'sha256:' + String(index).repeat(64),
+      tags: tag ? [tag] : [],
+      containerCount: index === 3 ? 2 : 0,
+      sizeBytes: 1024,
+      createdAt: 1,
+    }))
+    state.docker.imagesList = images
+    const wrapper = mountView()
+    const buttons = wrapper.findAll('[data-ui="image-delete-button"]')
+    expect(buttons.map((button) => button.attributes('aria-label'))).toEqual([
+      '删除镜像 demo:1（000000000000）',
+      '删除镜像 demo:2（111111111111）',
+      '删除镜像 无标签（222222222222）',
+      '该镜像正被 2 个容器引用，无法删除。',
+    ])
+    expect(buttons[3]!.attributes('disabled')).toBeDefined()
+    await buttons[1]!.trigger('click')
+    expect(state.docker.handleDeleteImage).toHaveBeenCalledWith(images[1]!.id)
+    wrapper.unmount()
   })
 
   it('在内容区打开导入视图并隐藏镜像列表', async () => {
