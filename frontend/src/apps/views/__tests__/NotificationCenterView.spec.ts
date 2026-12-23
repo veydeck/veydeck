@@ -1,3 +1,4 @@
+import { useToastStore } from '@/stores/toast'
 import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -125,12 +126,11 @@ describe('NotificationCenterView', () => {
       .mockResolvedValueOnce({ success: false, code: 500, message: 'refresh failed' })
     const wrapper = mountView()
     await flushPromises()
-    await (
-      wrapper.vm as unknown as { loadNotifications: (silent: boolean) => Promise<void> }
-    ).loadNotifications(true)
+    await (wrapper.vm as unknown as { loadNotifications: () => Promise<void> }).loadNotifications()
     await flushPromises()
     expect(wrapper.text()).toContain('kept')
-    expect(wrapper.find('[data-slot="refresh-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-slot="refresh-warning"]').exists()).toBe(false)
+    expect(useToastStore().activeNotifications.at(-1)?.message).toBe('refresh failed')
     wrapper.unmount()
   })
 
@@ -376,6 +376,95 @@ describe('NotificationCenterView', () => {
     expect(detailItems.find((detailItem) => detailItem.label === '任务 ID')).toMatchObject({
       value: '019fa1b7-cab3-7083-9aea-581e8c05d6c4',
       span: 2,
+    })
+    wrapper.unmount()
+  })
+
+  it('刷新失败保留原选择与更新提示，列表变化不依赖未读数变化', async () => {
+    vi.mocked(notificationsApi.query)
+      .mockReset()
+      .mockResolvedValueOnce(response('kept'))
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-ui="table-select-all"] input').setValue(true)
+    useNotificationCenterStore().changeRevision++
+    await flushPromises()
+    await wrapper.get('[data-ui="notification-updates"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('kept')
+    expect(wrapper.findAll('tbody .is-selected')).toHaveLength(1)
+    expect(wrapper.find('[data-ui="notification-updates"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('批量归档固定提交对象，每批最多一百条，失败项保持选中', async () => {
+    const first = response('1')
+    first.data.items = Array.from({ length: 101 }, (_, i) => response(String(i + 1)).data.items[0]!)
+    vi.mocked(notificationsApi.query).mockReset().mockResolvedValueOnce(first)
+    const pending = deferred<{ success: boolean; code: number; message: string }>()
+    const batch = vi
+      .mocked(notificationsApi.updateBatchArchiveState)
+      .mockReset()
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+    vi.mocked(notificationsApi.unreadSummary).mockResolvedValueOnce({
+      success: true,
+      code: 200,
+      message: '',
+      data: { unreadCount: 1, version: 'v1' },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-ui="table-select-all"] input').setValue(true)
+    await wrapper.get('[data-ui="batch-archive"]').trigger('click')
+    expect(wrapper.get('[data-ui="clear-selection"]').attributes('disabled')).toBeDefined()
+    expect(batch.mock.calls[0]?.[0].notificationIds).toHaveLength(100)
+    pending.resolve({ success: true, code: 200, message: '' })
+    await flushPromises()
+    expect(batch.mock.calls[1]?.[0]).toEqual({ notificationIds: ['101'], archived: true })
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('tbody .is-selected').text()).toContain('101')
+    wrapper.unmount()
+  })
+
+  it('全部已读需要明确确认范围，归档视图不可提交', async () => {
+    vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(response('row'))
+    const readAll = vi.mocked(notificationsApi.readAll).mockReset()
+    const wrapper = mountView()
+    await flushPromises()
+    useNotificationCenterStore().unreadCount = 83
+    await flushPromises()
+    await wrapper.get('[data-ui="mark-all-read"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('83')
+    await wrapper.get('[data-ui="application-confirmation-cancel"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { changeScope: (scope: string) => void }
+    vm.changeScope('archived')
+    await flushPromises()
+    expect(wrapper.get('[data-ui="mark-all-read"]').attributes('disabled')).toBeDefined()
+    expect(readAll).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('登录锁定通知打开对应操作日志事件', async () => {
+    const page = response('login')
+    const item = page.data.items[0]!
+    item.code = 'loginLockout'
+    item.action = {
+      appId: 'operation-log',
+      labelKey: 'app.notificationCenter.openTarget',
+      payload: {},
+    }
+    item.capabilities.canOpenTarget = true
+    vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(page)
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { openTarget: (item: NotificationSummary) => void }
+    vm.openTarget(item)
+    expect(openWindowWithPayloadMock).toHaveBeenCalledWith('operation-log', {
+      eventId: 'event-login',
     })
     wrapper.unmount()
   })

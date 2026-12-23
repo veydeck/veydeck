@@ -9,6 +9,9 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
   const unreadCount = ref(0)
   const latestCreatedAt = ref<string>()
   const version = ref('')
+  // 已读通知的归档不会改变未读摘要，列表需单独监听服务端变化。
+  const changeRevision = ref(0)
+  let refreshQueued = false
   const loadedAt = ref<string>()
   const error = ref<string>()
   const polling = ref(false)
@@ -19,16 +22,20 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
   let requestSequence = 0
   let started = false
 
-  /** 查询未读摘要；请求重叠时复用当前状态，失败不会清空旧计数。 */
-  async function refreshUnreadSummary() {
-    if (polling.value) return false
+  /** 查询未读摘要；请求期间收到的事件与写入回执合并补查，普通轮询不排队。 */
+  async function refreshUnreadSummary(afterChange = false): Promise<boolean> {
+    if (polling.value) {
+      refreshQueued ||= afterChange
+      return false
+    }
     polling.value = true
     const sequence = ++requestSequence
     const requestController = new AbortController()
     controller = requestController
     try {
       const response = await notificationsApi.unreadSummary(requestController.signal)
-      if (sequence !== requestSequence || !response.success || !response.data) return false
+      if (sequence !== requestSequence) return false
+      if (!response.success || !response.data) throw new Error(response.message)
       const changed = version.value !== '' && version.value !== response.data.version
       unreadCount.value = response.data.unreadCount
       latestCreatedAt.value = response.data.latestCreatedAt
@@ -38,13 +45,18 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
       return changed
     } catch (cause) {
       if (sequence === requestSequence && !requestController.signal.aborted) {
-        error.value = cause instanceof Error ? cause.message : 'Failed to load unread notifications'
+        error.value =
+          (cause instanceof Error && cause.message) || 'Failed to load unread notifications'
       }
       return false
     } finally {
       if (sequence === requestSequence) {
         polling.value = false
         controller = undefined
+        if (refreshQueued) {
+          refreshQueued = false
+          void refreshUnreadSummary()
+        }
       }
     }
   }
@@ -54,7 +66,8 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
     if (typeof EventSource === 'undefined' || changeStream) return
     changeStream = new EventSource('/api/v1/notifications/events', { withCredentials: true })
     changeStream.onmessage = () => {
-      void refreshUnreadSummary()
+      changeRevision.value++
+      void refreshUnreadSummary(true)
     }
   }
 
@@ -77,6 +90,7 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
   /** 登出或 Shell 卸载时停止实时监听与轮询，并按需清除当前用户状态。 */
   function stopPolling(resetState = false) {
     started = false
+    refreshQueued = false
     if (timer !== undefined) window.clearInterval(timer)
     timer = undefined
     document.removeEventListener('visibilitychange', handleVisibilityChange)
@@ -93,6 +107,7 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
       unreadCount.value = 0
       latestCreatedAt.value = undefined
       version.value = ''
+      changeRevision.value = 0
       loadedAt.value = undefined
       error.value = undefined
     }
@@ -100,6 +115,7 @@ export const useNotificationCenterStore = defineStore('notification-center', () 
 
   return {
     unreadCount,
+    changeRevision,
     latestCreatedAt,
     version,
     loadedAt,

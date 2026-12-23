@@ -111,6 +111,32 @@ describe('NotificationCenterStore', () => {
     expect(store.unreadCount).toBe(0)
   })
 
+  it('摘要请求期间的多个事件合并为一次补查，摘要版本相同也通知列表', async () => {
+    vi.stubGlobal('EventSource', EventSourceMock)
+    const result = {
+      success: true,
+      code: 200,
+      message: '',
+      data: { unreadCount: 1, version: 'same' },
+    }
+    const pending = deferred<typeof result>()
+    const api = vi
+      .mocked(notificationsApi.unreadSummary)
+      .mockReset()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(result)
+    const store = useNotificationCenterStore()
+    store.startPolling()
+    EventSourceMock.instances[0]?.emitChanged()
+    EventSourceMock.instances[0]?.emitChanged()
+    expect(api).toHaveBeenCalledTimes(1)
+    pending.resolve(result)
+    await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(2))
+    expect(store.changeRevision).toBe(2)
+    expect(store.unreadCount).toBe(1)
+    store.stopPolling(true)
+  })
+
   it('SSE 不可用时仍通过页面可见状态下的 30 秒轮询校准', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('EventSource', undefined)

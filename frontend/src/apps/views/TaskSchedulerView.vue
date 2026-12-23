@@ -57,6 +57,7 @@ const formMode = ref<'create' | 'edit'>('create')
 const editingTaskId = ref('')
 const detailVisible = ref(false)
 const detailTask = ref<ScheduledTaskSummary | null>(null)
+const detailId = ref('')
 const migrationVisible = ref(false)
 const migrationTask = ref<ScheduledTaskSummary | null>(null)
 const migrationTargetNodeId = ref('')
@@ -399,14 +400,39 @@ const removeTask = async (task: ScheduledTaskSummary) => {
 }
 const openDetail = async (task: ScheduledTaskSummary) => {
   scheduler.clearDetail()
+  detailId.value = task.taskId
   detailTask.value = task
   detailVisible.value = true
   await scheduler.loadDetail(task.taskId)
 }
+// 按通知中的定义 ID 直接读取详情，不受列表页码影响，也不覆盖进行中的编辑。
+watch(
+  () => props.payload,
+  async (payload) => {
+    const id = payload?.subjectId
+    if (typeof id !== 'string' || !id || id === 'batch') return
+    if (
+      formVisible.value ||
+      migrationVisible.value ||
+      batchVisible.value ||
+      confirmationState.value.visible
+    ) {
+      notifications.warning(t('app.notificationCenter.targetBusy'))
+      return
+    }
+    scheduler.clearDetail()
+    detailTask.value = null
+    detailId.value = id
+    detailVisible.value = true
+    await scheduler.loadDetail(id)
+  },
+  { immediate: true },
+)
+
 const cancelRun = async (run: ScheduledTaskRun) => {
   try {
     await scheduler.cancelRun(run.taskId, run.runId)
-    if (detailVisible.value && detailTask.value?.taskId === run.taskId)
+    if (detailVisible.value && detailId.value === run.taskId)
       await scheduler.loadRuns(run.taskId, scheduler.runsPage.value)
   } catch (error) {
     notifications.error(
@@ -741,14 +767,14 @@ const batchActions = computed(() => [
     />
     <ScheduledTaskDetailDrawer
       v-model="detailVisible"
-      :task="detailTask"
+      :task="scheduler.detail.value ?? detailTask"
       :detail="scheduler.detail.value"
       :detail-state="scheduler.detailState.value"
       :runs="scheduler.runs.value"
       :runs-total="scheduler.runsTotal.value"
       :runs-page="scheduler.runsPage.value"
-      @retry-detail="detailTask && scheduler.loadDetail(detailTask.taskId)"
-      @page="(page) => detailTask && scheduler.loadRuns(detailTask.taskId, page)"
+      @retry-detail="scheduler.loadDetail(detailId)"
+      @page="(page) => scheduler.loadRuns(detailId, page)"
       @clear-output="scheduler.clearOutput"
       :runs-state="scheduler.runsState.value"
       :output="scheduler.output.value"

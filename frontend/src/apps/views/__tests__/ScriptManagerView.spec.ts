@@ -162,6 +162,17 @@ describe('ScriptManagerView', () => {
     vi.useRealTimers()
   })
 
+  it('通知使用业务对象 ID 打开只读详情，不执行脚本', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.setProps({ payload: { subjectId: 'script-standard', taskId: 'run-id' } })
+    await flushPromises()
+    expect(vi.mocked(scriptsApi.detail).mock.calls.at(-1)?.[0]).toBe('script-standard')
+    expect(document.querySelector('[data-ui="script-detail-dialog"]')).not.toBeNull()
+    expect(scriptsApi.startRun).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('使用五列表格和稳定 DOM 标记，不提供刷新与执行记录入口', async () => {
     const wrapper = mountView()
     await flushPromises()

@@ -70,6 +70,28 @@ describe('TaskSchedulerView', () => {
     })
   })
 
+  it('打开通知指定的计划任务定义，不把运行 ID 用于读取详情', async () => {
+    vi.mocked(taskApi.detail).mockResolvedValueOnce({
+      success: true,
+      code: 200,
+      message: '',
+      data: {
+        ...task,
+        execution: { kind: 'shell', command: 'example', timeoutSeconds: 30, preventOverlap: true },
+      },
+    })
+    const wrapper = mount(TaskSchedulerView, {
+      props: { payload: { subjectId: task.taskId, taskId: 'run-id' } },
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+      },
+    })
+    await flushPromises()
+    expect(vi.mocked(taskApi.detail).mock.calls.at(-1)?.[0]).toBe(task.taskId)
+    expect(taskApi.startRun).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('提供稳定页面标记和真实筛选控件标识', async () => {
     const wrapper = mount(TaskSchedulerView, {
       global: {

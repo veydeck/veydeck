@@ -1705,12 +1705,19 @@ const en = {
       },
     },
     notificationCenter: {
+      summaryFailed: 'Could not update the unread count. Refresh to retry.',
+      targetBusy: 'Finish the current action before opening details from the notification.',
+      targetUnavailable:
+        'This window cannot locate the instance. See the operation log linked in the notification.',
+      readAllPrompt:
+        'Mark all unarchived notifications for this account as read? This includes all {count} currently unread items, even those filtered out or not yet loaded. Archived notifications are unchanged.',
+      batchFailed: 'Could not update {count} notifications. They remain selected for retry.',
+      loadedCount: '{count} notifications loaded',
       updatesAvailable: 'Notifications updated. Click to refresh',
       loadingMore: 'Loading more notifications…',
       loadMoreFailed: 'Failed to load more notifications',
       appName: 'Notification Center',
       searchPlaceholder: 'Search notifications, sources, or targets',
-      refresh: '@:common.refresh',
       markAllRead: 'Mark All Read',
       archiveSelected: 'Archive Selected',
       restoreSelected: 'Restore Selected',

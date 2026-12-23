@@ -13,6 +13,7 @@ import type {
 } from '@/api/interface/suites'
 import { VeyButton, VeyEmpty, VeySidebar, VeyToolbar, VeyInput, VeySelect } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
+import { useToastStore } from '@/stores/toast'
 import { useNodeStore } from '@/stores/node'
 import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
@@ -37,6 +38,7 @@ interface SuiteCardModel {
   status: string
 }
 
+const props = defineProps<{ payload?: Record<string, unknown> }>()
 const { t } = useI18n()
 const nodeStore = useNodeStore()
 const {
@@ -373,6 +375,39 @@ async function confirmUninstall(removeData: boolean) {
   }
 }
 
+// 套件通知引用的是部署实例，必须在相同节点的目录中定位，不能把实例 ID 当成套件 ID。
+const pendingInstance = ref<string>()
+watch(
+  () => props.payload,
+  (payload) => {
+    const id = payload?.subjectId
+    pendingInstance.value = undefined
+    if (typeof id !== 'string' || !id) return
+    if (
+      (payload?.nodeId && payload.nodeId !== currentNodeId.value) ||
+      libraryMode.value ||
+      selectedSuiteId.value
+    ) {
+      useToastStore().warning(t('app.notificationCenter.targetUnavailable'))
+      return
+    }
+    pendingInstance.value = id
+  },
+  { immediate: true },
+)
+watch(
+  [pendingInstance, phase, suiteCards],
+  () => {
+    const id = pendingInstance.value
+    if (!id || phase.value === 'loading') return
+    pendingInstance.value = undefined
+    const card = suiteCards.value.find((item) => item.instance?.instanceId === id)
+    if (card && !selectedSuiteId.value) selectedSuiteId.value = card.suite.suiteId
+    else useToastStore().warning(t('app.notificationCenter.targetUnavailable'))
+  },
+  { immediate: true },
+)
+
 watch(catalog, () => {
   if (
     selectedSuiteId.value &&
@@ -382,6 +417,7 @@ watch(catalog, () => {
   }
 })
 watch(currentNodeId, () => {
+  pendingInstance.value = undefined
   closeDetail()
   deleteTarget.value = null
   uninstallTarget.value = null

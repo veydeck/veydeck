@@ -13,6 +13,8 @@ import type {
   NotificationSummary,
   OperationModule,
 } from '@/api/generated'
+import ApplicationConfirmationDialog from '@/components/layout/ApplicationConfirmationDialog.vue'
+import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
 import { notificationsApi } from '@/api/modules/notifications'
 import { useNotificationCenterStore } from '@/stores/notification-center'
 import { useToastStore } from '@/stores/toast'
@@ -21,7 +23,6 @@ import type { AppId } from '@/apps/registry'
 import { formatDateTime } from '@/utils/time'
 import {
   VeyActionMenu,
-  VeyAlert,
   VeyButton,
   VeyDateTimeRangePicker,
   VeyDescriptions,
@@ -45,6 +46,8 @@ defineProps<{
 
 const { t, locale } = useI18n()
 const toastStore = useToastStore()
+const { confirmationState, showConfirmation, handleConfirmationResponse } =
+  useApplicationConfirmation()
 const centerStore = useNotificationCenterStore()
 const windowStore = useWindowManagerStore()
 
@@ -68,16 +71,28 @@ const selectedIds = ref<string[]>([])
 const initialLoading = ref(false)
 const refreshing = ref(false)
 const loadError = ref<string>()
-const refreshError = ref<string>()
+let disposed = false
+const retryItem = ref<NotificationSummary>()
 const loadedOnce = ref(false)
 
 const drawerOpen = ref(false)
 const detail = ref<NotificationDetail>()
 const detailLoading = ref(false)
 const detailError = ref<string>()
-const pendingIds = ref(new Set<string>())
+const rowPending = ref(false)
 const readAllPending = ref(false)
 const batchPending = ref(false)
+const mutating = computed(() => batchPending.value || readAllPending.value || rowPending.value)
+const busy = computed(() => mutating.value || refreshing.value || initialLoading.value)
+const canBatch = computed(() => {
+  const selected = new Set(selectedIds.value)
+  if (!selected.size) return false
+  for (const row of items.value) {
+    if (!selected.delete(row.notificationId)) continue
+    if (row.archivedAt ? !row.capabilities.canRestore : !row.capabilities.canArchive) return false
+  }
+  return selected.size === 0
+})
 const emptyValue = '—'
 
 let listSequence = 0
@@ -271,69 +286,97 @@ function buildQuery() {
 
 const appliedQuery = ref<NotificationQuery>(buildQuery())
 
-/** 按已应用条件加载首批或追加结果；新查询取消旧请求。 */
-async function loadNotifications(silent = false, append = false) {
+/** 同条件刷新先在内存重建已读到的批次，全部成功后再替换，避免失败时丢失阅读位置。 */
+async function loadNotifications(append = false, query = appliedQuery.value) {
   if (
-    append &&
-    (!nextCursor.value || loadingMore.value || refreshing.value || initialLoading.value)
+    disposed ||
+    mutating.value ||
+    (append && (!nextCursor.value || loadingMore.value || busy.value))
   )
     return
-  const cursor = append ? (nextCursor.value ?? undefined) : undefined
+  const changed = JSON.stringify(query) !== JSON.stringify(appliedQuery.value)
   const versionAtStart = centerStore.version
+  const revisionAtStart = centerStore.changeRevision
   const sequence = ++listSequence
   listController?.abort()
   const controller = new AbortController()
   listController = controller
   loadingMore.value = append
+  initialLoading.value = !loadedOnce.value
+  refreshing.value = !append && loadedOnce.value
+  loadError.value = undefined
   loadMoreError.value = undefined
-  if (!append && (loadedOnce.value || silent)) refreshing.value = true
-  else if (!append) initialLoading.value = true
-  if (!silent) loadError.value = undefined
-  refreshError.value = undefined
+  let success = false
   try {
-    const response = await notificationsApi.query(
-      { ...appliedQuery.value, cursor },
-      controller.signal,
-    )
-    if (sequence !== listSequence || controller.signal.aborted) return
-    if (!response.success || !response.data) throw new Error(response.message)
-    const existing = new Set(items.value.map((item) => item.notificationId))
-    items.value = append
-      ? [
-          ...items.value,
-          ...response.data.items.filter((item) => !existing.has(item.notificationId)),
-        ]
-      : response.data.items
-    nextCursor.value = response.data.nextCursor
-    if (!append) updatesAvailable.value = centerStore.version !== versionAtStart
-    selectedIds.value = selectedIds.value.filter((id) =>
-      items.value.some((item) => item.notificationId === id),
-    )
+    const rows: NotificationSummary[] = append ? [...items.value] : []
+    const seen = new Set(rows.map((row) => row.notificationId))
+    const targetCount = changed || append ? 0 : items.value.length
+    let cursor = append ? nextCursor.value : null
+    do {
+      const response = await notificationsApi.query(
+        { ...query, cursor: cursor ?? undefined },
+        controller.signal,
+      )
+      if (sequence !== listSequence || controller.signal.aborted) return
+      if (!response.success || !response.data) throw new Error(response.message)
+      for (const item of response.data.items) {
+        if (!seen.has(item.notificationId)) rows.push(item)
+        seen.add(item.notificationId)
+      }
+      if (cursor && cursor === response.data.nextCursor)
+        throw new Error(t('app.notificationCenter.loadMoreFailed'))
+      cursor = response.data.nextCursor
+    } while (cursor && rows.length < targetCount)
+    archiveScope.value = query.archiveScope
+    appliedQuery.value = query
+    items.value = rows
+    nextCursor.value = cursor
+    if (!append)
+      updatesAvailable.value =
+        centerStore.version !== versionAtStart || centerStore.changeRevision !== revisionAtStart
+    selectedIds.value = changed ? [] : selectedIds.value.filter((id) => seen.has(id))
+    if (changed) {
+      const viewport = listShell.value?.querySelector('.vl-table-wrapper')
+      if (viewport) viewport.scrollTop = 0
+    }
     loadedOnce.value = true
+    success = true
   } catch (cause) {
     if (sequence !== listSequence || controller.signal.aborted) return
-    const message = cause instanceof Error ? cause.message : t('app.notificationCenter.fetchFailed')
+    const message =
+      (cause instanceof Error && cause.message) ||
+      t(
+        append
+          ? 'app.notificationCenter.loadMoreFailed'
+          : loadedOnce.value
+            ? 'app.notificationCenter.refreshFailed'
+            : 'app.notificationCenter.fetchFailed',
+      )
     if (append) loadMoreError.value = message
-    else if (items.value.length || silent) refreshError.value = message
-    else loadError.value = message
+    else if (!loadedOnce.value) loadError.value = message
+    archiveScope.value = appliedQuery.value.archiveScope
+    toastStore.error(message)
   } finally {
     if (sequence === listSequence) {
       loadingMore.value = false
       initialLoading.value = false
       refreshing.value = false
       listController = undefined
-      if (!loadMoreError.value && !refreshError.value && !loadError.value) {
+      if (success) {
         await nextTick()
-        checkLoadMore()
+        if (sequence === listSequence) checkLoadMore()
       }
     }
   }
 }
 
-/** 应用筛选并重置列表、游标和选择。 */
+/** 筛选输入在请求成功前不参与续查和批量操作。 */
+function changeScope(value: NotificationArchiveScope) {
+  archiveScope.value = value
+  applyFilters()
+}
 function applyFilters() {
-  appliedQuery.value = buildQuery()
-  refreshUpdates()
+  void loadNotifications(false, buildQuery())
 }
 
 /** 列表接近底部时加载后续批次，错误时等待用户重试。 */
@@ -341,23 +384,35 @@ function checkLoadMore() {
   const viewport = listShell.value?.querySelector('.vl-table-wrapper')
   if (!viewport || viewport.clientHeight === 0 || loadMoreError.value) return
   if (viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 120) {
-    void loadNotifications(false, true)
+    void loadNotifications(true)
   }
 }
 
 /** 重试或手动读取下一批通知。 */
 function loadMore() {
-  void loadNotifications(false, true)
+  void loadNotifications(true)
 }
 
 /** 刷新已应用条件下的通知，保留尚未提交的筛选输入。 */
 function refreshUpdates() {
-  items.value = []
-  nextCursor.value = null
-  selectedIds.value = []
-  const viewport = listShell.value?.querySelector('.vl-table-wrapper')
-  if (viewport) viewport.scrollTop = 0
+  if (centerStore.error) void centerStore.refreshUnreadSummary()
   void loadNotifications()
+}
+
+/** 写操作开始前撤销旧追加，防止迟到响应把已移除行放回列表。 */
+function cancelAppend() {
+  if (!loadingMore.value) return
+  listSequence++
+  listController?.abort()
+  listController = undefined
+  loadingMore.value = false
+}
+
+/** 状态写入后重新核对桌面计数，并在列表不足一屏时继续加载。 */
+function reconcile() {
+  if (disposed) return
+  void centerStore.refreshUnreadSummary(true)
+  void nextTick(checkLoadMore)
 }
 
 /** 返回通知行选择控件的本地化无障碍名称。 */
@@ -365,21 +420,17 @@ function selectionRowLabel(row: NotificationSummary) {
   return t('app.notificationCenter.selection.row', { name: notificationTitle(row.code) })
 }
 
-function setPending(notificationId: string, pending: boolean) {
-  const next = new Set(pendingIds.value)
-  if (pending) next.add(notificationId)
-  else next.delete(notificationId)
-  pendingIds.value = next
-}
-
 async function updateReadState(item: NotificationSummary, read: boolean) {
-  if (pendingIds.value.has(item.notificationId)) return
-  setPending(item.notificationId, true)
+  if (busy.value) return
+  cancelAppend()
+  rowPending.value = true
   try {
     const response = await notificationsApi.updateReadState(item.notificationId, { read })
     if (!response.success) throw new Error(response.message)
     const readAt = read ? new Date().toISOString() : undefined
     item.readAt = readAt
+    item.capabilities.canMarkRead = !read
+    item.capabilities.canMarkUnread = read
     if (
       (appliedQuery.value.readFilter === 'unread' && read) ||
       (appliedQuery.value.readFilter === 'read' && !read)
@@ -388,82 +439,103 @@ async function updateReadState(item: NotificationSummary, read: boolean) {
       selectedIds.value = selectedIds.value.filter((id) => id !== item.notificationId)
     }
     if (detail.value?.notificationId === item.notificationId) detail.value.readAt = readAt
-    await centerStore.refreshUnreadSummary()
-    await nextTick()
-    checkLoadMore()
+    reconcile()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
-    setPending(item.notificationId, false)
+    rowPending.value = false
   }
 }
 
 async function updateArchiveState(item: NotificationSummary, archived: boolean) {
-  if (pendingIds.value.has(item.notificationId)) return
-  setPending(item.notificationId, true)
+  if (busy.value) return
+  cancelAppend()
+  rowPending.value = true
   try {
     const response = await notificationsApi.updateArchiveState(item.notificationId, { archived })
     if (!response.success) throw new Error(response.message)
     items.value = items.value.filter((row) => row.notificationId !== item.notificationId)
     selectedIds.value = selectedIds.value.filter((id) => id !== item.notificationId)
     if (detail.value?.notificationId === item.notificationId) drawerOpen.value = false
-    await centerStore.refreshUnreadSummary()
-    await nextTick()
-    checkLoadMore()
+    reconcile()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
   } finally {
-    setPending(item.notificationId, false)
+    rowPending.value = false
   }
 }
 
+/** 全部已读作用于当前用户的整个未归档收件箱，不受筛选或分页限制。 */
 async function markAllRead() {
-  if (readAllPending.value) return
+  if (busy.value || archiveScope.value !== 'active' || !centerStore.unreadCount) return
+  const confirmed = await showConfirmation(
+    t('app.notificationCenter.readAllPrompt', { count: centerStore.unreadCount }),
+    t('app.notificationCenter.markAllRead'),
+    t('app.notificationCenter.markAllRead'),
+    t('common.cancel'),
+  )
+  if (!confirmed || busy.value || archiveScope.value !== 'active' || !centerStore.unreadCount)
+    return
+  cancelAppend()
   readAllPending.value = true
   try {
     const response = await notificationsApi.readAll()
     if (!response.success) throw new Error(response.message)
     const now = new Date().toISOString()
-    items.value.forEach((item) => {
-      item.readAt ??= now
-    })
+    for (const row of items.value)
+      if (!row.archivedAt) {
+        row.readAt ??= now
+        row.capabilities.canMarkRead = false
+        row.capabilities.canMarkUnread = true
+      }
     if (appliedQuery.value.readFilter === 'unread') {
       items.value = []
       selectedIds.value = []
+      nextCursor.value = null
     }
-    await centerStore.refreshUnreadSummary()
-    await nextTick()
-    checkLoadMore()
   } catch {
     toastStore.error(t('app.notificationCenter.updateFailed'))
+    return
   } finally {
     readAllPending.value = false
   }
+  if (disposed) return
+  void centerStore.refreshUnreadSummary(true)
+  await loadNotifications()
 }
 
+/** 按接口上限分组提交固定的目标集合，仅从当前列表移除成功组。 */
 async function updateSelectedArchiveState() {
-  if (batchPending.value || selectedIds.value.length === 0) return
+  if (busy.value || !canBatch.value) return
+  const ids = [...selectedIds.value]
+  const archived = appliedQuery.value.archiveScope === 'active'
+  const succeeded = new Set<string>()
+  cancelAppend()
   batchPending.value = true
   try {
-    const response = await notificationsApi.updateBatchArchiveState({
-      notificationIds: selectedIds.value,
-      archived: archiveScope.value === 'active',
-    })
-    if (!response.success) throw new Error(response.message)
-    const selected = new Set(selectedIds.value)
-    items.value = items.value.filter((item) => !selected.has(item.notificationId))
-    selectedIds.value = []
-    await centerStore.refreshUnreadSummary()
-    await nextTick()
-    checkLoadMore()
-  } catch {
-    toastStore.error(t('app.notificationCenter.updateFailed'))
+    for (let start = 0; start < ids.length && !disposed; start += 100) {
+      const notificationIds = ids.slice(start, start + 100)
+      try {
+        const result = await notificationsApi.updateBatchArchiveState({ notificationIds, archived })
+        if (result.success) for (const id of notificationIds) succeeded.add(id)
+      } catch {
+        // 单批失败不影响其他独立批次，最后统一提示可重试的数量。
+      }
+    }
+    if (disposed) return
+    items.value = items.value.filter((item) => !succeeded.has(item.notificationId))
+    selectedIds.value = ids.filter((id) => !succeeded.has(id))
+    if (selectedIds.value.length)
+      toastStore.error(t('app.notificationCenter.batchFailed', { count: selectedIds.value.length }))
+    if (succeeded.size) reconcile()
   } finally {
     batchPending.value = false
   }
 }
 
 async function openDetail(item: NotificationSummary) {
+  if (busy.value || !item.capabilities.canViewDetails) return
+  retryItem.value = item
   drawerOpen.value = true
   detail.value = undefined
   detailError.value = undefined
@@ -476,12 +548,16 @@ async function openDetail(item: NotificationSummary) {
     const response = await notificationsApi.detail(item.notificationId, controller.signal)
     if (sequence !== detailSequence || controller.signal.aborted) return
     if (!response.success || !response.data) throw new Error(response.message)
+    if (response.data.notificationId !== item.notificationId)
+      throw new Error(t('app.notificationCenter.detailFailed'))
     detail.value = response.data
-    if (!item.readAt) await updateReadState(item, true)
+    if (!response.data.readAt && response.data.capabilities.canMarkRead)
+      await updateReadState(item, true)
   } catch (cause) {
     if (sequence !== detailSequence || controller.signal.aborted) return
     detailError.value =
-      cause instanceof Error ? cause.message : t('app.notificationCenter.detailFailed')
+      (cause instanceof Error && cause.message) || t('app.notificationCenter.detailFailed')
+    toastStore.error(detailError.value)
   } finally {
     if (sequence === detailSequence) {
       detailLoading.value = false
@@ -490,37 +566,49 @@ async function openDetail(item: NotificationSummary) {
   }
 }
 
+/** 以事件 ID 定位通知产生时的操作记录，业务对象删除后仍可核对。 */
+function openEvent(item: NotificationSummary) {
+  drawerOpen.value = false
+  windowStore.openWindowWithPayload('operation-log', { eventId: item.operationEventId })
+}
 function openTarget(item: NotificationSummary) {
-  if (!item.action) return
-  windowStore.openWindowWithPayload(item.action.appId as AppId, item.action.payload)
+  if (!item.action || !item.capabilities.canOpenTarget) return
+  drawerOpen.value = false
+  const { appId, payload } = item.action
+  const target = { ...payload }
+  if (appId === 'operation-log') target.eventId = item.operationEventId
+  if (item.code === 'dockerProjectTaskFinished' && typeof payload.subjectId === 'string')
+    target.composeProject = payload.subjectId
+  windowStore.openWindowWithPayload(appId as AppId, target)
 }
 
 function rowActions(item: NotificationSummary) {
   return [
     {
       label: t('app.notificationCenter.actions.details'),
+      disabled: !item.capabilities.canViewDetails,
       handler: () => void openDetail(item),
     },
     item.readAt
       ? {
           label: t('app.notificationCenter.actions.markUnread'),
-          disabled: pendingIds.value.has(item.notificationId),
+          disabled: !item.capabilities.canMarkUnread,
           handler: () => void updateReadState(item, false),
         }
       : {
           label: t('app.notificationCenter.actions.markRead'),
-          disabled: pendingIds.value.has(item.notificationId),
+          disabled: !item.capabilities.canMarkRead,
           handler: () => void updateReadState(item, true),
         },
     item.archivedAt
       ? {
           label: t('app.notificationCenter.actions.restore'),
-          disabled: pendingIds.value.has(item.notificationId),
+          disabled: !item.capabilities.canRestore,
           handler: () => void updateArchiveState(item, false),
         }
       : {
           label: t('app.notificationCenter.actions.archive'),
-          disabled: pendingIds.value.has(item.notificationId),
+          disabled: !item.capabilities.canArchive,
           handler: () => void updateArchiveState(item, true),
         },
   ]
@@ -554,10 +642,19 @@ function outcomeTagType(
   return 'danger'
 }
 
-watch(archiveScope, () => {
-  selectedIds.value = []
-  applyFilters()
-})
+watch(
+  () => centerStore.changeRevision,
+  () => {
+    if (loadedOnce.value) updatesAvailable.value = true
+  },
+)
+watch(
+  () => Boolean(centerStore.error),
+  (failed) => {
+    if (failed) toastStore.warning(t('app.notificationCenter.summaryFailed'))
+  },
+  { immediate: true },
+)
 watch(
   () => centerStore.version,
   (next, previous) => {
@@ -566,6 +663,7 @@ watch(
 )
 watch(drawerOpen, (open) => {
   if (!open) {
+    detailLoading.value = false
     detailSequence += 1
     detailController?.abort()
     detailController = undefined
@@ -581,6 +679,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  disposed = true
   resizeObserver?.disconnect()
   listSequence += 1
   detailSequence += 1
@@ -593,6 +692,7 @@ onBeforeUnmount(() => {
   <div
     class="notification-center"
     data-page="notification-center"
+    data-veydeck-app="notification-center"
     data-ui="notification-center-app"
   >
     <div class="toolbar" data-slot="toolbar">
@@ -629,11 +729,17 @@ onBeforeUnmount(() => {
               : t('app.notificationCenter.moreFilters')
           }}
         </VeyButton>
-        <VeyButton type="primary" data-ui="search-notifications" @click="applyFilters">
+        <VeyButton
+          type="primary"
+          :disabled="mutating"
+          data-ui="search-notifications"
+          @click="applyFilters"
+        >
           {{ t('common.search') }}
         </VeyButton>
         <VeyButton
-          :disabled="centerStore.unreadCount === 0"
+          data-ui="mark-all-read"
+          :disabled="busy || archiveScope !== 'active' || centerStore.unreadCount === 0"
           :loading="readAllPending"
           @click="markAllRead"
         >
@@ -649,7 +755,9 @@ onBeforeUnmount(() => {
       >
         <VeySelect
           id="notification-archive-filter"
-          v-model="archiveScope"
+          :model-value="archiveScope"
+          :disabled="mutating"
+          @update:model-value="(value) => changeScope(value as NotificationArchiveScope)"
           name="notificationArchiveScope"
           :aria-label="t('app.notificationCenter.filters.archiveScope')"
           :options="archiveOptions"
@@ -700,55 +808,25 @@ onBeforeUnmount(() => {
       </VeyFormItem>
     </div>
 
-    <VeyAlert
-      v-if="refreshError"
-      type="warning"
-      show-icon
-      closable
-      :title="t('app.notificationCenter.refreshFailed')"
-      :description="refreshError"
-      :close-label="t('common.close')"
-      data-slot="refresh-warning"
-      @close="refreshError = undefined"
+    <ApplicationConfirmationDialog
+      v-bind="confirmationState"
+      @confirm="handleConfirmationResponse(true)"
+      @cancel="handleConfirmationResponse(false)"
     />
-    <VeyAlert
-      v-if="loadError"
-      type="error"
-      show-icon
-      :title="t('app.notificationCenter.fetchFailed')"
-      :description="loadError"
-      data-slot="load-error"
-    />
-
-    <VeyButton v-if="updatesAvailable" data-ui="notification-updates" @click="refreshUpdates">
-      {{ t('app.notificationCenter.updatesAvailable') }}
-    </VeyButton>
     <div
       ref="listShell"
       class="table-shell"
       data-slot="notification-list"
       @scroll.capture="checkLoadMore"
     >
-      <VeySelectionBar
-        v-if="selectedIds.length"
-        class="selection-bar"
-        :count="selectedIds.length"
-        :label="t('app.notificationCenter.selection.selected')"
-        :clear-label="t('app.notificationCenter.selection.clear')"
-        :aria-label="t('app.notificationCenter.selection.summary', { count: selectedIds.length })"
-        data-slot="batch-actions"
-        @clear="selectedIds = []"
-      >
-        <VeyButton :loading="batchPending" @click="updateSelectedArchiveState">
-          {{
-            archiveScope === 'active'
-              ? t('app.notificationCenter.archiveSelected')
-              : t('app.notificationCenter.restoreSelected')
-          }}
-        </VeyButton>
-      </VeySelectionBar>
       <VeyTable
-        v-model:selected-row-keys="selectedIds"
+        :selected-row-keys="selectedIds"
+        :inert="mutating"
+        @update:selected-row-keys="
+          (ids) => {
+            if (!mutating) selectedIds = ids.map(String)
+          }
+        "
         :data="items"
         :columns="tableColumns"
         row-key="notificationId"
@@ -775,6 +853,7 @@ onBeforeUnmount(() => {
         <template #content="{ row }: { row: NotificationSummary }">
           <button
             class="content-button"
+            :disabled="busy || !row.capabilities.canViewDetails"
             :class="{ 'is-read': Boolean(row.readAt) }"
             type="button"
             :aria-label="`${notificationTitle(row.code)} · ${row.readAt ? t('app.notificationCenter.readLabel') : t('app.notificationCenter.unreadLabel')}`"
@@ -787,36 +866,63 @@ onBeforeUnmount(() => {
           <span class="target-cell">{{ targetText(row) }}</span>
         </template>
         <template #actions="{ row }: { row: NotificationSummary }">
-          <VeyActionMenu
-            :actions="rowActions(row)"
-            :disabled="pendingIds.has(row.notificationId)"
-            :label="t('common.actions')"
-          />
+          <VeyActionMenu :actions="rowActions(row)" :disabled="busy" :label="t('common.actions')" />
         </template>
         <template #empty>
-          <VeyEmpty :description="emptyDescription">
-            <template #extra>
-              <VeyButton v-if="loadError" @click="loadNotifications()">
-                {{ t('app.notificationCenter.refresh') }}
-              </VeyButton>
-            </template>
-          </VeyEmpty>
+          <VeyButton v-if="loadError" data-ui="retry-list" @click="applyFilters">{{
+            t('common.retry')
+          }}</VeyButton>
+          <VeyEmpty v-else-if="!initialLoading" :description="emptyDescription" />
         </template>
       </VeyTable>
       <VeyLoading :loading="initialLoading" cover />
     </div>
 
-    <div
-      v-if="loadingMore || loadMoreError"
-      class="footer"
-      data-slot="load-more"
-      aria-live="polite"
-    >
-      <span v-if="loadingMore">{{ t('app.notificationCenter.loadingMore') }}</span>
-      <template v-else-if="loadMoreError">
-        <span>{{ t('app.notificationCenter.loadMoreFailed') }}</span>
-        <VeyButton data-ui="retry-load-more" @click="loadMore">{{ t('common.retry') }}</VeyButton>
-      </template>
+    <div class="footer" data-slot="footer">
+      <VeySelectionBar
+        v-if="selectedIds.length"
+        class="selection-bar"
+        :count="selectedIds.length"
+        :label="t('app.notificationCenter.selection.selected')"
+        :clear-label="t('app.notificationCenter.selection.clear')"
+        :aria-label="t('app.notificationCenter.selection.summary', { count: selectedIds.length })"
+        data-slot="batch-actions"
+        :clear-disabled="busy"
+        @clear="selectedIds = []"
+      >
+        <VeyButton
+          data-ui="batch-archive"
+          :disabled="busy || !canBatch"
+          :loading="batchPending"
+          @click="updateSelectedArchiveState"
+        >
+          {{
+            archiveScope === 'active'
+              ? t('app.notificationCenter.archiveSelected')
+              : t('app.notificationCenter.restoreSelected')
+          }}
+        </VeyButton>
+      </VeySelectionBar>
+
+      <span v-else class="list-summary">{{
+        t('app.notificationCenter.loadedCount', { count: items.length })
+      }}</span>
+      <span role="status" data-slot="progress">
+        <span v-if="loadingMore" data-slot="load-more">{{
+          t('app.notificationCenter.loadingMore')
+        }}</span>
+        <VeyButton v-else-if="loadMoreError" data-ui="retry-load-more" @click="loadMore">{{
+          t('common.retry')
+        }}</VeyButton>
+      </span>
+      <VeyButton
+        :disabled="busy"
+        :loading="refreshing"
+        :data-ui="updatesAvailable ? 'notification-updates' : 'refresh-list'"
+        @click="refreshUpdates"
+      >
+        {{ t(updatesAvailable ? 'app.notificationCenter.updatesAvailable' : 'common.refresh') }}
+      </VeyButton>
     </div>
 
     <VeyDrawer
@@ -825,20 +931,35 @@ onBeforeUnmount(() => {
       width="min(560px, 92vw)"
       data-ui="notification-detail-drawer"
     >
-      <VeyAlert
-        v-if="detailError"
-        type="error"
-        show-icon
-        :title="t('app.notificationCenter.detailFailed')"
-        :description="detailError"
-      />
+      <div v-if="detailError && retryItem" class="retry-detail">
+        <VeyButton data-ui="retry-detail" @click="openDetail(retryItem)">{{
+          t('common.retry')
+        }}</VeyButton>
+      </div>
       <VeyLoading :loading="detailLoading" />
       <div v-if="detail" class="detail-content" data-slot="notification-detail">
         <h3>{{ notificationTitle(detail.code) }}</h3>
         <VeyDescriptions :items="detailItems" :column="2" border />
       </div>
       <template #footer>
-        <VeyButton v-if="detail?.action" type="primary" @click="openTarget(detail)">
+        <VeyButton
+          v-if="
+            detail?.action &&
+            detail.capabilities.canOpenTarget &&
+            detail.action.appId !== 'operation-log' &&
+            detail.operationEventId
+          "
+          data-ui="open-event"
+          @click="openEvent(detail)"
+        >
+          {{ t('app.notificationCenter.viewOperationLog') }}
+        </VeyButton>
+        <VeyButton
+          v-if="detail?.action && detail.capabilities.canOpenTarget"
+          data-ui="open-target"
+          type="primary"
+          @click="openTarget(detail)"
+        >
           {{ t(detail.action.labelKey) }}
         </VeyButton>
       </template>
@@ -847,7 +968,13 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.retry-detail {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
 .notification-center {
+  container-type: inline-size;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -992,8 +1119,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 0 0 auto;
   align-items: center;
-  justify-content: center;
-  min-height: 32px;
+  justify-content: space-between;
+  min-height: 50px;
+  color: var(--vdl-text-secondary);
+  font-size: var(--vdl-font-caption);
 }
 
 .detail-content h3 {
@@ -1007,11 +1136,7 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 760px) {
-  .notification-center {
-    padding: var(--vdl-space-2);
-  }
-
+@container (max-width: 760px) {
   .toolbar,
   .toolbar-filters,
   .toolbar-actions {

@@ -35,7 +35,7 @@ import {
 } from '@/components/ui'
 import type { VeyTableColumn } from '@/components/ui/VeyTable.vue'
 
-const props = defineProps<{ windowId?: string }>()
+const props = defineProps<{ windowId?: string; payload?: Record<string, unknown> }>()
 const { t } = useI18n()
 const library = useScriptLibrary()
 const nodeStore = useNodeStore()
@@ -201,12 +201,28 @@ const confirmDiscard = async () => {
   )
 }
 
-const openReadonly = async (script: ScriptSummary) => {
-  const detail = await library.loadDetail(script.scriptId)
+const openReadonly = async (scriptId: string) => {
+  const detail = await library.loadDetail(scriptId)
   if (!detail) return
   readonlyDetail.value = detail
   readonlyDialogVisible.value = true
 }
+
+// 通知中的 taskId 是执行记录，只有 subjectId 可以用于读取脚本正文。
+watch(
+  () => props.payload,
+  (payload) => {
+    const id = payload?.subjectId
+    if (typeof id !== 'string' || !id) return
+    if (formDialogVisible.value || runDialogVisible.value || confirmationState.value.visible) {
+      notifications.warning(t('app.notificationCenter.targetBusy'))
+      return
+    }
+    readonlyDialogVisible.value = false
+    void openReadonly(id)
+  },
+  { immediate: true },
+)
 
 const startCreate = () => {
   library.cancelDetail()
@@ -555,7 +571,7 @@ onBeforeUnmount(() => {
             type="button"
             class="name-button"
             :aria-label="t('app.scriptManager.actions.viewSource', { name: row.name })"
-            @click="openReadonly(row)"
+            @click="openReadonly(row.scriptId)"
           >
             {{ row.name }}
           </button>

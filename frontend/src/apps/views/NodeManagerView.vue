@@ -1320,6 +1320,35 @@ watch(
   { immediate: true },
 )
 
+// 通知只定位节点详情，不切换桌面当前节点或改变升级选择。
+watch(
+  () => props.payload,
+  async (payload, _, onCleanup) => {
+    const id = payload?.nodeId
+    if (typeof id !== 'string' || !id) return
+    let cancelled = false
+    onCleanup(() => {
+      cancelled = true
+    })
+    if (!nodes.value.some((node) => node.id === id)) await fetchNodes()
+    if (cancelled) return
+    if (
+      activeView.value !== 'list' ||
+      isEditActive.value ||
+      selectionMode.value ||
+      isUpgradeDialogOpen.value ||
+      isCheckDrawerVisible.value
+    ) {
+      toastStore.warning(t('app.notificationCenter.targetBusy'))
+      return
+    }
+    const node = nodes.value.find((node) => node.id === id)
+    if (node) activateCard(node)
+    else toastStore.error(t('app.nodes.detailLoadFailed'))
+  },
+  { immediate: true },
+)
+
 onMounted(() => {
   fetchNodes()
 })
