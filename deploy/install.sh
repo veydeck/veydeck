@@ -29,6 +29,16 @@ log_section() {
   echo -e "${COLOR_DIM}[$(date '+%Y-%m-%d %H:%M:%S')]${COLOR_RESET} ${COLOR_BOLD}${COLOR_CYAN}$*${COLOR_RESET}"
 }
 
+# 普通提示使用青色，与加粗的安装阶段标题区分。
+info() {
+  printf '%b[%s]%b %b%s%b\n' "$COLOR_DIM" "$(date '+%Y-%m-%d %H:%M:%S')" "$COLOR_RESET" "$COLOR_CYAN" "$*" "$COLOR_RESET"
+}
+
+# 仅解析颜色转义，原样显示凭据中的反斜杠和百分号。
+print_login_field() {
+  printf '    %b%-8s :%b %b%s%b\n' "$COLOR_CYAN" "$1" "$COLOR_RESET" "${COLOR_BOLD}${3:-}" "$2" "$COLOR_RESET"
+}
+
 warn() {
   echo -e "${COLOR_DIM}[$(date '+%Y-%m-%d %H:%M:%S')]${COLOR_RESET} ${COLOR_YELLOW}$*${COLOR_RESET}"
 }
@@ -721,13 +731,15 @@ log "agent service started"
 
 log_section "== install completed"
 if [[ "$PRESERVE_EXISTING_SECURITY" != "true" ]]; then
-  echo "Veydeck initial login information:"
   echo
-  echo "  Username: ${ADMIN_USERNAME}"
-  echo "  Password: ${ADMIN_PASSWORD}"
-  echo "  URL     : https://${VEYDECK_PUBLIC_HOST}:${VEYDECK_PORT}/${SAFE_ENTRY}"
+  log_section "Veydeck initial login information:"
   echo
-  echo "Please save the password now. veydeckctl can reset the password but cannot display it later."
+  print_login_field "Username" "$ADMIN_USERNAME"
+  print_login_field "Password" "$ADMIN_PASSWORD"
+  print_login_field "URL" "https://${VEYDECK_PUBLIC_HOST}:${VEYDECK_PORT}/${SAFE_ENTRY}" "$COLOR_GREEN"
+  echo
+  warn "Please save the password now."
+  warn "veydeckctl can reset the password but cannot display it later."
 else
-  echo "Existing administrator credentials and security settings were preserved."
+  info "Existing administrator credentials and security settings were preserved."
 fi
