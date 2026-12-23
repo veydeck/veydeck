@@ -81,12 +81,75 @@ watch(
   },
   { immediate: true },
 )
+/** 只在首次恢复或提交新任务时展开，轮询不改变用户的开关选择。 */
 watch(
-  () => manager.operation.value,
-  (value) => {
-    if (value) operationOpen.value = true
+  () => manager.operation.value?.operationId,
+  (id) => {
+    if (id) operationOpen.value = true
   },
 )
+watch(detailOpen, (open) => {
+  if (!open) manager.closeDetail()
+})
+
+/** 旧清单仅供核对，重新采样成功后才能继续变更。 */
+const changesDisabled = computed(
+  () =>
+    busy.value ||
+    inventory.value?.status !== 'ready' ||
+    manager.inventoryState.value.refreshing ||
+    !!manager.inventoryState.value.warning ||
+    manager.detailState.value.refreshing,
+)
+const inventoryNotice = computed(() => {
+  const data = inventory.value
+  if (!data) return ''
+  const notices = data.warnings.map((warning) => label('warnings', warning))
+  if (data.status !== 'ready')
+    notices.unshift(label('inventoryStatus', data.status), t('app.diskManager.messages.failClosed'))
+  if (manager.inventoryState.value.warning)
+    notices.unshift(t('app.diskManager.messages.lastSample'))
+  return notices.join(' · ')
+})
+
+watch(
+  () => manager.inventoryState.value,
+  (state) => {
+    if (state.initialLoading || state.refreshing) return
+    if (state.error) notifications.error(state.error)
+    if (state.warning)
+      notifications.error(t('app.diskManager.messages.refreshFailed') + ' · ' + state.warning)
+  },
+)
+watch(
+  () => manager.detailState.value.error,
+  (message) => {
+    if (message) notifications.error(message)
+  },
+)
+watch(
+  () => manager.operationState.value.warning,
+  (message, previous) => {
+    if (message && !previous) notifications.error(message)
+  },
+)
+
+/** 重试仍使用当前抽屉绑定的磁盘，不从旧详情推断目标。 */
+function retryDetail() {
+  const id = manager.selectedDiskId.value
+  if (id) void manager.loadDetail(id)
+}
+
+/** 取消请求失败仍保留任务及其轮询。 */
+async function cancelOperation() {
+  try {
+    await manager.cancel()
+  } catch (error) {
+    notifications.error(
+      error instanceof Error ? error.message : t('app.diskManager.messages.cancelFailed'),
+    )
+  }
+}
 
 const columns = computed<VeyTableColumn[]>(() => [
   {
@@ -192,12 +255,22 @@ const protectionText = (reasons: string[]) =>
     : t('app.diskManager.protection.none')
 
 const diskActions = (disk: DiskSummary) => {
-  const actions: Array<{ label: string; className?: string; handler: () => void }> = [
-    { label: t('app.diskManager.actions.detail'), handler: () => void openDetail(disk) },
+  const actions: Array<{
+    label: string
+    className?: string
+    disabled: boolean
+    handler: () => void
+  }> = [
+    {
+      label: t('app.diskManager.actions.detail'),
+      disabled: !disk.capabilities.canViewDetail,
+      handler: () => void openDetail(disk),
+    },
   ]
   if (disk.capabilities.canCreatePartition) {
     actions.push({
       label: t('app.diskManager.actions.createPartition'),
+      disabled: changesDisabled.value,
       handler: () => openForm('createPartition', disk),
     })
   }
@@ -205,6 +278,7 @@ const diskActions = (disk: DiskSummary) => {
     actions.push({
       label: t('app.diskManager.actions.erase'),
       className: 'is-danger',
+      disabled: changesDisabled.value,
       handler: () => openErase(disk),
     })
   }
@@ -259,7 +333,7 @@ const partitionActions = (partition: DiskPartition) => {
       handler: () => openPartitionForm('removeManagedVolume', partition),
     })
   }
-  return actions
+  return actions.map((action) => ({ ...action, disabled: changesDisabled.value }))
 }
 
 function openPartitionForm(
@@ -273,14 +347,16 @@ function openPartitionForm(
   partition: DiskPartition,
 ) {
   const disk = manager.detail.value
-  if (disk) openForm(kind, disk, partition)
+  if (disk?.partitions.includes(partition)) openForm(kind, disk, partition)
 }
 
+/** 先打开抽屉承载加载与重试，详情请求独立于列表。 */
 async function openDetail(disk: DiskSummary) {
   detailOpen.value = true
   await manager.loadDetail(disk.diskId)
 }
 function openForm(kind: DiskFormKind, disk: DiskSummary, partition: DiskPartition | null = null) {
+  if (changesDisabled.value || (!partition && !disks.value.includes(disk))) return
   formKind.value = kind
   targetDisk.value = disk
   targetPartition.value = partition
@@ -288,14 +364,16 @@ function openForm(kind: DiskFormKind, disk: DiskSummary, partition: DiskPartitio
   formOpen.value = true
 }
 function openErase(disk: DiskSummary) {
+  if (changesDisabled.value || !disks.value.includes(disk)) return
   targetDisk.value = disk
+  targetPartition.value = null
   form.mountName = ''
   form.confirmationText = ''
   eraseOpen.value = true
 }
 function openFormat(partition: DiskPartition) {
   const disk = manager.detail.value
-  if (!disk) return
+  if (!disk?.partitions.includes(partition) || changesDisabled.value) return
   targetDisk.value = disk
   targetPartition.value = partition
   form.confirmationText = ''
@@ -303,6 +381,7 @@ function openFormat(partition: DiskPartition) {
 }
 
 async function submitForm() {
+  if (changesDisabled.value) return
   const disk = targetDisk.value
   if (!disk) return
   let request: CreateDiskOperationRequest
@@ -360,6 +439,7 @@ async function submitForm() {
 }
 
 async function submitErase() {
+  if (changesDisabled.value) return
   const disk = targetDisk.value
   if (!disk) return
   try {
@@ -381,6 +461,7 @@ async function submitErase() {
 }
 
 async function submitFormat() {
+  if (changesDisabled.value) return
   const disk = targetDisk.value
   const partition = targetPartition.value
   if (!disk || !partition) return
@@ -402,6 +483,28 @@ async function submitFormat() {
     )
   }
 }
+
+/** 所有确认框使用同一份目标快照，并区分当前挂载路径和待设置路径。 */
+const targetItems = computed(() => {
+  const disk = targetDisk.value
+  if (!disk) return []
+  const partition = targetPartition.value
+  const mounts = partition?.mounts.length
+    ? partition.mounts.join('、')
+    : partition?.managedVolume?.mountPath
+  return [
+    { label: t('app.diskManager.targetNode'), value: nodeName.value },
+    { label: t('app.diskManager.detail.device'), value: `/dev/${disk.deviceName}` },
+    ...(partition
+      ? [{ label: t('app.diskManager.detail.partition'), value: `/dev/${partition.deviceName}` }]
+      : []),
+    {
+      label: t('app.diskManager.detail.capacity'),
+      value: formatBytes(partition?.sizeBytes ?? disk.sizeBytes),
+    },
+    ...(mounts ? [{ label: t('app.diskManager.detail.mount'), value: mounts }] : []),
+  ]
+})
 
 const detailItems = computed(() => {
   const disk = manager.detail.value
@@ -456,37 +559,31 @@ const formSubmitDisabled = computed(() => {
 <template>
   <div class="disk-manager" data-page="disk-manager">
     <div class="toolbar" data-ui="toolbar">
+      <span
+        class="inventory-notice"
+        role="status"
+        :title="inventoryNotice"
+        data-ui="inventory-status"
+        >{{ inventoryNotice }}</span
+      >
       <div class="toolbar-actions">
-        <VeyButton v-if="manager.operation.value" @click="operationOpen = true">
+        <VeyButton
+          data-ui="disk-refresh"
+          :disabled="
+            manager.inventoryState.value.initialLoading || manager.inventoryState.value.refreshing
+          "
+          @click="manager.refresh()"
+          >{{ t('common.refresh') }}</VeyButton
+        >
+        <VeyButton
+          v-if="manager.operation.value"
+          data-ui="operation-progress"
+          @click="operationOpen = true"
+        >
           {{ t('app.diskManager.actions.operation') }}
         </VeyButton>
       </div>
     </div>
-
-    <VeyAlert
-      v-if="manager.inventoryState.value.warning"
-      data-ui="alert"
-      type="warning"
-      :title="t('app.diskManager.messages.refreshFailed')"
-      :description="manager.inventoryState.value.warning"
-      show-icon
-    />
-    <VeyAlert
-      v-if="inventory && inventory.status !== 'ready'"
-      data-ui="alert"
-      :type="inventory.status === 'partial' ? 'warning' : 'error'"
-      :title="label('inventoryStatus', inventory.status)"
-      :description="t('app.diskManager.messages.failClosed')"
-      show-icon
-    />
-    <VeyAlert
-      v-for="warning in inventory?.warnings ?? []"
-      :key="warning"
-      data-ui="alert"
-      type="warning"
-      :title="label('warnings', warning)"
-      show-icon
-    />
 
     <div class="table-shell" data-ui="table" data-slot="content">
       <VeyTable v-if="disks.length" :data="disks" :columns="columns" row-key="diskId" border>
@@ -517,10 +614,19 @@ const formSubmitDisabled = computed(() => {
           />
         </template>
       </VeyTable>
-      <VeyEmpty
+      <div
         v-else-if="!manager.inventoryState.value.initialLoading"
-        :description="manager.inventoryState.value.error || t('app.diskManager.messages.empty')"
-      />
+        class="table-state"
+        data-slot="inventory-state"
+      >
+        <VeyButton
+          v-if="manager.inventoryState.value.error"
+          data-ui="inventory-retry"
+          @click="manager.refresh()"
+          >{{ t('common.retry') }}</VeyButton
+        >
+        <VeyEmpty v-else :description="t('app.diskManager.messages.empty')" />
+      </div>
       <VeyLoading :loading="manager.inventoryState.value.initialLoading" cover />
     </div>
 
@@ -531,12 +637,9 @@ const formSubmitDisabled = computed(() => {
       width="900px"
     >
       <div class="detail-content" data-slot="detail">
-        <VeyAlert
-          v-if="manager.detailState.value.error"
-          type="error"
-          :title="manager.detailState.value.error"
-          show-icon
-        />
+        <div v-if="manager.detailState.value.error" class="table-state">
+          <VeyButton data-ui="detail-retry" @click="retryDetail">{{ t('common.retry') }}</VeyButton>
+        </div>
         <template v-if="manager.detail.value">
           <VeyDescriptions :items="detailItems" :column="2" border />
           <VeyAlert
@@ -548,6 +651,7 @@ const formSubmitDisabled = computed(() => {
           />
           <div class="partition-table-shell" data-ui="table" data-slot="content">
             <VeyTable
+              v-if="manager.detail.value.partitions.length"
               :data="manager.detail.value.partitions"
               :columns="partitionColumns"
               row-key="partitionId"
@@ -580,10 +684,10 @@ const formSubmitDisabled = computed(() => {
                   <span v-else class="muted">{{ t('app.diskManager.actions.unavailable') }}</span>
                 </div>
               </template>
-              <template #empty
-                ><VeyEmpty :description="t('app.diskManager.detail.noPartitions')"
-              /></template>
             </VeyTable>
+            <div v-else class="table-state">
+              <VeyEmpty :description="t('app.diskManager.detail.noPartitions')" />
+            </div>
           </div>
         </template>
         <VeyLoading :loading="manager.detailState.value.initialLoading" cover />
@@ -603,6 +707,7 @@ const formSubmitDisabled = computed(() => {
           :title="t(`app.diskManager.form.${formKind}Notice`)"
           show-icon
         />
+        <VeyDescriptions data-ui="operation-target" :items="targetItems" :column="1" border />
         <VeyFormItem
           v-if="formNeedsMountName"
           :label="t('app.diskManager.form.mountName')"
@@ -623,7 +728,7 @@ const formSubmitDisabled = computed(() => {
         <VeyButton @click="formOpen = false">{{ t('common.cancel') }}</VeyButton>
         <VeyButton
           :type="formIsDangerous ? 'danger' : 'primary'"
-          :disabled="formSubmitDisabled"
+          :disabled="changesDisabled || formSubmitDisabled"
           :loading="manager.submitting.value"
           @click="submitForm"
         >
@@ -641,19 +746,7 @@ const formSubmitDisabled = computed(() => {
     >
       <div class="dialog-content" data-slot="content">
         <VeyAlert type="error" :title="t('app.diskManager.form.eraseNotice')" show-icon />
-        <VeyDescriptions
-          v-if="targetDisk"
-          :items="[
-            { label: t('app.diskManager.targetNode'), value: nodeName },
-            { label: t('app.diskManager.detail.device'), value: `/dev/${targetDisk.deviceName}` },
-            {
-              label: t('app.diskManager.detail.capacity'),
-              value: formatBytes(targetDisk.sizeBytes),
-            },
-          ]"
-          :column="1"
-          border
-        />
+        <VeyDescriptions data-ui="operation-target" :items="targetItems" :column="1" border />
         <VeyFormItem
           :label="t('app.diskManager.form.confirmation')"
           for="disk-erase-confirmation"
@@ -673,7 +766,11 @@ const formSubmitDisabled = computed(() => {
         <VeyButton @click="eraseOpen = false">{{ t('common.cancel') }}</VeyButton>
         <VeyButton
           type="danger"
-          :disabled="form.confirmationText !== targetDisk?.eraseConfirmationText"
+          :disabled="
+            changesDisabled ||
+            !form.confirmationText ||
+            form.confirmationText !== targetDisk?.eraseConfirmationText
+          "
           :loading="manager.submitting.value"
           @click="submitErase"
         >
@@ -691,22 +788,7 @@ const formSubmitDisabled = computed(() => {
     >
       <div class="dialog-content" data-slot="content">
         <VeyAlert type="error" :title="t('app.diskManager.form.formatPartitionNotice')" show-icon />
-        <VeyDescriptions
-          v-if="targetDisk && targetPartition"
-          :items="[
-            { label: t('app.diskManager.targetNode'), value: nodeName },
-            {
-              label: t('app.diskManager.detail.partition'),
-              value: `/dev/${targetPartition.deviceName}`,
-            },
-            {
-              label: t('app.diskManager.detail.capacity'),
-              value: formatBytes(targetPartition.sizeBytes),
-            },
-          ]"
-          :column="1"
-          border
-        />
+        <VeyDescriptions data-ui="operation-target" :items="targetItems" :column="1" border />
         <VeyFormItem
           :label="t('app.diskManager.form.confirmation')"
           for="disk-format-confirmation"
@@ -726,7 +808,11 @@ const formSubmitDisabled = computed(() => {
         <VeyButton @click="formatOpen = false">{{ t('common.cancel') }}</VeyButton>
         <VeyButton
           type="danger"
-          :disabled="form.confirmationText !== targetPartition?.formatConfirmationText"
+          :disabled="
+            changesDisabled ||
+            !form.confirmationText ||
+            form.confirmationText !== targetPartition?.formatConfirmationText
+          "
           :loading="manager.submitting.value"
           @click="submitFormat"
         >
@@ -785,16 +871,16 @@ const formSubmitDisabled = computed(() => {
           show-icon
         />
         <VeyAlert
-          v-if="manager.operation.value.warningSummary || manager.operationState.value.warning"
+          v-if="manager.operation.value.warningSummary"
           type="warning"
-          :title="manager.operation.value.warningSummary || manager.operationState.value.warning"
+          :title="manager.operation.value.warningSummary"
           show-icon
         />
         <VeyButton
           v-if="manager.operation.value.capabilities.canCancel"
           type="danger"
           :loading="manager.cancelling.value"
-          @click="manager.cancel"
+          @click="cancelOperation"
         >
           {{ t('app.diskManager.actions.cancel') }}
         </VeyButton>
@@ -823,8 +909,23 @@ const formSubmitDisabled = computed(() => {
   gap: var(--vdl-space-2);
 }
 .toolbar {
-  justify-content: flex-end;
-  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.toolbar-actions {
+  flex-shrink: 0;
+}
+.inventory-notice {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--vdl-warning);
+  font-size: var(--vdl-font-body-sm);
+}
+.table-state {
+  display: grid;
+  place-items: center;
+  height: 100%;
 }
 .field-hint,
 .muted {

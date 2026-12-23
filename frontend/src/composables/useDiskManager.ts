@@ -54,9 +54,10 @@ export function useDiskManager(nodeId: string) {
   let polling = false
   const storageKey = `veydeck.diskManager.activeOperation.${nodeId}`
 
-  const activeOperation = computed(
-    () => operation.value !== null && !terminal.has(operation.value.status),
-  )
+  // 恢复任务和终态后的设备重采样期间也不接受新的变更。
+  const trackedId = ref(sessionStorage.getItem(storageKey))
+  const activeOperation = computed(() => Boolean(trackedId.value))
+  const selectedDiskId = ref<string | null>(null)
   const errorText = (error: unknown, fallback: string) =>
     error instanceof Error && error.message ? error.message : fallback
   const isAbort = (error: unknown) =>
@@ -82,8 +83,8 @@ export function useDiskManager(nodeId: string) {
       ...inventoryState.value,
       initialLoading: !hasData,
       refreshing: hasData,
-      error: hasData ? '' : inventoryState.value.error,
-      warning: '',
+      error: '',
+      warning: inventoryState.value.warning,
     }
     try {
       const value = unwrap(
@@ -112,24 +113,41 @@ export function useDiskManager(nodeId: string) {
     }
   }
 
-  /** 按需加载详情并校验 diskId 快照。 */
+  /** 关闭抽屉时废弃在途详情，避免操作完成后刷新已关闭的设备。 */
+  const closeDetail = () => {
+    detailController?.abort()
+    detailSequence++
+    selectedDiskId.value = null
+    detail.value = null
+    detailState.value = emptyState()
+  }
+
+  /** 切换设备先清空旧分区，同一设备后台重采样期间保留只读内容。 */
   const loadDetail = async (diskId: string) => {
     detailController?.abort()
     const controller = new AbortController()
     detailController = controller
     const sequence = ++detailSequence
-    detailState.value = { ...emptyState(), initialLoading: true }
+    selectedDiskId.value = diskId
+    if (detail.value?.diskId !== diskId) detail.value = null
+    detailState.value = {
+      ...emptyState(),
+      initialLoading: !detail.value,
+      refreshing: !!detail.value,
+    }
     try {
       const value = unwrap(
         await disksApi.detail(nodeId, diskId, controller.signal),
         t('app.diskManager.messages.detailFailed'),
       )
-      if (!mounted || sequence !== detailSequence || value.diskId !== diskId) return null
+      if (!mounted || sequence !== detailSequence || controller.signal.aborted) return null
+      if (value.diskId !== diskId) throw new Error(t('app.diskManager.messages.detailFailed'))
       detail.value = value
       detailState.value = { ...emptyState(), loadedAt: new Date() }
       return value
     } catch (error) {
       if (isAbort(error) || !mounted || sequence !== detailSequence) return null
+      detail.value = null
       detailState.value = {
         ...emptyState(),
         error: errorText(error, t('app.diskManager.messages.detailFailed')),
@@ -143,13 +161,14 @@ export function useDiskManager(nodeId: string) {
     if (submitting.value || activeOperation.value) return null
     submitting.value = true
     operationState.value = { ...emptyState(), refreshing: true }
-    const key = crypto.randomUUID()
     try {
+      const key = crypto.randomUUID()
       const value = unwrap(
         await disksApi.createOperation(nodeId, request, key),
         t('app.diskManager.messages.operationFailed'),
       )
       operation.value = value
+      trackedId.value = value.operationId
       sessionStorage.setItem(storageKey, value.operationId)
       operationState.value = { ...emptyState(), loadedAt: new Date() }
       schedulePoll(0)
@@ -165,29 +184,41 @@ export function useDiskManager(nodeId: string) {
     }
   }
 
+  /** 仅跟踪当前节点和操作，终态后同步清单及仍打开的详情。 */
   const poll = async () => {
-    const operationId = operation.value?.operationId || sessionStorage.getItem(storageKey)
+    const operationId = trackedId.value
     if (!mounted || !operationId || polling || document.hidden) return
     polling = true
     pollController?.abort()
     const controller = new AbortController()
     pollController = controller
     try {
-      const value = unwrap(
-        await disksApi.operation(nodeId, operationId, controller.signal),
-        t('app.diskManager.messages.operationLoadFailed'),
-      )
-      if (!mounted || controller.signal.aborted) return
+      const response = await disksApi.operation(nodeId, operationId, controller.signal)
+      if (!mounted || controller.signal.aborted || operationId !== trackedId.value) return
+      if (!response.success && response.errorCode === 'DISK_OPERATION_NOT_FOUND') {
+        sessionStorage.removeItem(storageKey)
+        trackedId.value = null
+        operation.value = null
+        operationState.value.warning =
+          response.message || t('app.diskManager.messages.operationLoadFailed')
+        return
+      }
+      const value = unwrap(response, t('app.diskManager.messages.operationLoadFailed'))
+      if (value.operationId !== operationId || value.nodeId !== nodeId)
+        throw new Error(t('app.diskManager.messages.operationLoadFailed'))
       operation.value = value
       operationState.value = { ...emptyState(), loadedAt: new Date() }
       if (terminal.has(value.status)) {
         sessionStorage.removeItem(storageKey)
-        await refresh()
-        if (detail.value) await loadDetail(detail.value.diskId)
+        await Promise.all([
+          refresh(),
+          selectedDiskId.value ? loadDetail(selectedDiskId.value) : null,
+        ])
+        trackedId.value = null
         return
       }
     } catch (error) {
-      if (!isAbort(error)) {
+      if (mounted && !controller.signal.aborted && !isAbort(error)) {
         operationState.value.warning = errorText(
           error,
           t('app.diskManager.messages.operationLoadFailed'),
@@ -205,14 +236,21 @@ export function useDiskManager(nodeId: string) {
     pollTimer = window.setTimeout(() => void poll(), delay)
   }
 
+  /** 取消请求返回时任务可能已结束，迟到的响应不能覆盖新任务。 */
   const cancel = async () => {
-    if (!operation.value?.capabilities.canCancel || cancelling.value) return
+    if (!operation.value?.capabilities.canCancel || cancelling.value || !trackedId.value) return
     cancelling.value = true
     try {
-      operation.value = unwrap(
-        await disksApi.cancelOperation(nodeId, operation.value.operationId),
-        t('app.diskManager.messages.cancelFailed'),
+      const operationId = operation.value.operationId
+      const response = await disksApi.cancelOperation(nodeId, operationId)
+      if (
+        !mounted ||
+        trackedId.value !== operationId ||
+        !operation.value ||
+        terminal.has(operation.value.status)
       )
+        return
+      operation.value = unwrap(response, t('app.diskManager.messages.cancelFailed'))
       schedulePoll(0)
     } finally {
       cancelling.value = false
@@ -220,15 +258,14 @@ export function useDiskManager(nodeId: string) {
   }
 
   const onVisibility = () => {
-    if (!document.hidden && (activeOperation.value || sessionStorage.getItem(storageKey)))
-      schedulePoll(0)
+    if (!document.hidden && activeOperation.value) schedulePoll(0)
   }
 
   onMounted(() => {
     mounted = true
     document.addEventListener('visibilitychange', onVisibility)
     void refresh()
-    if (sessionStorage.getItem(storageKey)) schedulePoll(0)
+    if (activeOperation.value) schedulePoll(0)
   })
   onUnmounted(() => {
     mounted = false
@@ -251,6 +288,8 @@ export function useDiskManager(nodeId: string) {
     activeOperation,
     refresh,
     loadDetail,
+    selectedDiskId,
+    closeDetail,
     submit,
     cancel,
   }

@@ -2278,6 +2278,7 @@ const zh: typeof en = {
         loadFailed: '获取磁盘数据失败',
         detailFailed: '获取磁盘详情失败',
         refreshFailed: '刷新失败，正在显示上次成功获取的数据',
+        lastSample: '正在显示上次采样数据',
         failClosed: '当前无法核实磁盘信息或运行环境，已禁用变更操作。',
         operationFailed: '磁盘操作失败',
         operationLoadFailed: '获取磁盘操作进度失败',

@@ -1,9 +1,10 @@
 import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DiskDetail, DiskInventory } from '@/api/generated/disks'
 import { disksApi } from '@/api/modules/disks'
+import { useToastStore } from '@/stores/toast'
 import { VeyActionMenu } from '@/components/ui'
 import DiskManagerView from '@/apps/views/DiskManagerView.vue'
 import en from '@/locales/en'
@@ -156,6 +157,122 @@ describe('DiskManagerView', () => {
     })
   })
 
+  afterEach(() => vi.useRealTimers())
+
+  /** 保留真实菜单和表格，用可关闭的抽屉替身检查轮询与详情切换。 */
+  const mountDisks = () =>
+    mount(DiskManagerView, {
+      props: { payload: { nodeId: 'local' } },
+      global: {
+        plugins: [createPinia(), createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })],
+        stubs: {
+          VeyDrawer: {
+            props: ['modelValue'],
+            template: `<section v-if="modelValue"><button data-test="close" @click="$emit('update:modelValue',false)"/><slot/></section>`,
+          },
+        },
+      },
+    })
+
+  it('切换设备读取失败后仅提供当前设备的重试入口', async () => {
+    const other = { ...adoptableDiskDetail, diskId: 'other', deviceName: 'sdc', partitions: [] }
+    vi.mocked(disksApi.inventory).mockResolvedValueOnce({
+      success: true,
+      code: 200,
+      message: '',
+      data: { ...inventory, disks: [adoptableDiskDetail, other] },
+    })
+    vi.mocked(disksApi.detail)
+      .mockResolvedValueOnce({ success: true, code: 200, message: '', data: adoptableDiskDetail })
+      .mockRejectedValueOnce(new Error('详情错误'))
+      .mockResolvedValueOnce({ success: true, code: 200, message: '', data: other })
+    const wrapper = mountDisks()
+    await flushPromises()
+    const menus = wrapper.findAllComponents(VeyActionMenu)
+    menus[0]!.props('actions')[0]!.handler()
+    await flushPromises()
+    expect(wrapper.get('[data-slot="detail"]').text()).toContain('/dev/sdb1')
+    await wrapper.get('[data-test="close"]').trigger('click')
+    menus[1]!.props('actions')[0]!.handler()
+    await flushPromises()
+    expect(wrapper.find('[data-ui="volume-actions"]').exists()).toBe(false)
+    expect(wrapper.get('[data-slot="detail"]').text()).not.toContain('/dev/sdb1')
+    expect(wrapper.text()).not.toContain('详情错误')
+    expect(useToastStore().activeNotifications[0]?.message).toBe('详情错误')
+    await wrapper.get('[data-ui="detail-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot="detail"]').text()).toContain('/dev/sdc')
+    wrapper.unmount()
+  })
+
+  it('首次失败可重试，刷新失败保留清单并禁用变更', async () => {
+    vi.mocked(disksApi.inventory)
+      .mockRejectedValueOnce(new Error('首次失败'))
+      .mockResolvedValueOnce({
+        success: true,
+        code: 200,
+        message: '',
+        data: { ...inventory, disks: [adoptableDiskDetail] },
+      })
+      .mockRejectedValueOnce(new Error('刷新异常'))
+    const wrapper = mountDisks()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('首次失败')
+    await wrapper.get('[data-ui="inventory-retry"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-ui="disk-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('/dev/sdb')
+    expect(wrapper.text()).not.toContain('刷新异常')
+    expect(wrapper.getComponent(VeyActionMenu).props('actions')[1]?.disabled).toBe(true)
+    expect(useToastStore().activeNotifications).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('任务轮询不重开已关闭的抽屉，故障去重并保留详情入口', async () => {
+    vi.useFakeTimers()
+    sessionStorage.setItem('veydeck.diskManager.activeOperation.local', 'task')
+    vi.mocked(disksApi.inventory).mockResolvedValueOnce({
+      success: true,
+      code: 200,
+      message: '',
+      data: { ...inventory, disks: [adoptableDiskDetail] },
+    })
+    const task = {
+      success: true,
+      code: 200,
+      message: '',
+      data: {
+        operationId: 'task',
+        nodeId: 'local',
+        kind: 'createPartition',
+        status: 'queued',
+        target: {},
+        completedSteps: 0,
+        totalSteps: 2,
+        createdAt: '',
+        updatedAt: '',
+        capabilities: { canCancel: true },
+      },
+    } as const
+    vi.mocked(disksApi.operation)
+      .mockResolvedValueOnce(task)
+      .mockResolvedValueOnce({ ...task, data: { ...task.data, status: 'preparing' } })
+      .mockRejectedValue(new Error('轮询异常'))
+    const wrapper = mountDisks()
+    await vi.advanceTimersByTimeAsync(0)
+    await wrapper.get('[data-test="close"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(wrapper.find('[data-test="close"]').exists()).toBe(false)
+    expect(useToastStore().activeNotifications).toHaveLength(1)
+    const actions = wrapper.getComponent(VeyActionMenu).props('actions')
+    expect(actions[0]?.disabled).toBe(false)
+    expect(actions[1]?.disabled).toBe(true)
+    await wrapper.get('[data-ui="operation-progress"]').trigger('click')
+    expect(wrapper.find('[data-test="close"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('提供稳定页面标记且受保护磁盘没有变更入口', async () => {
     const wrapper = mount(DiskManagerView, {
       props: { payload: { nodeId: 'local' } },
@@ -235,6 +352,9 @@ describe('DiskManagerView', () => {
     expect(dialog.exists()).toBe(true)
     expect(dialog.text()).toContain('登记现有文件系统')
     expect(dialog.text()).toContain('不格式化、不挂载')
+    expect(dialog.text()).toContain('/dev/sdb1')
+    expect(dialog.text()).toContain('Local')
+    expect(dialog.text()).toContain('10.0 GB')
     wrapper.unmount()
   })
 

@@ -2326,6 +2326,7 @@ const en = {
         loadFailed: 'Failed to fetch disk data',
         detailFailed: 'Failed to load disk details',
         refreshFailed: 'Refresh failed; showing the last successful inventory',
+        lastSample: 'Showing the last successful sample',
         failClosed:
           'Disk information or the operating environment could not be verified. Changes are disabled.',
         operationFailed: 'Disk operation failed',

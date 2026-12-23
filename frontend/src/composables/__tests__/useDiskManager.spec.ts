@@ -2,7 +2,7 @@ import { defineComponent } from 'vue'
 import { createI18n } from 'vue-i18n'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { DiskInventory, DiskOperation } from '@/api/generated/disks'
+import type { DiskDetail, DiskInventory, DiskOperation } from '@/api/generated/disks'
 import { disksApi } from '@/api/modules/disks'
 import { useDiskManager } from '@/composables/useDiskManager'
 import en from '@/locales/en'
@@ -91,6 +91,74 @@ describe('useDiskManager', () => {
     oldRequest.resolve(response(inventory('sda')))
     await flushPromises()
     expect(wrapper.vm.inventory?.disks[0]?.deviceName).toBe('sdb')
+    wrapper.unmount()
+  })
+
+  it('切换设备立即清空原详情，来自旧请求或错误设备的响应均不可操作', async () => {
+    const detail: DiskDetail = { ...inventory('sda').disks[0]!, partitions: [], references: [] }
+    const pending = deferred<ReturnType<typeof response<DiskDetail>>>()
+    api.detail
+      .mockResolvedValueOnce(response(detail))
+      .mockImplementationOnce(() => pending.promise)
+      .mockResolvedValueOnce(response(detail))
+    const wrapper = mountHarness()
+    await wrapper.vm.loadDetail('disk-sda')
+    expect(wrapper.vm.detail?.diskId).toBe('disk-sda')
+    const old = wrapper.vm.loadDetail('disk-sdb')
+    expect(wrapper.vm.detail).toBeNull()
+    await wrapper.vm.loadDetail('disk-sdc')
+    pending.resolve(response({ ...detail, diskId: 'disk-sdb' }))
+    await old
+    expect(wrapper.vm.selectedDiskId).toBe('disk-sdc')
+    expect(wrapper.vm.detail).toBeNull()
+    expect(wrapper.vm.detailState.initialLoading).toBe(false)
+    expect(wrapper.vm.detailState.error).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('关闭详情废弃在途响应', async () => {
+    const wrapper = mountHarness()
+    api.detail.mockResolvedValueOnce(
+      response({ ...inventory('sda').disks[0]!, partitions: [], references: [] }),
+    )
+    const request = wrapper.vm.loadDetail('disk-sda')
+    wrapper.vm.closeDetail()
+    await request
+    expect(wrapper.vm.selectedDiskId).toBeNull()
+    expect(wrapper.vm.detail).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('恢复中的任务阻止变更，任务不存在后释放锁并停止轮询', async () => {
+    const key = 'veydeck.diskManager.activeOperation.local'
+    sessionStorage.setItem(key, 'operation-1')
+    api.operation.mockResolvedValueOnce({
+      success: false,
+      code: 404,
+      errorCode: 'DISK_OPERATION_NOT_FOUND',
+      message: '任务不存在',
+    })
+    const wrapper = mountHarness()
+    expect(wrapper.vm.activeOperation).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.operation).toHaveBeenCalledTimes(1)
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(wrapper.vm.activeOperation).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('任务结束后等待清单重新采样，再开放下一次变更', async () => {
+    const next = deferred<ReturnType<typeof response<DiskInventory>>>()
+    sessionStorage.setItem('veydeck.diskManager.activeOperation.local', 'operation-1')
+    api.operation.mockResolvedValueOnce(response({ ...operation(), status: 'succeeded' }))
+    const wrapper = mountHarness()
+    api.inventory.mockImplementationOnce(() => next.promise)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(wrapper.vm.activeOperation).toBe(true)
+    next.resolve(response(inventory('sdb')))
+    await flushPromises()
+    expect(wrapper.vm.inventory?.disks[0]?.deviceName).toBe('sdb')
+    expect(wrapper.vm.activeOperation).toBe(false)
     wrapper.unmount()
   })
 
