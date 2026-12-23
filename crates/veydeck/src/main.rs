@@ -8,6 +8,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::signal;
+use tokio_util::sync::CancellationToken;
 
 pub mod acceptor;
 pub mod api;
@@ -19,6 +20,7 @@ pub mod models;
 pub mod runtime_config;
 pub mod security;
 pub mod services;
+mod shutdown;
 pub mod state;
 #[cfg(test)]
 mod test_support;
@@ -183,15 +185,8 @@ async fn main() -> std::process::ExitCode {
         .expect("No socket addresses resolved");
 
     let handle = axum_server::Handle::new();
-    let shutdown_handle = handle.clone();
-    tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!(
-            active_connections = shutdown_handle.connection_count(),
-            "Server shutting down"
-        );
-        shutdown_handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
-    });
+    let shutdown = CancellationToken::new();
+    let app = shutdown::cancel_event_streams_on_shutdown(app, shutdown.clone());
 
     let listener = match std::net::TcpListener::bind(addr) {
         Ok(l) => {
@@ -211,20 +206,35 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
-    let acceptor = self::acceptor::HttpOrHttpsAcceptor::new(tls_config);
+    let acceptor = self::acceptor::HttpOrHttpsAcceptor::new(tls_config, shutdown.clone());
     let mut server = axum_server::Server::from_tcp(listener)
         .acceptor(acceptor)
-        .handle(handle);
+        .handle(handle.clone());
     // 单个 8 MiB 分块可完整进入流控窗口，连接允许两份分块并行推进。
     server
         .http_builder()
         .http2()
         .initial_stream_window_size(8 * 1024 * 1024)
         .initial_connection_window_size(16 * 1024 * 1024);
-    if let Err(error) = server
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-    {
+    let serving = server.serve(app.into_make_service_with_connect_info::<SocketAddr>());
+    tokio::pin!(serving);
+    let result = tokio::select! {
+        result = &mut serving => result,
+        _ = shutdown_signal() => {
+            let started = std::time::Instant::now();
+            tracing::info!(active_connections = handle.connection_count(), "Server shutting down");
+            handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
+            shutdown.cancel();
+            let result = serving.await;
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                remaining_connections = handle.connection_count(),
+                "HTTP server stopped"
+            );
+            result
+        }
+    };
+    if let Err(error) = result {
         tracing::error!(%error, "Server stopped unexpectedly");
         return std::process::ExitCode::FAILURE;
     }

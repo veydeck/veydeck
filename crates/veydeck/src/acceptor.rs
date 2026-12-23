@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 
 const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -17,11 +18,14 @@ const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub struct HttpOrHttpsAcceptor {
     rustls_acceptor: Arc<RustlsAcceptor>,
+    shutdown: CancellationToken,
 }
 
 impl HttpOrHttpsAcceptor {
-    pub fn new(config: RustlsConfig) -> Self {
+    /// 停机时中止尚未进入 HTTP 服务的预连接和 TLS 握手。
+    pub fn new(config: RustlsConfig, shutdown: CancellationToken) -> Self {
         Self {
+            shutdown,
             rustls_acceptor: Arc::new(RustlsAcceptor::new(config)),
         }
     }
@@ -38,7 +42,8 @@ where
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let rustls_acceptor = self.rustls_acceptor.clone();
-        Box::pin(async move {
+        let shutdown = self.shutdown.clone();
+        let handshake = async move {
             // 避免 HTTP/2 小型流控帧与分块确认响应被 Nagle 算法延迟发送。
             stream.set_nodelay(true)?;
             // 嗅探首字节，但不从 TCP 缓冲区移除数据
@@ -61,6 +66,17 @@ where
                 // 返回一个虚拟流让 axum 侧静默处理（触发 EOF 优雅退出）
                 Ok((MaybeTlsStream::Dummy, service))
             }
+        };
+        Box::pin(async move {
+            shutdown
+                .run_until_cancelled(handshake)
+                .await
+                .unwrap_or_else(|| {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "server shutting down",
+                    ))
+                })
         })
     }
 }
@@ -211,22 +227,50 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
     }
-    /// 连接进入协议识别前启用低延迟模式，覆盖 TLS 和 HTTP 重定向两条路径。
-    #[tokio::test]
-    async fn accepted_connection_disables_nagle_before_protocol_sniff() {
-        use axum_server::accept::Accept;
+
+    /// 使用临时证书验证真实的握手与协议识别流程。
+    async fn test_acceptor(shutdown: super::CancellationToken) -> super::HttpOrHttpsAcceptor {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let (mut client, server) = connected_pair().await;
-        let socket = server.into_std().unwrap();
-        let inspect = socket.try_clone().unwrap();
-        let server = tokio::net::TcpStream::from_std(socket).unwrap();
         let cert =
             veydeck_security::certs::issue_server_cert("nodelay-test", &["localhost".to_string()])
                 .unwrap();
         let config = axum_server::tls_rustls::RustlsConfig::from_pem(cert.cert_pem, cert.key_pem)
             .await
             .unwrap();
-        let acceptor = super::HttpOrHttpsAcceptor::new(config);
+        super::HttpOrHttpsAcceptor::new(config, shutdown)
+    }
+
+    /// 空闲预连接和只发送 TLS 首字节的连接都应在停机时立即释放。
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_handshakes() {
+        use axum_server::accept::Accept;
+        let shutdown = super::CancellationToken::new();
+        let acceptor = test_acceptor(shutdown.clone()).await;
+        let (_idle, idle_server) = connected_pair().await;
+        let (mut tls, tls_server) = connected_pair().await;
+        tls.write_all(&[0x16]).await.unwrap();
+        let mut idle = acceptor.accept(idle_server, ());
+        let mut tls = acceptor.accept(tls_server, ());
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        assert!(futures_util::poll!(&mut tls).is_pending());
+        shutdown.cancel();
+        for handshake in [idle, tls] {
+            let result = tokio::time::timeout(Duration::from_secs(1), handshake)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(error) if error.kind() == ErrorKind::Interrupted));
+        }
+    }
+
+    /// 连接进入协议识别前启用低延迟模式，覆盖 TLS 和 HTTP 重定向两条路径。
+    #[tokio::test]
+    async fn accepted_connection_disables_nagle_before_protocol_sniff() {
+        use axum_server::accept::Accept;
+        let (mut client, server) = connected_pair().await;
+        let socket = server.into_std().unwrap();
+        let inspect = socket.try_clone().unwrap();
+        let server = tokio::net::TcpStream::from_std(socket).unwrap();
+        let acceptor = test_acceptor(super::CancellationToken::new()).await;
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
