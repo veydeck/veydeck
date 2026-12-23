@@ -13,7 +13,8 @@ import {
 } from '@/api/modules/upgrades'
 import { useToastStore } from '@/stores/toast'
 import { useWindowManagerStore } from '@/stores/window-manager'
-import { useConfirmationModalStore } from '@/stores/confirmation-modal'
+import ApplicationConfirmationDialog from '@/components/layout/ApplicationConfirmationDialog.vue'
+import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
 import { forgetLoginEntry, rememberLoginEntry } from '@/utils/login-entry'
 import {
   VeyButton,
@@ -26,9 +27,9 @@ import {
   VeyLoading,
   VeyTag,
 } from '@/components/ui'
+import SettingsLoading from './settings/SettingsLoading.vue'
 import AboutSettings from './settings/AboutSettings.vue'
 import NetworkSettings from './settings/NetworkSettings.vue'
-import PersonalizationSettings from './settings/PersonalizationSettings.vue'
 
 const props = defineProps<{
   isMaximized?: boolean
@@ -40,12 +41,18 @@ const router = useRouter()
 const { t, te } = useI18n()
 const toastStore = useToastStore()
 const windowStore = useWindowManagerStore()
-const confirmationStore = useConfirmationModalStore()
+const { confirmationState, showConfirmation, handleConfirmationResponse } =
+  useApplicationConfirmation()
+const securityLoaded = ref(false)
+const savedSecurity = ref({ safeEntry: '', passwordComplexity: false })
+const fieldErrors = ref({ safeEntry: '', username: '', password: '', confirm: '' })
+const releasesLoaded = ref(false)
+const releaseLoadFailed = ref(false)
 
 const networkBusy = ref(false)
 const securityLoading = ref(false)
 const securitySaving = ref(false)
-const credentialSaving = ref(false)
+const credentialSaving = ref<'username' | 'password' | null>(null)
 const securityForm = ref({
   safeEntry: '',
   passwordComplexity: false,
@@ -58,7 +65,7 @@ const passwordForm = ref({
 
 const aboutBusy = ref(false)
 const upgradeLoading = ref(false)
-const upgradeSyncing = ref(false)
+const deletingVersion = ref('')
 const upgradeStarting = ref(false)
 const upgradeUploading = ref(false)
 const upgradeReleases = ref<UpgradeReleaseRecord[]>([])
@@ -71,7 +78,6 @@ const compatibilityReport = ref<SuiteCompatibilityReport | null>(null)
 const uploadFile = ref<File | null>(null)
 const uploadProgress = ref(0)
 const fileInputRef = ref<HTMLInputElement | null>(null)
-const uploadedRelease = ref<UpgradeReleaseRecord | null>(null)
 const isValidating = ref(false)
 
 const uploadStatusText = computed(() => {
@@ -90,18 +96,22 @@ const upgradeProgressPercent = computed(() => {
   return Math.round((finished * 100) / upgradePlan.value.targets.length)
 })
 
+const upgradeBusy = computed(
+  () =>
+    !!deletingVersion.value ||
+    upgradeLoading.value ||
+    upgradeUploading.value ||
+    upgradeStarting.value ||
+    !!compatibilityCheckingVersion.value,
+)
+const securityBusy = computed(() => securitySaving.value || !!credentialSaving.value)
 const settingsBusy = computed(
   () =>
     networkBusy.value ||
     securityLoading.value ||
-    securitySaving.value ||
-    credentialSaving.value ||
+    securityBusy.value ||
     aboutBusy.value ||
-    upgradeLoading.value ||
-    upgradeSyncing.value ||
-    upgradeUploading.value ||
-    isValidating.value ||
-    upgradeStarting.value,
+    upgradeBusy.value,
 )
 watch(
   settingsBusy,
@@ -130,25 +140,8 @@ const menuItems = computed(() => [
       { key: 'upgrade', label: t('app.settings.menu.upgrade') },
     ],
   },
-  {
-    key: 'personalization',
-    label: t('app.settings.menu.personalization'),
-    children: [
-      { key: 'language', label: t('app.settings.menu.language') },
-      { key: 'theme', label: t('app.settings.menu.theme') },
-    ],
-  },
 ])
-
 const activeMenu = ref('about')
-const implementedMenuKeys = new Set([
-  'about',
-  'network',
-  'security',
-  'upgrade',
-  'language',
-  'theme',
-])
 
 /** 升级目标按主机组织，主控服务和本地节点 Agent 共享一个升级单元。 */
 const upgradeHosts = computed(() => {
@@ -229,7 +222,9 @@ const isValidSafeEntry = (value: string) => {
   return !reservedSafeEntryPrefixes.some((prefix) => lower.startsWith(prefix))
 }
 
+/** 首次读取成功后才允许提交，保留分区间切换时的草稿。 */
 const loadSecuritySettings = async () => {
+  if (securityLoading.value || securityLoaded.value) return
   securityLoading.value = true
   try {
     const response = await securityApi.fetchSettings()
@@ -239,7 +234,8 @@ const loadSecuritySettings = async () => {
     }
     securityForm.value.safeEntry = response.data.safeEntry
     securityForm.value.passwordComplexity = response.data.passwordComplexity
-    usernameForm.value = ''
+    savedSecurity.value = { ...securityForm.value }
+    securityLoaded.value = true
   } catch {
     toastStore.error(t('app.settings.security.loadFailed'))
   } finally {
@@ -247,14 +243,28 @@ const loadSecuritySettings = async () => {
   }
 }
 
+/** 关闭已有入口需要明确确认，提交期间冻结同组输入。 */
 const saveSecuritySettings = async () => {
+  if (!securityLoaded.value || securityBusy.value) return
   const safeEntry = securityForm.value.safeEntry.trim()
   if (safeEntry && !isValidSafeEntry(safeEntry)) {
-    toastStore.error(t('app.settings.security.safeEntryInvalid'))
+    fieldErrors.value.safeEntry = 'safeEntryInvalid'
     return
   }
   securitySaving.value = true
   try {
+    if (
+      savedSecurity.value.safeEntry &&
+      !safeEntry &&
+      !(await showConfirmation(
+        t('app.settings.security.disableConfirm'),
+        t('app.settings.security.disable'),
+        t('app.settings.security.disable'),
+        t('common.cancel'),
+        'danger',
+      ))
+    )
+      return
     const response = await securityApi.updateSettings({
       safeEntry,
       passwordComplexity: securityForm.value.passwordComplexity,
@@ -264,6 +274,7 @@ const saveSecuritySettings = async () => {
       return
     }
     securityForm.value.safeEntry = safeEntry
+    savedSecurity.value = { ...securityForm.value }
     if (safeEntry) {
       rememberLoginEntry(`/${safeEntry}`)
     } else {
@@ -278,20 +289,46 @@ const saveSecuritySettings = async () => {
 }
 
 const regenerateSafeEntry = () => {
-  securityForm.value.safeEntry = generateSafeEntryValue()
+  do {
+    securityForm.value.safeEntry = generateSafeEntryValue()
+  } while (!isValidSafeEntry(securityForm.value.safeEntry))
 }
 
 const clearSafeEntry = () => {
   securityForm.value.safeEntry = ''
 }
 
+watch(
+  () => securityForm.value.safeEntry,
+  () => {
+    fieldErrors.value.safeEntry = ''
+  },
+)
+watch(usernameForm, () => {
+  fieldErrors.value.username = ''
+})
+watch(
+  () => passwordForm.value.newPassword,
+  () => {
+    fieldErrors.value.password = ''
+    fieldErrors.value.confirm = ''
+  },
+)
+watch(
+  () => passwordForm.value.confirmPassword,
+  () => {
+    fieldErrors.value.confirm = ''
+  },
+)
+/** 用户名和密码分别提交，避免并发覆盖。 */
 const saveUsername = async () => {
+  if (!securityLoaded.value || securityBusy.value) return
   const username = usernameForm.value.trim()
   if (!/^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(username)) {
-    toastStore.error(t('app.settings.security.usernameInvalid'))
+    fieldErrors.value.username = 'usernameInvalid'
     return
   }
-  credentialSaving.value = true
+  credentialSaving.value = 'username'
   try {
     const response = await securityApi.updateUsername(username)
     if (!response.success) {
@@ -303,24 +340,26 @@ const saveUsername = async () => {
   } catch {
     toastStore.error(t('app.settings.security.usernameFailed'))
   } finally {
-    credentialSaving.value = false
+    credentialSaving.value = null
   }
 }
 
+/** 与主控使用相同的 UTF-8 字节长度及字符分类，依据已保存策略校验。 */
 const savePassword = async () => {
-  if (!passwordForm.value.newPassword) {
-    toastStore.error(t('app.settings.security.passwordRequired'))
-    return
-  }
-  if (passwordForm.value.newPassword.length < 5) {
-    toastStore.error(t('app.settings.security.passwordTooShort'))
-    return
-  }
-  if (passwordForm.value.newPassword !== passwordForm.value.confirmPassword) {
-    toastStore.error(t('app.settings.security.passwordMismatch'))
-    return
-  }
-  credentialSaving.value = true
+  if (!securityLoaded.value || securityBusy.value) return
+  const password = passwordForm.value.newPassword
+  const length = new TextEncoder().encode(password).length
+  const classes = [/[A-Za-z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((pattern) =>
+    pattern.test(password),
+  ).length
+  if (!password) fieldErrors.value.password = 'passwordRequired'
+  else if (savedSecurity.value.passwordComplexity && (length < 8 || length > 30 || classes < 2))
+    fieldErrors.value.password = 'complexityInvalid'
+  else if (length < 5) fieldErrors.value.password = 'passwordTooShort'
+  else if (password !== passwordForm.value.confirmPassword)
+    fieldErrors.value.confirm = 'passwordMismatch'
+  if (fieldErrors.value.password || fieldErrors.value.confirm) return
+  credentialSaving.value = 'password'
   try {
     const response = await securityApi.updatePassword(passwordForm.value.newPassword)
     if (!response.success) {
@@ -333,21 +372,27 @@ const savePassword = async () => {
   } catch {
     toastStore.error(t('app.settings.security.passwordFailed'))
   } finally {
-    credentialSaving.value = false
+    credentialSaving.value = null
   }
 }
 
+/** 读取失败时保留现有列表，允许手动重试。 */
 const loadUpgradeReleases = async () => {
+  if (upgradeLoading.value) return
+  releaseLoadFailed.value = false
   upgradeLoading.value = true
   try {
     const response = await upgradesApi.listReleases()
-    if (!response.success) {
+    if (!response.success || !response.data) {
+      releaseLoadFailed.value = true
       toastStore.error(response.message || t('app.settings.upgrade.loadFailed'))
       return
     }
-    upgradeReleases.value = response.data ?? []
+    upgradeReleases.value = response.data
+    releasesLoaded.value = true
     selectedUpgradeVersion.value ||= upgradeReleases.value[0]?.version || ''
   } catch {
+    releaseLoadFailed.value = true
     toastStore.error(t('app.settings.upgrade.loadFailed'))
   } finally {
     upgradeLoading.value = false
@@ -371,11 +416,10 @@ const onUpgradeFileChange = (event: Event) => {
     }
   }
   uploadFile.value = file
-  // 选择新文件时，清空之前上传成功的回显数据
-  uploadedRelease.value = null
 }
 
 const uploadUpgradeRelease = async () => {
+  if (upgradeBusy.value) return
   if (!uploadFile.value) {
     toastStore.error(t('app.settings.upgrade.selectFile'))
     return
@@ -403,7 +447,7 @@ const uploadUpgradeRelease = async () => {
     }
 
     toastStore.success(t('app.settings.upgrade.uploadSuccess'))
-    uploadedRelease.value = response.data ?? null
+    compatibilityReport.value = null
 
     await loadUpgradeReleases()
     if (response.data?.version) {
@@ -463,16 +507,25 @@ const goToNodeUpgradeGuide = () => {
   windowStore.openWindowWithPayload('node-manager', { highlightUpgrade: true })
 }
 
+let refreshingPlan = false
+let planFault = false
+/** 轮询串行执行，故障期间保留快照，恢复后重新允许提示。 */
 const refreshUpgradePlan = async () => {
   const planId = upgradePlan.value?.plan.planId
-  if (!planId) return
+  if (!planId || refreshingPlan) return
+  refreshingPlan = true
   try {
     const response = await upgradesApi.detail(planId)
-    if (response.success && response.data) {
-      upgradePlan.value = response.data
-    }
+    if (planId !== upgradePlan.value?.plan.planId) return
+    if (!response.success || !response.data) throw new Error(response.message)
+    upgradePlan.value = response.data
+    planFault = false
   } catch {
-    // 保留上一次成功获取的升级计划。
+    if (!planFault && planId === upgradePlan.value?.plan.planId)
+      toastStore.error(t('app.settings.upgrade.loadFailed'))
+    planFault = true
+  } finally {
+    refreshingPlan = false
   }
 }
 
@@ -490,19 +543,24 @@ const isTargetVersionEligible = (targetVersion: string) => {
 }
 
 const startUpgradeForVersion = async (version: string) => {
-  const confirmed = await confirmationStore.showConfirmation(
+  if (upgradeBusy.value) return
+  const confirmed = await showConfirmation(
     t('app.settings.upgrade.startConfirm', { version }),
     t('app.settings.upgrade.start'),
     t('common.confirm'),
     t('common.cancel'),
+    'danger',
   )
-  if (!confirmed) return
+  if (!confirmed || upgradeBusy.value) return
+  if (!isTargetVersionEligible(version)) return
+  planFault = false
   selectedUpgradeVersion.value = version
   await startClusterUpgrade()
 }
 
 /** 检测目标版本与当前已安装套件的平台契约兼容性。 */
 const checkSuiteCompatibility = async (version: string) => {
+  if (upgradeBusy.value) return
   compatibilityCheckingVersion.value = version
   try {
     const response = await upgradesApi.checkSuiteCompatibility(version)
@@ -530,17 +588,21 @@ const resetUpgradeFlow = () => {
 }
 
 const deleteReleaseForVersion = async (version: string) => {
-  const confirmed = await confirmationStore.showConfirmation(
+  if (upgradeBusy.value) return
+  const confirmed = await showConfirmation(
     t('app.settings.upgrade.deleteConfirm', { version }),
     t('app.settings.upgrade.delete'),
     t('common.confirm'),
     t('common.cancel'),
+    'danger',
   )
-  if (!confirmed) return
-  upgradeLoading.value = true
+  if (!confirmed || upgradeBusy.value) return
+  deletingVersion.value = version
   try {
     const response = await upgradesApi.deleteRelease(version)
     if (response.success) {
+      upgradeReleases.value = upgradeReleases.value.filter((item) => item.version !== version)
+      if (compatibilityReport.value?.releaseVersion === version) compatibilityReport.value = null
       toastStore.success(t('app.settings.upgrade.deleteSuccess'))
       await loadUpgradeReleases()
     } else {
@@ -549,26 +611,20 @@ const deleteReleaseForVersion = async (version: string) => {
   } catch {
     toastStore.error(t('app.settings.upgrade.deleteFailed'))
   } finally {
-    upgradeLoading.value = false
+    deletingVersion.value = ''
   }
 }
 
-const loadedSections = new Set<string>()
-
-/** 按需加载当前设置分区，避免打开应用时请求全部配置。 */
-const loadActiveSection = async (section: string) => {
-  if (loadedSections.has(section)) return
-  loadedSections.add(section)
-
-  if (section === 'security') {
-    await loadSecuritySettings()
-  } else if (section === 'upgrade') {
-    await loadUpgradeReleases()
-  }
-}
-
-watch(activeMenu, (section) => void loadActiveSection(section), { immediate: true })
-
+/** 首次读取失败不会占用已加载标记。 */
+watch(activeMenu, (section) => {
+  if (section === 'security') void loadSecuritySettings()
+  if (
+    section === 'upgrade' &&
+    !upgradeBusy.value &&
+    (!releasesLoaded.value || releaseLoadFailed.value)
+  )
+    void loadUpgradeReleases()
+})
 let upgradeRefreshTimer: number | undefined
 
 /** 停止升级计划轮询。 */
@@ -595,16 +651,14 @@ const syncUpgradeRefreshTimer = () => {
 }
 
 watch([activeMenu, () => upgradePlan.value?.plan.status], syncUpgradeRefreshTimer)
-onBeforeUnmount(stopUpgradeRefreshTimer)
+onBeforeUnmount(() => {
+  stopUpgradeRefreshTimer()
+  upgradePlan.value = null
+})
 </script>
 
 <template>
-  <div
-    class="settings"
-    :class="{ 'settings-upgrade-active': activeMenu === 'upgrade' }"
-    data-page="settings"
-    data-veydeck-app="settings"
-  >
+  <div class="settings" data-page="settings" data-veydeck-app="settings">
     <div class="sidebar" data-slot="navigation">
       <VeyMenu v-model="activeMenu" class="settings-menu" :items="menuItems" />
     </div>
@@ -627,21 +681,29 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
           <div class="form-wrapper">
             <p class="description">{{ t('app.settings.security.description') }}</p>
 
-            <div
-              v-if="!securityLoading"
-              class="vl-form security-form"
-              data-page="settings-security"
-            >
-              <VeyFormItem :label="t('app.settings.security.safeEntry')">
+            <div v-if="securityLoaded" class="vl-form security-form" data-page="settings-security">
+              <VeyFormItem
+                for="settings-safeEntry"
+                :error="
+                  fieldErrors.safeEntry ? t('app.settings.security.' + fieldErrors.safeEntry) : ''
+                "
+                :label="t('app.settings.security.safeEntry')"
+              >
                 <div class="inline-row">
                   <VeyInput
+                    id="settings-safeEntry"
+                    :disabled="securityBusy"
                     v-model="securityForm.safeEntry"
                     :placeholder="t('app.settings.security.safeEntryPlaceholder')"
                   />
-                  <VeyButton @click="regenerateSafeEntry">
+                  <VeyButton :disabled="securityBusy" @click="regenerateSafeEntry">
                     {{ t('app.settings.security.regenerate') }}
                   </VeyButton>
-                  <VeyButton @click="clearSafeEntry">
+                  <VeyButton
+                    :disabled="securityBusy"
+                    data-ui="security-clear"
+                    @click="clearSafeEntry"
+                  >
                     {{ t('app.settings.security.disable') }}
                   </VeyButton>
                 </div>
@@ -649,26 +711,48 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
 
               <VeyFormItem :label="t('app.settings.security.passwordComplexity')">
                 <label class="checkbox-line">
-                  <input v-model="securityForm.passwordComplexity" type="checkbox" />
+                  <input
+                    :disabled="securityBusy"
+                    v-model="securityForm.passwordComplexity"
+                    type="checkbox"
+                  />
                   <span>{{ t('app.settings.security.passwordComplexityHint') }}</span>
                 </label>
               </VeyFormItem>
 
               <div class="form-actions">
-                <VeyButton type="primary" :loading="securitySaving" @click="saveSecuritySettings">
+                <VeyButton
+                  type="primary"
+                  data-ui="security-save"
+                  :loading="securitySaving"
+                  :disabled="securityBusy"
+                  @click="saveSecuritySettings"
+                >
                   {{ t('app.settings.security.save') }}
                 </VeyButton>
               </div>
 
               <div class="settings-divider" />
 
-              <VeyFormItem :label="t('app.settings.security.newUsername')">
+              <VeyFormItem
+                for="settings-username"
+                :error="
+                  fieldErrors.username ? t('app.settings.security.' + fieldErrors.username) : ''
+                "
+                :label="t('app.settings.security.newUsername')"
+              >
                 <div class="inline-row">
                   <VeyInput
+                    id="settings-username"
+                    :disabled="securityBusy"
                     v-model="usernameForm"
                     :placeholder="t('app.settings.security.usernamePlaceholder')"
                   />
-                  <VeyButton :loading="credentialSaving" @click="saveUsername">
+                  <VeyButton
+                    :loading="credentialSaving === 'username'"
+                    :disabled="securityBusy"
+                    @click="saveUsername"
+                  >
                     {{ t('app.settings.security.changeUsername') }}
                   </VeyButton>
                 </div>
@@ -683,44 +767,58 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                   class="sr-only"
                   tabindex="-1"
                 />
-                <VeyFormItem :label="t('app.settings.security.newPassword')">
+                <VeyFormItem
+                  for="settings-password"
+                  :error="
+                    fieldErrors.password ? t('app.settings.security.' + fieldErrors.password) : ''
+                  "
+                  :label="t('app.settings.security.newPassword')"
+                >
                   <VeyInput
+                    id="settings-password"
+                    :disabled="securityBusy"
                     v-model="passwordForm.newPassword"
                     type="password"
                     autocomplete="new-password"
                     :placeholder="t('app.settings.security.newPasswordPlaceholder')"
                   />
                 </VeyFormItem>
-                <VeyFormItem :label="t('app.settings.security.confirmPassword')">
+                <VeyFormItem
+                  for="settings-confirm"
+                  :error="
+                    fieldErrors.confirm ? t('app.settings.security.' + fieldErrors.confirm) : ''
+                  "
+                  :label="t('app.settings.security.confirmPassword')"
+                >
                   <div class="inline-row">
                     <VeyInput
+                      id="settings-confirm"
+                      :disabled="securityBusy"
                       v-model="passwordForm.confirmPassword"
                       type="password"
                       autocomplete="new-password"
                       :placeholder="t('app.settings.security.confirmPasswordPlaceholder')"
                     />
-                    <VeyButton :loading="credentialSaving" @click="savePassword">
+                    <VeyButton
+                      :loading="credentialSaving === 'password'"
+                      :disabled="securityBusy"
+                      @click="savePassword"
+                    >
                       {{ t('app.settings.security.changePassword') }}
                     </VeyButton>
                   </div>
                 </VeyFormItem>
               </form>
             </div>
-            <VeyLoading
-              :loading="securityLoading"
-              :text="t('app.settings.security.loading')"
-              cover
-            />
+            <VeyButton
+              v-else-if="!securityLoading"
+              data-ui="security-retry"
+              @click="loadSecuritySettings"
+              >{{ t('common.retry') }}</VeyButton
+            >
+            <SettingsLoading v-else :text="t('app.settings.security.loading')" />
           </div>
         </VeyCard>
-      </div>
-
-      <div v-if="activeMenu === 'language'" class="section">
-        <PersonalizationSettings kind="language" />
-      </div>
-
-      <div v-if="activeMenu === 'theme'" class="section">
-        <PersonalizationSettings kind="theme" />
       </div>
 
       <div v-if="activeMenu === 'upgrade'" class="section">
@@ -748,7 +846,8 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                 <input
                   ref="fileInputRef"
                   type="file"
-                  accept=".gz,.tgz,.tar.gz"
+                  accept=".tgz,.tar.gz"
+                  :disabled="upgradeBusy"
                   style="display: none"
                   @change="onUpgradeFileChange"
                 />
@@ -770,6 +869,7 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                     <!-- 选择文件按钮 -->
                     <VeyButton
                       type="secondary"
+                      :disabled="upgradeBusy"
                       data-ui="upgrade-file-select"
                       @click="triggerFileSelect"
                     >
@@ -779,7 +879,7 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                     <VeyButton
                       type="primary"
                       :loading="upgradeUploading && !isValidating"
-                      :disabled="!uploadFile"
+                      :disabled="!uploadFile || upgradeBusy"
                       data-ui="upgrade-upload-submit"
                       @click="uploadUpgradeRelease"
                     >
@@ -806,6 +906,10 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
               </div>
 
               <div class="releases-section" data-slot="upgrade-releases-list">
+                <SettingsLoading
+                  v-if="upgradeLoading && !releasesLoaded"
+                  :text="t('app.settings.upgrade.loading')"
+                />
                 <div
                   v-if="upgradeReleases.length > 0"
                   class="release-list"
@@ -834,7 +938,7 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                           size="small"
                           type="primary"
                           :loading="upgradeStarting && selectedUpgradeVersion === release.version"
-                          :disabled="!isTargetVersionEligible(release.version) || upgradeStarting"
+                          :disabled="!isTargetVersionEligible(release.version) || upgradeBusy"
                           data-ui="upgrade-release-start"
                           @click="startUpgradeForVersion(release.version)"
                         >
@@ -844,6 +948,7 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                           size="small"
                           type="secondary"
                           :loading="compatibilityCheckingVersion === release.version"
+                          :disabled="upgradeBusy"
                           data-ui="suite-compatibility-check"
                           @click="checkSuiteCompatibility(release.version)"
                         >
@@ -852,6 +957,8 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                         <VeyButton
                           size="small"
                           type="danger"
+                          :disabled="upgradeBusy"
+                          :loading="deletingVersion === release.version"
                           data-ui="upgrade-release-delete"
                           @click="deleteReleaseForVersion(release.version)"
                         >
@@ -928,8 +1035,15 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                     </div>
                   </div>
                 </div>
+                <VeyButton
+                  v-if="releaseLoadFailed"
+                  :disabled="upgradeBusy"
+                  data-ui="upgrade-retry"
+                  @click="loadUpgradeReleases"
+                  >{{ t('common.retry') }}</VeyButton
+                >
                 <VeyEmpty
-                  v-else
+                  v-else-if="!upgradeLoading && !upgradeReleases.length"
                   class="releases-empty"
                   :description="t('app.settings.upgrade.noReleases')"
                 />
@@ -1047,8 +1161,6 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
                 </div>
               </div>
             </div>
-
-            <VeyLoading :loading="upgradeLoading" :text="t('app.settings.upgrade.loading')" cover />
           </div>
         </VeyCard>
       </div>
@@ -1060,13 +1172,12 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
           @busy-change="aboutBusy = $event"
         />
       </KeepAlive>
-
-      <div v-if="!implementedMenuKeys.has(activeMenu)" class="section">
-        <VeyCard class="card" shadow="never">
-          <VeyEmpty :description="t('app.settings.wip')" />
-        </VeyCard>
-      </div>
     </div>
+    <ApplicationConfirmationDialog
+      v-bind="confirmationState"
+      @confirm="handleConfirmationResponse(true)"
+      @cancel="handleConfirmationResponse(false)"
+    />
   </div>
 </template>
 
@@ -1125,7 +1236,6 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
 }
 
 .form-wrapper,
-.about-wrapper,
 .upgrade-wrapper {
   display: flex;
   flex-direction: column;
@@ -1153,11 +1263,6 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
   margin-bottom: var(--vdl-space-4);
 }
 
-.select-control {
-  width: 240px;
-}
-
-.network-form,
 .security-form {
   max-width: 520px;
 }
@@ -1243,6 +1348,12 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
   gap: var(--vdl-space-4);
 }
 
+.upgrade-main-flow {
+  flex-grow: 1;
+}
+.releases-section:has([data-ui='settings-loading']) {
+  flex-grow: 1;
+}
 .upgrade-upload-area {
   padding: var(--vdl-space-4);
   border: 1px dashed var(--vdl-border-subtle);
@@ -1537,16 +1648,16 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
   border: 0;
 }
 
-@container (max-width: 800px) {
-  .settings-upgrade-active > .sidebar {
+@container (max-width: 940px) {
+  .sidebar {
     width: 176px;
   }
 
-  .settings-upgrade-active .settings-menu {
+  .settings-menu {
     padding: var(--vdl-space-3) var(--vdl-space-2);
   }
 
-  .settings-upgrade-active .card :deep(.vl-card-content) {
+  .card :deep(.vl-card-content) {
     padding: var(--vdl-space-4);
   }
 }
@@ -1564,22 +1675,6 @@ onBeforeUnmount(stopUpgradeRefreshTimer)
 
   .upload-actions {
     width: 100%;
-  }
-}
-@media (max-width: 1024px) {
-  .settings:not(.settings-upgrade-active) {
-    flex-direction: column;
-    overflow-y: auto;
-  }
-
-  .settings:not(.settings-upgrade-active) > .sidebar {
-    width: 100%;
-    height: auto;
-  }
-
-  .settings:not(.settings-upgrade-active) > .content {
-    flex: none;
-    height: auto;
   }
 }
 </style>

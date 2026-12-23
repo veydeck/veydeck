@@ -24,13 +24,13 @@ const router = useRouter()
 const brandLogo = versionStaticAsset('/images/veydeck-brand-logo.png')
 
 const languageOptions = computed(() => [
-  { value: 'zh', label: t('app.settings.language.zh') },
-  { value: 'en', label: t('app.settings.language.en') },
+  { value: 'zh', label: t('desktop.preferences.language.zh') },
+  { value: 'en', label: t('desktop.preferences.language.en') },
 ])
-const currentThemeLabel = computed(() => t(`app.settings.theme.${themeStore.currentTheme}`))
+const currentThemeLabel = computed(() => t(`desktop.preferences.theme.${themeStore.currentTheme}`))
 const themeIcon = computed(() => (themeStore.isDark ? 'moon' : 'sun'))
 const themeButtonLabel = computed(
-  () => `${t('app.settings.theme.label')}: ${currentThemeLabel.value}`,
+  () => `${t('desktop.preferences.theme.label')}: ${currentThemeLabel.value}`,
 )
 
 interface CaptchaPayload {
@@ -158,7 +158,7 @@ onMounted(() => {
         class="language-select"
         :model-value="locale"
         :options="languageOptions"
-        :aria-label="$t('app.settings.language.label')"
+        :aria-label="$t('desktop.preferences.language.label')"
         data-ui="login-language-select"
         @update:model-value="updateLocale"
       />

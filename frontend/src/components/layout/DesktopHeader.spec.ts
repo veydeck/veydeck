@@ -5,6 +5,7 @@ import { mount } from '@vue/test-utils'
 import DesktopHeader from './DesktopHeader.vue'
 import { useTaskCenterStore } from '@/stores/task-center'
 import zh from '@/locales/zh'
+import en from '@/locales/en'
 
 const mocks = vi.hoisted(() => ({
   error: vi.fn(),
@@ -50,6 +51,50 @@ describe('desktop task center entry', () => {
     vi.clearAllMocks()
     setActivePinia(createPinia())
   })
+  it('控制中心统一切换偏好，Esc 恢复焦点，外部点击关闭', async () => {
+    const wrapper = mount(DesktopHeader, {
+      attachTo: document.body,
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh, en } })] },
+    })
+    const trigger = wrapper.get('[data-ui="desktop-control-center-button"]')
+    expect(wrapper.find('[data-ui="desktop-logout-button"]').exists()).toBe(false)
+    await trigger.trigger('click')
+    const language = wrapper.get('#desktop-language')
+    const theme = wrapper.get('#desktop-theme')
+    expect(theme.attributes('aria-label')).toBe('主题')
+    await theme.trigger('click')
+    const dark = document.querySelectorAll<HTMLElement>('[role="option"]')[1]!
+    dark.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    await wrapper.vm.$nextTick()
+    dark.click()
+    await wrapper.vm.$nextTick()
+    expect(document.activeElement).toBe(theme.element)
+    await language.trigger('keydown', { key: 'End' })
+    await language.trigger('keydown', { key: 'Enter' })
+    expect(localStorage.getItem('veydeck_theme')).toBe('dark')
+    expect(localStorage.getItem('veydeck_locale')).toBe('en')
+    expect(wrapper.get('[data-ui="desktop-logout-button"]').text()).toBe('Logout')
+    expect(theme.text()).toContain('Dark')
+    expect(theme.attributes('aria-label')).toBe('Theme')
+    await language.trigger('click')
+    language.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    await wrapper.vm.$nextTick()
+    expect(language.attributes('aria-expanded')).toBe('false')
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    await language.trigger('keydown', { key: 'Escape' })
+    expect(document.activeElement).toBe(trigger.element)
+    await trigger.trigger('click')
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    await wrapper.vm.$nextTick()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+    localStorage.removeItem('veydeck_theme')
+    localStorage.removeItem('veydeck_locale')
+    delete document.documentElement.dataset.theme
+  })
+
   it('任务按钮紧邻通知，显示进行中数量；全局上传阻止无提示离开和退出', async () => {
     const center = useTaskCenterStore()
     const wrapper = mount(DesktopHeader, {
@@ -83,6 +128,7 @@ describe('desktop task center entry', () => {
     const leave = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(leave)
     expect(leave.defaultPrevented).toBe(true)
+    await wrapper.get('[data-ui="desktop-control-center-button"]').trigger('click')
     await wrapper.get('[data-ui="desktop-logout-button"]').trigger('click')
     expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('仍有上传'))
     expect(mocks.post).not.toHaveBeenCalled()

@@ -13,14 +13,13 @@ const api = vi.hoisted(() => ({
   fetchInterfaces: vi.fn(),
   fetchNetwork: vi.fn(),
   fetchSecurity: vi.fn(),
+  updateSecurity: vi.fn(),
   listReleases: vi.fn(),
   checkSuiteCompatibility: vi.fn(),
   createPlan: vi.fn(),
   startPlan: vi.fn(),
   deleteRelease: vi.fn(),
 }))
-
-const confirmation = vi.hoisted(() => ({ showConfirmation: vi.fn() }))
 
 const windowManager = vi.hoisted(() => ({
   updateWindowRuntimeState: vi.fn(),
@@ -44,7 +43,7 @@ vi.mock('@/api/modules/veydeck', () => ({
 vi.mock('@/api/modules/security', () => ({
   securityApi: {
     fetchSettings: api.fetchSecurity,
-    updateSettings: vi.fn(),
+    updateSettings: api.updateSecurity,
     updateUsername: vi.fn(),
     updatePassword: vi.fn(),
   },
@@ -64,10 +63,6 @@ vi.mock('@/api/modules/upgrades', () => ({
 
 vi.mock('@/stores/window-manager', () => ({
   useWindowManagerStore: () => windowManager,
-}))
-
-vi.mock('@/stores/confirmation-modal', () => ({
-  useConfirmationModalStore: () => confirmation,
 }))
 
 const MenuStub = defineComponent({
@@ -149,7 +144,6 @@ const mountSettings = async (sectionStubs: Record<string, unknown> = {}) => {
 
 describe('SettingsView', () => {
   beforeEach(() => {
-    confirmation.showConfirmation.mockResolvedValue(true)
     api.fetchAbout.mockResolvedValue(success(null))
     api.fetchInterfaces.mockResolvedValue(success([]))
     api.fetchNetwork.mockResolvedValue(
@@ -200,6 +194,62 @@ describe('SettingsView', () => {
     await wrapper.get('[data-menu-key="network"]').trigger('click')
     await flushPromises()
     expect(wrapper.findComponent({ name: 'NetworkSettings' }).exists()).toBe(true)
+  })
+
+  it('读取失败不展示默认安全表单，重试后关闭入口需确认，保存中禁止编辑', async () => {
+    api.fetchSecurity
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(success({ safeEntry: 'original123', passwordComplexity: true }))
+    let resolveSave!: (value: unknown) => void
+    api.updateSecurity.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSave = resolve
+      }),
+    )
+    const wrapper = await mountSettings({ VeyFormItem: { template: '<div><slot /></div>' } })
+    expect(
+      wrapper.findAll('[data-menu-key]').map((row) => row.attributes('data-menu-key')),
+    ).toEqual(['about', 'network', 'security', 'upgrade'])
+    await wrapper.get('[data-menu-key="security"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-ui="security-save"]').exists()).toBe(false)
+    await wrapper.get('[data-ui="security-retry"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-ui="security-clear"]').trigger('click')
+    await wrapper.get('[data-ui="security-save"]').trigger('click')
+    expect(api.updateSecurity).not.toHaveBeenCalled()
+    wrapper.getComponent({ name: 'ApplicationConfirmationDialog' }).vm.$emit('confirm')
+    await flushPromises()
+    expect(api.updateSecurity).toHaveBeenCalledWith({ safeEntry: '', passwordComplexity: true })
+    expect(wrapper.get('[data-ui="security-clear"]').attributes('disabled')).toBeDefined()
+    resolveSave(success(null))
+    await flushPromises()
+    expect(wrapper.get('[data-ui="security-clear"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('版本列表失败可以重试，兼容性检测期间锁定版本变更', async () => {
+    api.listReleases
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(success([release()]))
+    const wrapper = await mountSettings()
+    await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-ui="upgrade-retry"]').trigger('click')
+    await flushPromises()
+    let resolveCheck!: (value: unknown) => void
+    api.checkSuiteCompatibility.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveCheck = resolve
+      }),
+    )
+    await wrapper.get('[data-ui="suite-compatibility-check"]').trigger('click')
+    expect(wrapper.get('[data-ui="upgrade-release-start"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-ui="upgrade-release-delete"]').attributes('disabled')).toBeDefined()
+    resolveCheck({ success: false })
+    await flushPromises()
+    expect(wrapper.get('[data-ui="upgrade-release-start"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('网络设置未保存时不阻止关闭设置窗口', async () => {
@@ -382,6 +432,11 @@ describe('SettingsView', () => {
     await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-ui="upgrade-release-start"]').trigger('click')
+    await flushPromises()
+    expect(api.createPlan).not.toHaveBeenCalled()
+    const dialog = wrapper.getComponent({ name: 'ApplicationConfirmationDialog' })
+    expect(dialog.props('message')).toContain('离线节点')
+    dialog.vm.$emit('confirm')
     await flushPromises()
     expect(api.createPlan).toHaveBeenCalledWith({
       component: 'cluster',

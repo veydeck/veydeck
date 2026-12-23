@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { resetAuthState } from '@/router'
 import { getLoginEntryPath } from '@/utils/login-entry'
@@ -9,7 +9,8 @@ import { useToastStore } from '../../stores/toast'
 import { useTaskCenterStore } from '@/stores/task-center'
 import { useNotificationCenterStore } from '../../stores/notification-center'
 import { useConfirmationModalStore } from '../../stores/confirmation-modal'
-import VeyTooltip from '../ui/VeyTooltip.vue'
+import { VeyButton, VeySelect, VeyTooltip } from '@/components/ui'
+import { useThemeStore } from '@/stores/theme'
 import AppContextMenu from '../AppContextMenu.vue'
 import AppIcon from '../icons/AppIcon.vue'
 import VeyIcon from '../icons/VeyIcon.vue'
@@ -17,7 +18,78 @@ import http from '@/api'
 import { useI18n } from 'vue-i18n'
 import { useNodeStore } from '../../stores/node'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const theme = useThemeStore()
+const controlOpen = ref(false)
+const controlTrigger = ref<HTMLButtonElement>()
+const controlPanel = ref<HTMLElement>()
+const languageOptions = computed(() =>
+  (['zh', 'en'] as const).map((value) => ({
+    value,
+    label: t('desktop.preferences.language.' + value),
+  })),
+)
+const themeOptions = computed(() =>
+  (['light', 'dark'] as const).map((value) => ({
+    value,
+    label: t('desktop.preferences.theme.' + value),
+  })),
+)
+
+/** 面板关闭后，键盘操作可从原入口继续。 */
+function closeControls(restoreFocus = false) {
+  controlOpen.value = false
+  if (restoreFocus) controlTrigger.value?.focus()
+}
+
+/** 将焦点移至当前选项，避免键盘操作落到背后的窗口。 */
+async function toggleControls() {
+  if (controlOpen.value) return closeControls(true)
+  closeAppLibrary()
+  controlOpen.value = true
+  await nextTick()
+  controlPanel.value?.querySelector<HTMLElement>('[role="combobox"]')?.focus()
+}
+
+/** 外部点击和键盘移出时关闭，不抢占下一个控件的焦点。 */
+function dismissControls(event: Event) {
+  if (!controlOpen.value || !(event.target instanceof Node)) return
+  const target = event.target
+  if (controlPanel.value?.contains(target) || controlTrigger.value?.contains(target)) return
+  // 下拉列表挂载在 body，按关联的列表 ID 识别本面板的选项。
+  for (const select of controlPanel.value?.querySelectorAll(
+    '[role="combobox"][aria-expanded="true"]',
+  ) ?? []) {
+    const id = select.getAttribute('aria-controls')
+    if (id && document.getElementById(id)?.contains(target)) return
+  }
+  closeControls()
+}
+
+/** 优先由已展开的下拉列表处理 Esc，再次按下才关闭控制中心。 */
+function handleControlEscape(event: KeyboardEvent) {
+  if (event.defaultPrevented) return
+  event.preventDefault()
+  closeControls(true)
+}
+
+/** 从选项中取得有效语言，与登录页共用本地偏好。 */
+function setLanguage(value: string | number | null) {
+  const option = languageOptions.value.find((item) => item.value === value)
+  if (!option) return
+  locale.value = option.value
+  localStorage.setItem('veydeck_locale', option.value)
+  document.getElementById('desktop-language')?.focus()
+}
+
+/** 经主题仓库应用并持久化，保留当前桌面会话。 */
+function setControlTheme(value: string | number | null) {
+  const option = themeOptions.value.find((item) => item.value === value)
+  if (!option) return
+  theme.setTheme(option.value)
+  document.getElementById('desktop-theme')?.focus()
+}
+
 const store = useWindowManagerStore()
 const toastStore = useToastStore()
 const notificationCenterStore = useNotificationCenterStore()
@@ -65,12 +137,16 @@ function handleBeforeUnload(event: BeforeUnloadEvent) {
 }
 
 onMounted(() => {
+  document.addEventListener('pointerdown', dismissControls, true)
+  document.addEventListener('focusin', dismissControls, true)
   nodeStore.startAutoRefresh()
   notificationCenterStore.startPolling()
   window.addEventListener('beforeunload', handleBeforeUnload)
 })
 
 onUnmounted(() => {
+  document.removeEventListener('pointerdown', dismissControls, true)
+  document.removeEventListener('focusin', dismissControls, true)
   nodeStore.stopAutoRefresh()
   notificationCenterStore.stopPolling()
   window.removeEventListener('beforeunload', handleBeforeUnload)
@@ -109,6 +185,7 @@ const suiteAppList = computed(() => appList.value.filter((app) => app.sourceType
 
 /** @description 清理当前会话并返回登录页。 */
 async function handleLogout() {
+  closeControls(true)
   const closeBlockMessage = buildCloseBlockMessage()
   if (closeBlockMessage) {
     toastStore.error(closeBlockMessage)
@@ -345,17 +422,63 @@ function isAppOnDesktop(id: AppId | null): boolean {
           </span>
         </button>
       </VeyTooltip>
-      <VeyTooltip :text="$t('desktop.header.logout')" position="bottom">
-        <button
-          type="button"
-          class="logout-btn"
-          data-ui="desktop-logout-button"
-          :aria-label="$t('desktop.header.logout')"
-          @click="handleLogout"
+      <div class="control-anchor">
+        <VeyTooltip
+          :disabled="controlOpen"
+          :text="t('desktop.header.controlCenter')"
+          position="bottom"
         >
-          <VeyIcon name="logout" :size="18" />
-        </button>
-      </VeyTooltip>
+          <button
+            ref="controlTrigger"
+            type="button"
+            class="control-center-btn"
+            data-ui="desktop-control-center-button"
+            :aria-label="t('desktop.header.controlCenter')"
+            aria-haspopup="dialog"
+            :aria-expanded="controlOpen"
+            @click="toggleControls"
+            @keydown.esc.stop="closeControls(true)"
+          >
+            <VeyIcon name="settings" :size="18" decorative />
+          </button>
+        </VeyTooltip>
+        <div
+          v-if="controlOpen"
+          ref="controlPanel"
+          class="control-panel"
+          role="dialog"
+          :aria-label="t('desktop.header.controlCenter')"
+          data-ui="desktop-control-center"
+          @keydown.esc.stop="handleControlEscape"
+        >
+          <strong>{{ t('desktop.header.controlCenter') }}</strong>
+          <div class="control-row" data-ui="control-language">
+            <label for="desktop-language">{{ t('desktop.preferences.language.label') }}</label>
+            <VeySelect
+              id="desktop-language"
+              :aria-label="t('desktop.preferences.language.label')"
+              :options="languageOptions"
+              :model-value="locale"
+              @update:model-value="setLanguage"
+            />
+          </div>
+          <div class="control-row" data-ui="control-theme">
+            <label for="desktop-theme">{{ t('desktop.preferences.theme.label') }}</label>
+            <VeySelect
+              id="desktop-theme"
+              :aria-label="t('desktop.preferences.theme.label')"
+              :options="themeOptions"
+              :model-value="theme.currentTheme"
+              @update:model-value="setControlTheme"
+            />
+          </div>
+          <div class="control-footer">
+            <VeyButton type="secondary" data-ui="desktop-logout-button" @click="handleLogout">{{
+              t('desktop.header.logout')
+            }}</VeyButton>
+          </div>
+        </div>
+      </div>
     </div>
     <Teleport to="body">
       <div
@@ -465,6 +588,46 @@ function isAppOnDesktop(id: AppId | null): boolean {
   position: relative;
 }
 
+.control-anchor {
+  position: relative;
+  display: flex;
+}
+.control-panel {
+  position: absolute;
+  top: calc(100% + var(--vdl-space-2));
+  right: 0;
+  width: min(260px, calc(100vw - 32px));
+  max-height: calc(100dvh - var(--vdl-header-height) - 24px);
+  box-sizing: border-box;
+  overflow: auto;
+  display: grid;
+  gap: var(--vdl-space-4);
+  padding: var(--vdl-space-4) var(--vdl-space-3);
+  white-space: nowrap;
+  border: 1px solid var(--vdl-border-default);
+  border-radius: var(--vdl-radius-lg);
+  background: var(--vdl-bg-panel);
+  font-size: var(--vdl-font-body-sm);
+}
+.control-panel strong {
+  font-size: var(--vdl-font-subtitle);
+}
+.control-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--vdl-space-2);
+  align-items: center;
+}
+.control-footer {
+  display: grid;
+  padding-top: var(--vdl-space-3);
+  border-top: 1px solid var(--vdl-border-subtle);
+}
+.control-center-btn[aria-expanded='true'] {
+  background: var(--vdl-bg-hover);
+  color: var(--vdl-primary);
+}
+
 /* Center 区域 (flex: none) */
 .header-center {
   display: flex;
@@ -520,7 +683,7 @@ function isAppOnDesktop(id: AppId | null): boolean {
 .desktop-btn:focus-visible,
 .library-btn:focus-visible,
 .nav-app:focus-visible,
-.logout-btn:focus-visible,
+.control-center-btn:focus-visible,
 .notification-center-btn:focus-visible,
 .library-item:focus-visible {
   border-color: var(--vdl-border-brand);
@@ -774,7 +937,7 @@ function isAppOnDesktop(id: AppId | null): boolean {
   z-index: 1; /* 确保在绝对定位的标题上方 */
 }
 
-.logout-btn,
+.control-center-btn,
 .notification-center-btn {
   background: none;
   border: 1px solid transparent;
@@ -792,7 +955,7 @@ function isAppOnDesktop(id: AppId | null): boolean {
   position: relative;
 }
 
-.logout-btn:hover,
+.control-center-btn:hover,
 .notification-center-btn:hover {
   background-color: var(--vdl-bg-hover);
   border-color: var(--vdl-border-brand);

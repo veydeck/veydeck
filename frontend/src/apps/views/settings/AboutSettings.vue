@@ -8,10 +8,11 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SystemAboutInfo } from '@/api/interface/system'
 import { systemApi } from '@/api/modules/system'
-import { VeyButton, VeyDescriptions, VeyLoading } from '@/components/ui'
+import { VeyButton, VeyDescriptions } from '@/components/ui'
 import { useNodeStore } from '@/stores/node'
 import { useToastStore } from '@/stores/toast'
 import { formatDateTime } from '@/utils/time'
+import SettingsLoading from './SettingsLoading.vue'
 import SettingsSectionPanel from './SettingsSectionPanel.vue'
 
 const emit = defineEmits<{
@@ -121,11 +122,12 @@ const hardwareInfoItems = computed(() => {
 /** 加载当前节点系统信息，并忽略节点快速切换产生的过期响应。 */
 const loadAboutInfo = async () => {
   const requestedNodeId = nodeId.value
+  aboutInfo.value = null
   loading.value = true
   try {
     const response = await client.value.fetchAbout()
     if (requestedNodeId !== nodeId.value) return
-    if (!response.success) throw new Error(response.message)
+    if (!response.success || !response.data) throw new Error(response.message)
     aboutInfo.value = response.data ?? null
   } catch {
     if (requestedNodeId !== nodeId.value) return
@@ -163,7 +165,20 @@ watch(nodeId, () => void loadAboutInfo(), { immediate: true })
 <template>
   <SettingsSectionPanel :title="t('app.settings.about.label')" page="settings-about">
     <template #actions>
-      <VeyButton size="small" :loading="copying" :disabled="!aboutInfo" @click="copyAboutInfo">
+      <VeyButton
+        v-if="!loading && !aboutInfo"
+        size="small"
+        data-ui="about-retry"
+        @click="loadAboutInfo"
+        >{{ t('common.retry') }}</VeyButton
+      >
+      <VeyButton
+        v-else
+        size="small"
+        :loading="copying"
+        :disabled="!aboutInfo"
+        @click="copyAboutInfo"
+      >
         {{ t('app.settings.about.copyButton') }}
       </VeyButton>
     </template>
@@ -172,16 +187,19 @@ watch(nodeId, () => void loadAboutInfo(), { immediate: true })
       <h3>{{ t('app.settings.about.software') }}</h3>
       <VeyDescriptions :items="softwareInfoItems" border class="descriptions" />
       <h3>{{ t('app.settings.about.hardware') }}</h3>
-      <VeyDescriptions :items="hardwareInfoItems" border />
-      <VeyLoading :loading="loading" :text="t('app.settings.about.loading')" cover />
+      <VeyDescriptions v-if="aboutInfo" :items="hardwareInfoItems" border />
+      <SettingsLoading v-if="loading" :text="t('app.settings.about.loading')" />
     </div>
   </SettingsSectionPanel>
 </template>
 
 <style scoped>
 .about-content {
-  position: relative;
   min-height: 100%;
+}
+.about-content:has(> [data-ui='settings-loading']) {
+  display: flex;
+  flex-direction: column;
 }
 
 .description {

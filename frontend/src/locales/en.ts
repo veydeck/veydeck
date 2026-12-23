@@ -200,6 +200,18 @@ const en = {
     },
   },
   desktop: {
+    preferences: {
+      language: {
+        label: 'Language',
+        zh: '中文',
+        en: 'English',
+      },
+      theme: {
+        label: 'Theme',
+        light: 'Light',
+        dark: 'Dark',
+      },
+    },
     header: {
       showDesktop: 'Show Desktop',
       appLibrary: 'App Library',
@@ -207,6 +219,7 @@ const en = {
       suiteApps: 'Suite Apps',
       notifications: 'Notification Center',
       logout: 'Logout',
+      controlCenter: 'Control Center',
       logoutConfirmTitle: 'Logout',
       logoutConfirmMessage: 'Log out of the current session and return to the login page?',
       nodePlaceholder: 'Select node',
@@ -1932,19 +1945,18 @@ const en = {
       guardOpen: 'Settings window is still open. Please close it first.',
       menu: {
         system: 'System',
-        personalization: 'Personalization',
         network: 'Network',
         security: 'Security',
         upgrade: 'Upgrade',
-        language: 'Language',
-        theme: 'Theme',
         about: 'About',
       },
       network: {
         label: 'Network & Communication',
         loading: 'Loading network config...',
-        description:
-          'Modify listen address and node communication host. Will auto-restart after saving.',
+        description: 'Configure the controller listener and default address for node connections.',
+        confirm: 'Apply network changes?',
+        hostOnly: 'Nodes using the default address will be updated. No restart is required.',
+        hostSaved: 'Default address saved',
         host: 'Listen Host',
         port: 'Listen Port',
         publicHost: 'Default Access Host',
@@ -1966,6 +1978,10 @@ const en = {
         loading: 'Loading security settings...',
         description: 'Manage login entry, account credentials, and password complexity policy.',
         safeEntry: 'Safe Entry',
+        disableConfirm:
+          'Saving will disable the custom login path and expose the default login page. Continue?',
+        complexityInvalid:
+          'Use 8–30 bytes and at least two of letters, digits and special characters.',
         safeEntryPlaceholder: '8-32 letters or digits, empty to disable',
         regenerate: 'Regenerate',
         disable: 'Disable',
@@ -1989,22 +2005,10 @@ const en = {
         confirmPasswordPlaceholder: 'Enter new password again',
         changePassword: 'Change Password',
         passwordRequired: 'Enter a new password',
-        passwordTooShort: 'Password must be at least 5 characters',
+        passwordTooShort: 'Password must be at least 5 bytes',
         passwordMismatch: 'Passwords do not match',
         passwordSuccess: 'Password updated',
         passwordFailed: 'Failed to update password',
-      },
-      language: {
-        label: 'Language',
-        description: 'Select interface language.',
-        zh: '中文',
-        en: 'English',
-      },
-      theme: {
-        label: 'Appearance Theme',
-        description: 'Select appearance style.',
-        light: 'Light',
-        dark: 'Dark',
       },
       upgrade: {
         label: 'Upgrade',
@@ -2028,7 +2032,8 @@ const en = {
         deleteFailed: 'Failed to delete release package',
         validating: 'Parsing and validating package, please wait...',
         invalidFormat: 'Invalid package format. Only .tar.gz or .tgz files are supported.',
-        startConfirm: 'Upgrade the system to {version}?',
+        startConfirm:
+          'Upgrade the controller, local node and other nodes to {version}? Offline nodes will be deferred. Connections will be interrupted during restart.',
         plan: 'Upgrade Plan',
         targets: 'Targets',
         checksum: 'Checksum',
@@ -2099,7 +2104,6 @@ const en = {
         dnsServers: 'DNS Servers',
         disk: 'Disk Capacity',
       },
-      wip: 'Feature under development...',
     },
     systemMonitor: {
       appName: 'System Monitor',
