@@ -98,6 +98,46 @@ describe('task center view', () => {
     wrapper.unmount()
   })
 
+  it('取消前说明节点和范围，详情可查看全部路径且 Esc 返回行菜单按钮', async () => {
+    const center = useTaskCenterStore()
+    const copy = task('copy', 'copy', 'running')
+    copy.operationItems = [
+      { path: '/a', targetPath: '/dest/a', status: 'succeeded' },
+      { path: '/b', targetPath: '/dest/b', status: 'running' },
+    ]
+    center.tasks.push(copy)
+    const cancel = vi.spyOn(center, 'cancel').mockResolvedValue()
+    const wrapper = mount(TaskCenterView, {
+      attachTo: document.body,
+      global: { plugins: [createI18n({ legacy: false, locale: 'zh', messages: { zh } })] },
+    })
+    await flushPromises()
+    const trigger = document.querySelector<HTMLButtonElement>('[data-ui="task-center-cancel"]')!
+    trigger.click()
+    await flushPromises()
+    const dialog = document.querySelector('[data-ui="application-confirmation-dialog"]')!
+    expect(dialog.textContent).toContain('Node A')
+    expect(dialog.textContent).toContain('2 项')
+    expect(cancel).not.toHaveBeenCalled()
+    dialog.querySelector<HTMLButtonElement>('footer button:last-child')!.click()
+    await flushPromises()
+    expect(cancel).toHaveBeenCalledWith('copy')
+    const menu = document.querySelector<HTMLButtonElement>('[data-ui="task-center-menu"]')!
+    menu.click()
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click()
+    await flushPromises()
+    expect(document.querySelectorAll('[data-ui="task-center-item"]')).toHaveLength(2)
+    expect(document.querySelector('[data-ui="task-center-details"]')?.textContent).toContain(
+      '/dest/b',
+    )
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(document.querySelector('[data-ui="task-center-details"]')).toBeNull()
+    expect(document.activeElement).toBe(menu)
+    wrapper.unmount()
+  })
+
   it('显示真实阶段、异常和失败详情；取消中禁用且下载没有取消操作', async () => {
     const center = useTaskCenterStore()
     const cancelling = task('cancelling', 'copy', 'cancelling')
@@ -115,7 +155,8 @@ describe('task center view', () => {
     await flushPromises()
     const row = document.querySelector('[data-task-id="cancelling"]')!.closest('tr')!
     expect(row.textContent).toContain('回滚中')
-    expect(row.textContent).toContain('连接异常')
+    expect(row.textContent).not.toContain('连接异常')
+    expect(row.textContent).not.toContain('offline')
     const menu = row.querySelector<HTMLButtonElement>('[data-ui="task-center-menu"]')!
     menu.click()
     await flushPromises()

@@ -271,25 +271,24 @@ pub async fn active(pool: &DbPool) -> ApiResult<Vec<FileOperationTask>> {
 
 /// 请求取消尚未进入清理提交阶段的任务。
 pub async fn cancel(pool: &DbPool, task_id: &str) -> ApiResult<FileOperationTask> {
-    let task = get(pool, task_id).await?;
-    if matches!(
-        task.status,
-        FileTaskStatus::Succeeded | FileTaskStatus::Failed | FileTaskStatus::Cancelled
-    ) || matches!(
-        task.stage,
-        FileTaskStage::CleaningUp | FileTaskStage::Completed
-    ) {
+    // 与进入清理阶段共用数据库条件更新，防止检查后任务已经提交。
+    let result = sqlx::query(
+        "UPDATE file_operation_tasks SET status = 'cancelling', stage = 'rollingBack' \
+         WHERE id = ?1 AND status IN ('queued', 'running') AND stage NOT IN ('cleaningUp', 'completed')",
+    )
+    .bind(task_id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        let task = get(pool, task_id).await?;
+        if task.status == FileTaskStatus::Cancelling {
+            return Ok(task);
+        }
         return Err(ApiError::conflict(
             ErrorCode::FileTaskNotCancellable,
             "file operation task can no longer be cancelled",
         ));
     }
-    sqlx::query(
-        "UPDATE file_operation_tasks SET status = 'cancelling', stage = 'rollingBack' WHERE id = ?1",
-    )
-    .bind(task_id)
-    .execute(pool)
-    .await?;
     if let Some(cancellation) = CANCELLATIONS.lock().await.get(task_id).cloned() {
         cancellation.cancel();
     }
@@ -298,7 +297,9 @@ pub async fn cancel(pool: &DbPool, task_id: &str) -> ApiResult<FileOperationTask
 
 async fn run(pool: DbPool, task_id: &str, cancellation: CancellationToken) -> ApiResult<()> {
     let mut spec = load_spec(&pool, task_id).await?;
-    set_running(&pool, task_id, FileTaskStage::Validating).await?;
+    if !set_running(&pool, task_id, FileTaskStage::Validating).await? {
+        return cancel_task(&pool, task_id, None).await;
+    }
     preflight(&pool, task_id, &mut spec).await?;
     if cancellation.is_cancelled() {
         return cancel_task(&pool, task_id, None).await;
@@ -313,11 +314,13 @@ async fn run(pool: DbPool, task_id: &str, cancellation: CancellationToken) -> Ap
     } else {
         FileTaskStage::Moving
     };
-    set_running(&pool, task_id, stage).await?;
+    if !set_running(&pool, task_id, stage).await? {
+        return cancel_task(&pool, task_id, None).await;
+    }
     let mut committed = Vec::<(PathBuf, PathBuf, FileOperation)>::new();
     for item in &spec.items {
         if cancellation.is_cancelled() {
-            let warning = rollback_committed(&committed).await;
+            let warning = rollback_committed(&pool, task_id, &committed).await?;
             return cancel_task(&pool, task_id, warning.as_deref()).await;
         }
         mark_item_running(&pool, task_id, item.ordinal).await?;
@@ -352,13 +355,17 @@ async fn run(pool: DbPool, task_id: &str, cancellation: CancellationToken) -> Ap
                     &error.message,
                 )
                 .await?;
-                let warning = rollback_committed(&committed).await;
+                let warning = rollback_committed(&pool, task_id, &committed).await?;
                 if cancellation.is_cancelled() {
                     return cancel_task(&pool, task_id, warning.as_deref()).await;
                 }
                 return fail_task(&pool, task_id, &error.message, warning.as_deref()).await;
             }
         }
+    }
+    if !set_running(&pool, task_id, FileTaskStage::CleaningUp).await? {
+        let warning = rollback_committed(&pool, task_id, &committed).await?;
+        return cancel_task(&pool, task_id, warning.as_deref()).await;
     }
     succeed_task(&pool, task_id, None).await
 }
@@ -369,7 +376,9 @@ async fn run_remove(
     spec: &TaskSpec,
     cancellation: &CancellationToken,
 ) -> ApiResult<()> {
-    set_running(pool, task_id, FileTaskStage::Deleting).await?;
+    if !set_running(pool, task_id, FileTaskStage::Deleting).await? {
+        return cancel_task(pool, task_id, None).await;
+    }
     let mut tombstones = Vec::new();
     for item in &spec.items {
         if cancellation.is_cancelled() {
@@ -395,7 +404,11 @@ async fn run_remove(
         tombstones.push((item.source.clone(), tombstone, item.ordinal));
     }
 
-    set_running(pool, task_id, FileTaskStage::CleaningUp).await?;
+    // 只有成功取得提交权才能永久删除暂存项。
+    if !set_running(pool, task_id, FileTaskStage::CleaningUp).await? {
+        let warning = rollback_tombstones(&tombstones).await;
+        return cancel_task(pool, task_id, warning.as_deref()).await;
+    }
     let mut cleanup_warning = None;
     for (_, tombstone, ordinal) in &tombstones {
         let result = remove_entry(tombstone).await;
@@ -781,9 +794,15 @@ async fn remove_entry(path: &Path) -> ApiResult<()> {
     .map_err(|error| map_io_error(error, "remove path"))
 }
 
-async fn rollback_committed(committed: &[(PathBuf, PathBuf, FileOperation)]) -> Option<String> {
+/// 先完成全部文件回滚，再记录真正撤回的项目，避免数据库故障打断文件恢复。
+async fn rollback_committed(
+    pool: &DbPool,
+    task_id: &str,
+    committed: &[(PathBuf, PathBuf, FileOperation)],
+) -> ApiResult<Option<String>> {
     let mut warning = None;
-    for (source, target, operation) in committed.iter().rev() {
+    let mut restored = Vec::new();
+    for (ordinal, (source, target, operation)) in committed.iter().enumerate().rev() {
         let result = if *operation == FileOperation::Copy {
             remove_entry(target).await
         } else {
@@ -793,9 +812,21 @@ async fn rollback_committed(committed: &[(PathBuf, PathBuf, FileOperation)]) -> 
         };
         if let Err(error) = result {
             warning = Some(sanitize_error(&error.message));
+        } else {
+            restored.push(ordinal as i64);
         }
     }
-    warning
+    if !restored.is_empty() {
+        let mut tx = pool.begin().await?;
+        for ordinal in restored {
+            sqlx::query("UPDATE file_operation_task_items SET status='cancelled' WHERE task_id=?1 AND ordinal=?2")
+                .bind(task_id).bind(ordinal).execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE file_operation_tasks SET completed_item_count = (SELECT COUNT(*) FROM file_operation_task_items WHERE task_id=?1 AND status='succeeded') WHERE id=?1")
+            .bind(task_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+    }
+    Ok(warning)
 }
 
 async fn rollback_tombstones(tombstones: &[(PathBuf, PathBuf, i64)]) -> Option<String> {
@@ -972,16 +1003,17 @@ async fn load_spec(pool: &DbPool, task_id: &str) -> ApiResult<TaskSpec> {
     })
 }
 
-async fn set_running(pool: &DbPool, task_id: &str, stage: FileTaskStage) -> ApiResult<()> {
-    sqlx::query(
+/// 原子推进阶段，取消先写入时由调用方回滚已暂存的文件。
+async fn set_running(pool: &DbPool, task_id: &str, stage: FileTaskStage) -> ApiResult<bool> {
+    let result = sqlx::query(
         "UPDATE file_operation_tasks SET status = 'running', stage = ?2, \
-         started_at = COALESCE(started_at, unixepoch()) WHERE id = ?1",
+         started_at = COALESCE(started_at, unixepoch()) WHERE id = ?1 AND status IN ('queued', 'running') AND stage != 'cleaningUp'",
     )
     .bind(task_id)
     .bind(stage_text(stage))
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 async fn mark_item_running(pool: &DbPool, task_id: &str, ordinal: i64) -> ApiResult<()> {
@@ -1039,25 +1071,10 @@ async fn fail_task(
     error: &str,
     warning: Option<&str>,
 ) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE file_operation_task_items SET status = 'cancelled' \
-         WHERE task_id = ?1 AND status IN ('pending', 'running')",
-    )
-    .bind(task_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "UPDATE file_operation_tasks SET failed_item_count = failed_item_count + 1 WHERE id = ?1",
-    )
-    .bind(task_id)
-    .execute(pool)
-    .await?;
     finish_task(pool, task_id, "failed", "failed", Some(error), warning).await
 }
 
 async fn cancel_task(pool: &DbPool, task_id: &str, warning: Option<&str>) -> ApiResult<()> {
-    sqlx::query("UPDATE file_operation_task_items SET status = 'cancelled' WHERE task_id = ?1 AND status IN ('pending', 'running')")
-        .bind(task_id).execute(pool).await?;
     finish_task(pool, task_id, "cancelled", "cancelled", None, warning).await
 }
 
@@ -1069,17 +1086,31 @@ async fn finish_task(
     error: Option<&str>,
     warning: Option<&str>,
 ) -> ApiResult<()> {
-    sqlx::query(
-        "UPDATE file_operation_tasks SET status = ?2, stage = ?3, progress_percent = 100, \
-         error_summary = ?4, cleanup_warning = ?5, finished_at = unixepoch() WHERE id = ?1",
+    // 校验或文件操作报错也可能与取消同时发生。由同一事务确定终态和逐项结果。
+    let mut tx = pool.begin().await?;
+    let final_status: Option<String> = sqlx::query_scalar(
+        "UPDATE file_operation_tasks SET \
+         status = CASE WHEN status='cancelling' THEN 'cancelled' ELSE ?2 END, \
+         stage = CASE WHEN status='cancelling' THEN 'cancelled' ELSE ?3 END, \
+         failed_item_count = CASE WHEN status!='cancelling' AND ?2='failed' THEN 1 ELSE 0 END, \
+         error_summary = CASE WHEN status='cancelling' THEN NULL ELSE ?4 END, \
+         progress_percent = 100, cleanup_warning = ?5, finished_at = unixepoch() \
+         WHERE id = ?1 AND status IN ('running','queued','cancelling') RETURNING status",
     )
     .bind(task_id)
     .bind(status)
     .bind(stage)
     .bind(error.map(sanitize_error))
     .bind(warning.map(sanitize_error))
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let Some("failed" | "cancelled") = final_status.as_deref() {
+        sqlx::query(
+            "UPDATE file_operation_task_items SET status='cancelled', error_code=NULL, error_summary=NULL \
+             WHERE task_id=?1 AND (status IN ('pending','running') OR (?2='cancelled' AND status='failed'))",
+        ).bind(task_id).bind(final_status).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1507,6 +1538,77 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    /// 分别模拟取消和清理先落库，验证迟到的请求不会覆盖另一方。
+    #[tokio::test]
+    async fn cancellation_and_cleanup_are_exclusive() {
+        let pool = crate::test_support::setup_test_db().await;
+        for id in ["cancel-first", "cleanup-first"] {
+            sqlx::query(
+                "INSERT INTO file_operation_tasks \
+                 (id, node_id, idempotency_key, operation, status, stage, total_item_count, recursive, actor_name) \
+                 VALUES (?1, 'local', ?1, 'remove', 'running', 'deleting', 1, 1, 'admin')",
+            ).bind(id).execute(&pool).await.unwrap();
+        }
+        cancel(&pool, "cancel-first").await.unwrap();
+        assert!(
+            !set_running(&pool, "cancel-first", FileTaskStage::CleaningUp)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            cancel(&pool, "cancel-first").await.unwrap().status,
+            FileTaskStatus::Cancelling
+        );
+        assert!(
+            set_running(&pool, "cleanup-first", FileTaskStage::CleaningUp)
+                .await
+                .unwrap()
+        );
+        assert!(cancel(&pool, "cleanup-first").await.is_err());
+        succeed_task(&pool, "cleanup-first", None).await.unwrap();
+        assert!(cancel(&pool, "cleanup-first").await.is_err());
+        assert_eq!(
+            get(&pool, "cleanup-first").await.unwrap().status,
+            FileTaskStatus::Succeeded
+        );
+    }
+
+    /// 已经回滚的复制项不应继续计入成功数量。
+    #[tokio::test]
+    async fn rolled_back_items_are_not_successful() {
+        let pool = crate::test_support::setup_test_db().await;
+        let dir = TestDirectory::new("rollback").await;
+        let target = dir.0.join("copy");
+        tokio::fs::write(&target, b"copy").await.unwrap();
+        sqlx::query("INSERT INTO file_operation_tasks \
+            (id,node_id,idempotency_key,operation,status,stage,total_item_count,completed_item_count,recursive,actor_name) \
+            VALUES ('rollback','local','rollback','copy','running','copying',1,1,0,'admin')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO file_operation_task_items (task_id,ordinal,source_path,status) VALUES ('rollback',0,'/source','succeeded')")
+            .execute(&pool).await.unwrap();
+        cancel(&pool, "rollback").await.unwrap();
+        rollback_committed(
+            &pool,
+            "rollback",
+            &[(
+                PathBuf::from("/source"),
+                target.clone(),
+                FileOperation::Copy,
+            )],
+        )
+        .await
+        .unwrap();
+        fail_task(&pool, "rollback", "late failure", None)
+            .await
+            .unwrap();
+        let task = get(&pool, "rollback").await.unwrap();
+        assert!(!target.exists());
+        assert_eq!(task.status, FileTaskStatus::Cancelled);
+        assert_eq!(task.items[0].status, FileTaskItemStatus::Cancelled);
+        assert_eq!(task.completed_item_count, 0);
+        assert_eq!(task.failed_item_count, 0);
     }
 
     #[tokio::test]

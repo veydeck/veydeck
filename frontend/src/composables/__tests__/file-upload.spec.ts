@@ -83,6 +83,26 @@ describe('file upload runner', () => {
     )
   })
 
+  it('同路径同大小的旧传输不会接管新文件，异常偏移也不会被接受', async () => {
+    const wrapper = mountHarness()
+    const old = transfer('old', '/home/a', 6, 3)
+    client.activeTransfers.mockResolvedValue(response([old]))
+    const selection = {
+      kind: 'files' as const,
+      displayName: 'a',
+      files: [{ file: new File(['NEWxyz'], 'a'), relativePath: 'a' }],
+    }
+    expect(await wrapper.vm.startUpload('/home', selection)).toBe(true)
+    expect(client.uploadChunk.mock.calls[0]?.[0]).toBe('transfer-1')
+    expect(client.uploadChunk.mock.calls[0]?.[2]).toBe(0)
+    expect(new TextDecoder().decode(client.uploadChunk.mock.calls[0]?.[1])).toBe('NEWxyz')
+    client.createTransfer.mockResolvedValueOnce(response(old))
+    expect(await wrapper.vm.startUpload('/home', selection)).toBe(false)
+    expect(client.uploadChunk).toHaveBeenCalledTimes(1)
+    expect(client.cancelTransfer).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('按层级创建目录并串行完成文件夹内文件', async () => {
     const wrapper = mountHarness()
     const first = new File(['abc'], 'first.txt')

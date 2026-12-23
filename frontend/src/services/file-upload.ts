@@ -48,6 +48,7 @@ export interface FileUploadTaskState {
   totalBytes: number
   transferredBytes: number
   progressPercent: number
+  committing: boolean
   currentFile: string
   failures: FileUploadFailure[]
   errorSummary: string
@@ -95,6 +96,7 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
     totalBytes: 0,
     transferredBytes: 0,
     progressPercent: 0,
+    committing: false,
     currentFile: '',
     failures: [],
     errorSummary: '',
@@ -117,14 +119,14 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
     uploadTask.transferredBytes = Math.min(uploadTask.totalBytes, actualTransferredBytes)
     if (uploadTask.totalBytes > 0) {
       uploadTask.progressPercent = Math.min(
-        100,
+        99,
         Math.round(((settledWorkBytes + currentWorkBytes) / uploadTask.totalBytes) * 100),
       )
       return
     }
     const processedFiles = uploadTask.completedFiles + uploadTask.failedFiles
     uploadTask.progressPercent = uploadTask.totalFiles
-      ? Math.round((processedFiles / uploadTask.totalFiles) * 100)
+      ? Math.min(99, Math.round((processedFiles / uploadTask.totalFiles) * 100))
       : 0
   }
 
@@ -173,8 +175,6 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
     }
   }
 
-  let committing = false
-
   /** 上传一个文件并报告本文件的实际传输字节。 */
   const uploadOneFile = async (
     client: ReturnType<(typeof fsApi)['forNode']>,
@@ -183,32 +183,20 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
     onProgress: (uploadedBytes: number) => void,
   ) => {
     completedDuringCleanup = false
-    const active = await client.activeTransfers()
-    if (!active.success) {
-      throw new Error(active.message || t('app.fileManager.uploadFailed'))
-    }
-    const resumable = active.data?.find(
-      (transfer) =>
-        transfer.direction === 'upload' &&
-        transfer.path === targetPath &&
-        transfer.sizeBytes === file.size &&
-        !TERMINAL_TRANSFER_STATUSES.has(transfer.status),
-    )
-    const created = resumable
-      ? { success: true, data: resumable, message: '' }
-      : await client.createTransfer({
-          direction: 'upload',
-          path: targetPath,
-          sizeBytes: file.size,
-          overwrite: false,
-        })
-    if (!created.success || !created.data) {
+    // 浏览器重新选择的同名、等长文件可能内容不同，禁止接管旧传输。
+    const created = await client.createTransfer({
+      direction: 'upload',
+      path: targetPath,
+      sizeBytes: file.size,
+      overwrite: false,
+    })
+    if (!created.success || !created.data || created.data.transferredBytes !== 0) {
       throw new Error(created.message || t('app.fileManager.uploadFailed'))
     }
 
     currentTransferId = created.data.transferId
     currentTransferClient = client
-    let uploadedBytes = created.data.transferredBytes
+    let uploadedBytes = 0
     onProgress(uploadedBytes)
     if (uploadCancelRequested) {
       await confirmCancellation()
@@ -249,9 +237,9 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
         return { completed: false, uploadedBytes }
       }
       if (disposed) return { completed: false, uploadedBytes }
-      committing = true
+      uploadTask.committing = true
       const completed = await client.completeTransfer(currentTransferId)
-      committing = false
+      uploadTask.committing = false
       if (!completed.success || completed.data?.status !== 'completed') {
         throw new Error(completed.message || t('app.fileManager.uploadFailed'))
       }
@@ -259,7 +247,7 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
       onProgress(file.size)
       return { completed: true, uploadedBytes: file.size }
     } catch (error) {
-      committing = false
+      uploadTask.committing = false
       uploadAbortController = null
       await confirmCancellation()
       if (completedDuringCleanup) {
@@ -272,7 +260,15 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
   }
 
   /** 执行固定节点上的一个上传批次。 */
-  const startUpload = async (targetDirectory: string, selection: FileUploadSelection) => {
+  const startUpload = async (
+    targetDirectory: string,
+    selection: FileUploadSelection,
+    reportItem?: (
+      index: number,
+      status: 'running' | 'succeeded' | 'failed',
+      errorSummary?: string,
+    ) => void,
+  ) => {
     if (disposed || uploadActive.value || selection.files.length === 0) return false
     let files: FileUploadSource[]
     try {
@@ -331,8 +327,9 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
         }
       }
 
-      for (const source of files) {
+      for (const [index, source] of files.entries()) {
         if (uploadCancelRequested) break
+        reportItem?.(index, 'running')
         uploadTask.status = 'uploading'
         uploadTask.currentFile = source.relativePath
         let currentUploadedBytes = 0
@@ -351,10 +348,12 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
             },
           )
           if (!result.completed) break
+          reportItem?.(index, 'succeeded')
           uploadTask.completedFiles += 1
           actualTransferredBytes += source.file.size
         } catch (error) {
           const message = error instanceof Error ? error.message : t('app.fileManager.uploadFailed')
+          reportItem?.(index, 'failed', message)
           uploadTask.failedFiles += 1
           actualTransferredBytes += currentUploadedBytes
           uploadTask.failures.push({ path: source.relativePath, message })
@@ -395,7 +394,7 @@ export function createFileUploadRunner(nodeId: string, t: (key: string) => strin
     uploadCancelRequested = true
     uploadTask.status = 'cancelling'
     uploadAbortController?.abort()
-    if (!committing) await confirmCancellation()
+    if (!uploadTask.committing) await confirmCancellation()
   }
 
   /** 会话销毁时停止浏览器工作，不再向失效会话提交请求。 */

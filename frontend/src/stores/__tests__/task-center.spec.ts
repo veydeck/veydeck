@@ -210,13 +210,22 @@ describe('task center', () => {
     center.submitUpload('a', '/one', selection('first'))
     center.submitUpload('a', '/two', selection('second'))
     await flushPromises()
-    expect(center.tasks[0]?.progress).toBe(100)
+    expect(center.tasks[0]?.progress).toBe(99)
+    expect(center.tasks[0]?.stage).toBe('committing')
     expect(center.tasks[0]?.status).toBe('uploading')
+    await center.cancel(center.tasks[0]!.id)
+    expect(client.cancelTransfer).not.toHaveBeenCalled()
     await center.cancel(center.tasks[1]!.id)
     expect(center.tasks[1]?.status).toBe('cancelled')
     commit.resolve(ok({ status: 'completed' }))
     await flushPromises()
     expect(client.createTransfer).toHaveBeenCalledTimes(1)
+    expect(center.tasks[0]?.progress).toBe(100)
+    expect(center.tasks[0]?.operationItems?.[0]).toMatchObject({
+      targetPath: '/one/first',
+      status: 'succeeded',
+    })
+    expect(center.tasks[1]?.operationItems?.[0]?.status).toBe('cancelled')
   })
 
   it('服务端查询失败保留状态、串行退避并在恢复后发布目录事件', async () => {
@@ -293,6 +302,51 @@ describe('task center', () => {
     expect(center.tasks[0]?.status).toBe('cancelled')
     expect(center.activeCount).toBe(0)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('取消被接受后，迟到的运行快照不能覆盖回滚阶段，后续仍能收取终态', async () => {
+    const request = deferred<ReturnType<typeof ok<FileOperationTask>>>()
+    client.taskDetail
+      .mockReturnValueOnce(request.promise)
+      .mockResolvedValueOnce(ok(operation('task', 'cancelled')))
+    client.cancelTask.mockResolvedValue(
+      ok({ ...operation('task', 'cancelling'), stage: 'rollingBack' }),
+    )
+    center.registerOperation('a', operation('task'))
+    await vi.advanceTimersByTimeAsync(1000)
+    await center.cancel(center.tasks[0]!.id)
+    request.resolve(ok(operation('task')))
+    await flushPromises()
+    expect(center.tasks[0]).toMatchObject({ status: 'cancelling', stage: 'rollingBack' })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(center.tasks[0]?.status).toBe('cancelled')
+  })
+
+  it('取消被拒绝后通知并立即重新获取真实阶段', async () => {
+    client.cancelTask.mockResolvedValue({ success: false, message: 'conflict' })
+    client.taskDetail.mockResolvedValue(ok({ ...operation('task'), stage: 'cleaningUp' }))
+    center.registerOperation('a', operation('task'))
+    await center.cancel(center.tasks[0]!.id)
+    await flushPromises()
+    expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('conflict'))
+    expect(center.tasks[0]).toMatchObject({ status: 'running', stage: 'cleaningUp' })
+    expect(center.tasks[0]?.connectionError).toBeUndefined()
+  })
+
+  it('部分发现失败时按节点去重并保留成功结果，恢复后再次失败重新提示', async () => {
+    client.activeTasks.mockResolvedValue(ok([operation('active')]))
+    client.activeTransfers.mockRejectedValue(new Error('offline'))
+    await center.discover()
+    await center.discover()
+    expect(center.discoveryIncomplete).toBe(true)
+    expect(center.tasks).toHaveLength(2)
+    expect(mocks.error).toHaveBeenCalledTimes(2)
+    client.activeTransfers.mockResolvedValue(ok([]))
+    await center.discover()
+    expect(center.discoveryIncomplete).toBe(false)
+    client.activeTransfers.mockResolvedValue({ success: false })
+    await center.discover()
+    expect(mocks.error).toHaveBeenCalledTimes(4)
   })
 
   it('活动发现只接入文件任务和下载，去重且不接管上传', async () => {

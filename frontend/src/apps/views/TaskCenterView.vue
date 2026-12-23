@@ -1,11 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { VeyButton, VeyEmpty, VeyTabs, VeyTag } from '@/components/ui'
+import { VeyButton, VeyEmpty, VeyTabs, VeyTag, VeyTooltip } from '@/components/ui'
+import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
+import ApplicationConfirmationDialog from '@/components/layout/ApplicationConfirmationDialog.vue'
+import { useApplicationConfirmation } from '@/composables/useApplicationConfirmation'
 import AppContextMenu from '@/components/AppContextMenu.vue'
 import VeyTable, { type VeyTableColumn } from '@/components/ui/VeyTable.vue'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
-import { useTaskCenterStore, isTaskActive, type CenterTask } from '@/stores/task-center'
+import {
+  useTaskCenterStore,
+  canCancelTask,
+  isTaskActive,
+  type CenterTask,
+} from '@/stores/task-center'
 import { useNodeStore } from '@/stores/node'
 import { formatBytes } from '@/utils/units'
 import { formatDateTime } from '@/utils/time'
@@ -14,6 +22,8 @@ import { formatDateTime } from '@/utils/time'
 const center = useTaskCenterStore()
 const nodes = useNodeStore()
 const { t } = useI18n()
+const { confirmationState, showConfirmation, handleConfirmationResponse } =
+  useApplicationConfirmation()
 const detailsId = ref<string>()
 const tabs = computed(() =>
   (['files', 'other'] as const).map((name) => {
@@ -48,17 +58,42 @@ function statusType(task: CenterTask) {
 }
 /** 下载只承诺服务端传输完成。 */
 function statusText(task: CenterTask) {
+  if (task.stage === 'committing') return t('taskCenter.stage.committing')
   return task.kind === 'download' && task.status === 'completed'
     ? t('taskCenter.transferCompleted')
     : t(`taskCenter.status.${task.status}`)
 }
-/** 清理提交阶段不再提供取消入口。 */
-function canCancel(task: CenterTask) {
-  return (
-    isTaskActive(task) &&
-    !['download', 'trafficAnalysis'].includes(task.kind) &&
-    !['cleaningUp', 'completed'].includes(task.stage || '')
+/** 多项操作在列表和确认框中明确标出完整范围。 */
+function taskTitle(task: CenterTask) {
+  return task.totalFiles > 1
+    ? t('taskCenter.batch', { name: task.name, count: task.totalFiles })
+    : task.name
+}
+/** 行操作同时标明节点和任务，避免同名文件混淆。 */
+function actionLabel(task: CenterTask, action: string) {
+  return [
+    action,
+    nodeLabel(task.nodeId),
+    t('taskCenter.kind.' + task.kind),
+    taskTitle(task),
+    task.path,
+  ].join(' · ')
+}
+/** 等待确认期间任务仍可能结束，提交时由仓库重新检查阶段。 */
+async function confirmCancel(task: CenterTask) {
+  const confirmed = await showConfirmation(
+    t('taskCenter.confirmCancel', {
+      node: nodeLabel(task.nodeId),
+      kind: t('taskCenter.kind.' + task.kind),
+      name: taskTitle(task),
+      path: task.path,
+    }),
+    t('taskCenter.cancelTitle'),
+    t('taskCenter.cancelTitle'),
+    t('taskCenter.keepRunning'),
+    'danger',
   )
+  if (confirmed) await center.cancel(task.id)
 }
 /** 详情和终态清理集中到行菜单，避免常驻多组按钮。 */
 function actions(task: CenterTask) {
@@ -121,6 +156,14 @@ function handleMenuKeydown(event: KeyboardEvent) {
         : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
   buttons[next]?.focus()
 }
+watch(
+  () => center.selectedTab,
+  () => {
+    closeMenu()
+    detailsId.value = undefined
+    if (confirmationState.value.visible) handleConfirmationResponse(false)
+  },
+)
 onMounted(() => window.addEventListener('resize', closeMenu))
 onUnmounted(() => window.removeEventListener('resize', closeMenu))
 
@@ -128,6 +171,7 @@ onUnmounted(() => window.removeEventListener('resize', closeMenu))
 function speedText(task: CenterTask) {
   if (
     !isTaskActive(task) ||
+    task.stage === 'committing' ||
     task.connectionError ||
     !['uploading', 'streaming', 'receiving'].includes(task.status)
   )
@@ -152,6 +196,17 @@ function speedText(task: CenterTask) {
         @click="center.clearFinished(center.selectedTab)"
         >{{ t('taskCenter.clear') }}</VeyButton
       >
+      <VeyButton
+        v-if="center.selectedTab === 'files'"
+        size="small"
+        type="secondary"
+        data-ui="task-center-refresh"
+        :disabled="center.discovering"
+        @click="center.discover()"
+        >{{
+          t(center.discoveryIncomplete ? 'fileBrowser.retry' : 'fileBrowser.refresh')
+        }}</VeyButton
+      >
       <span class="history-hint">{{ t('taskCenter.sessionHistory') }}</span>
     </div>
     <div
@@ -160,7 +215,22 @@ function speedText(task: CenterTask) {
       role="tabpanel"
       :aria-label="t(`taskCenter.${center.selectedTab}`)"
     >
-      <VeyTable :data="shown" :columns="columns" row-key="id" data-ui="task-center-table">
+      <div v-if="!shown.length" class="task-empty" data-ui="task-center-empty">
+        <VeyEmpty
+          :description="
+            t(
+              center.selectedTab === 'other'
+                ? 'taskCenter.emptyOther'
+                : center.discovering
+                  ? 'fileBrowser.loading'
+                  : center.discoveryIncomplete
+                    ? 'taskCenter.incomplete'
+                    : 'taskCenter.emptyFiles',
+            )
+          "
+        />
+      </div>
+      <VeyTable v-else :data="shown" :columns="columns" row-key="id" data-ui="task-center-table">
         <template #name="{ row }">
           <div
             class="task-name-cell"
@@ -184,8 +254,8 @@ function speedText(task: CenterTask) {
               :size="18"
             />
             <div class="task-name-content">
-              <div class="task-title" :title="row.name">{{ row.name }}</div>
-              <div class="task-secondary">
+              <div class="task-title" :title="taskTitle(row)">{{ taskTitle(row) }}</div>
+              <div class="task-secondary" :title="nodeLabel(row.nodeId) + ' · ' + row.path">
                 {{ `${t('taskCenter.kind.' + row.kind)} · ${nodeLabel(row.nodeId)} · ${row.path}` }}
               </div>
             </div>
@@ -220,49 +290,39 @@ function speedText(task: CenterTask) {
             <span v-if="speedText(row)" class="task-secondary" data-slot="transfer-speed">{{
               speedText(row)
             }}</span>
-            <span v-if="row.connectionError" class="task-warning">{{
-              t('taskCenter.connectionError')
-            }}</span>
-            <span
-              v-else-if="row.error || row.actionError"
-              class="task-error task-error-summary"
-              :title="row.error || row.actionError"
-              >{{ row.error || row.actionError }}</span
-            >
           </div>
         </template>
         <template #actions="{ row }">
           <div class="task-actions">
-            <VeyButton
-              v-if="canCancel(row)"
-              size="small"
-              type="secondary"
-              :disabled="row.status === 'cancelling'"
-              :aria-label="t('taskCenter.cancel')"
-              class="task-icon-button"
-              data-ui="task-center-cancel"
-              @click="center.cancel(row.id)"
-              ><VeyIcon name="x" :size="14"
-            /></VeyButton>
-            <VeyButton
-              size="small"
-              type="secondary"
-              :aria-label="t('taskCenter.columns.actions')"
-              aria-haspopup="menu"
-              :aria-expanded="menu?.task.id === row.id"
-              class="task-icon-button"
-              data-ui="task-center-menu"
-              @click="openMenu(row, $event)"
-              ><VeyIcon name="more-horizontal" :size="16"
-            /></VeyButton>
+            <VeyTooltip
+              v-if="canCancelTask(row)"
+              position="left"
+              :text="actionLabel(row, t('taskCenter.cancelTitle'))"
+            >
+              <VeyButton
+                size="small"
+                type="secondary"
+                :disabled="row.status === 'cancelling'"
+                :aria-label="actionLabel(row, t('taskCenter.cancelTitle'))"
+                class="task-icon-button"
+                data-ui="task-center-cancel"
+                @click="confirmCancel(row)"
+                ><VeyIcon name="x" :size="14" /></VeyButton
+            ></VeyTooltip>
+            <VeyTooltip position="left" :text="actionLabel(row, t('taskCenter.columns.actions'))">
+              <VeyButton
+                size="small"
+                type="secondary"
+                :aria-label="actionLabel(row, t('taskCenter.columns.actions'))"
+                aria-haspopup="menu"
+                :aria-expanded="menu?.task.id === row.id"
+                class="task-icon-button"
+                data-ui="task-center-menu"
+                @click="openMenu(row, $event)"
+                ><VeyIcon name="more-horizontal" :size="16" /></VeyButton
+            ></VeyTooltip>
           </div>
         </template>
-        <template #empty
-          ><VeyEmpty
-            :description="
-              t(center.selectedTab === 'files' ? 'taskCenter.emptyFiles' : 'taskCenter.emptyOther')
-            "
-        /></template>
       </VeyTable>
     </div>
     <AppContextMenu :visible="!!menu" :x="menu?.x || 0" :y="menu?.y || 0" @close="closeMenu">
@@ -279,41 +339,62 @@ function speedText(task: CenterTask) {
         </button>
       </div>
     </AppContextMenu>
-    <div v-if="details" class="task-details" data-ui="task-center-details">
-      <div class="task-details-heading">
-        <strong>{{ details.name }}</strong
-        ><VeyButton
-          size="small"
-          type="secondary"
-          :aria-label="t('common.close')"
-          @click="detailsId = undefined"
-          ><VeyIcon name="x" :size="14"
-        /></VeyButton>
+    <ApplicationConfirmationDialog
+      v-bind="confirmationState"
+      @confirm="handleConfirmationResponse(true)"
+      @cancel="handleConfirmationResponse(false)"
+    />
+    <ApplicationDialog
+      :visible="!!details"
+      :title="t('taskCenter.details')"
+      width="600px"
+      data-ui="task-center-details"
+      @close="detailsId = undefined"
+    >
+      <div v-if="details" class="task-details">
+        <strong
+          >{{ t('taskCenter.kind.' + details.kind) }} · {{ taskTitle(details) }} ·
+          {{ statusText(details) }}</strong
+        >
+        <span>{{ nodeLabel(details.nodeId) }} · {{ details.path }}</span>
+        <span>{{
+          t('taskCenter.fileCounts', {
+            completed: details.completedFiles,
+            failed: details.failedFiles,
+            total: details.totalFiles,
+          })
+        }}</span>
+        <span v-if="details.currentFile">{{ details.currentFile }}</span>
+        <span v-if="details.stage">{{ t(`taskCenter.stage.${details.stage}`) }}</span>
+        <span>{{ t('taskCenter.createdAt') }}: {{ formatDateTime(details.createdAt) }}</span>
+        <span v-if="details.finishedAt"
+          >{{ t('taskCenter.finishedAt') }}: {{ formatDateTime(details.finishedAt) }}</span
+        >
+        <span>{{ t('taskCenter.taskId') }}: {{ details.serverId || details.id }}</span>
+        <span v-if="details.cleanupWarning" class="task-warning">{{ details.cleanupWarning }}</span>
+        <span v-if="details.error" class="task-error">{{ details.error }}</span>
+        <template v-if="details.operationItems?.length">
+          <div
+            v-for="(item, index) in details.operationItems"
+            :key="index"
+            data-ui="task-center-item"
+            class="task-item"
+          >
+            <strong>{{ index + 1 }} · {{ t('taskCenter.status.' + item.status) }}</strong>
+            <span>{{ t('taskCenter.source') }} · {{ item.path }}</span>
+            <span v-if="item.targetPath">{{ t('taskCenter.target') }} · {{ item.targetPath }}</span>
+            <span v-if="item.errorSummary || item.errorCode" class="task-error">{{
+              item.errorSummary || item.errorCode
+            }}</span>
+          </div>
+        </template>
+        <template v-else>
+          <span v-for="(failure, index) in details.failures" :key="index" class="task-error"
+            >{{ failure.path }}: {{ failure.message }}</span
+          >
+        </template>
       </div>
-      <span>{{ nodeLabel(details.nodeId) }} · {{ details.path }}</span>
-      <span>{{
-        t('taskCenter.fileCounts', {
-          completed: details.completedFiles,
-          failed: details.failedFiles,
-          total: details.totalFiles,
-        })
-      }}</span>
-      <span v-if="details.currentFile">{{ details.currentFile }}</span>
-      <span v-if="details.stage">{{ t(`taskCenter.stage.${details.stage}`) }}</span>
-      <span>{{ t('taskCenter.createdAt') }}: {{ formatDateTime(details.createdAt) }}</span>
-      <span v-if="details.finishedAt"
-        >{{ t('taskCenter.finishedAt') }}: {{ formatDateTime(details.finishedAt) }}</span
-      >
-      <span>{{ t('taskCenter.taskId') }}: {{ details.serverId || details.id }}</span>
-      <span v-if="details.connectionError" class="task-warning">{{ details.connectionError }}</span>
-      <span v-if="details.cleanupWarning" class="task-warning">{{ details.cleanupWarning }}</span>
-      <span v-if="details.error || details.actionError" class="task-error">{{
-        details.error || details.actionError
-      }}</span>
-      <span v-for="(failure, index) in details.failures" :key="index" class="task-error"
-        >{{ failure.path }}: {{ failure.message }}</span
-      >
-    </div>
+    </ApplicationDialog>
   </div>
 </template>
 
@@ -367,8 +448,7 @@ function speedText(task: CenterTask) {
   flex: 1;
 }
 .task-title,
-.task-secondary,
-.task-error-summary {
+.task-secondary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -451,25 +531,22 @@ function speedText(task: CenterTask) {
 .task-actions {
   justify-content: flex-end;
 }
-.task-details {
-  flex-shrink: 0;
-  max-height: 40%;
-  overflow: auto;
+.task-empty {
+  height: 100%;
   display: grid;
+  place-items: center;
+}
+.task-details,
+.task-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--vdl-space-2);
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border-top: 1px solid var(--vdl-border-subtle);
-  font-size: var(--vdl-font-caption);
+  font-size: var(--vdl-font-body-sm);
   overflow-wrap: anywhere;
 }
-.task-details-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--vdl-space-3);
-}
-.task-details-heading strong {
-  min-width: 0;
+.task-item {
+  padding-top: var(--vdl-space-3);
+  border-top: 1px solid var(--vdl-border-subtle);
 }
 .task-warning {
   color: var(--vdl-warning);
@@ -479,7 +556,10 @@ function speedText(task: CenterTask) {
   color: var(--vdl-danger);
   font-size: var(--vdl-font-caption);
 }
-@media (max-width: 700px) {
+.task-center-view {
+  container-type: inline-size;
+}
+@container (max-width: 700px) {
   .history-hint {
     display: none;
   }

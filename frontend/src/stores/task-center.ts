@@ -37,7 +37,6 @@ export interface CenterTask {
   failures: Array<{ path: string; message: string }>
   error?: string
   connectionError?: string
-  actionError?: string
   cleanupWarning?: string
   createdAt: string
   finishedAt?: string
@@ -50,6 +49,14 @@ export interface CenterTask {
 const terminal = new Set(['completed', 'succeeded', 'partial', 'failed', 'cancelled', 'expired'])
 /** 判断任务是否仍占用执行或等待队列。 */
 export const isTaskActive = (task: CenterTask) => !terminal.has(task.status)
+/** 仅允许在文件尚可回滚时发起取消。 */
+export function canCancelTask(task: CenterTask) {
+  return (
+    isTaskActive(task) &&
+    !['download', 'trafficAnalysis'].includes(task.kind) &&
+    !['cleaningUp', 'completed', 'committing'].includes(task.stage || '')
+  )
+}
 /** 获取绝对路径的父目录。 */
 const parentPath = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
 
@@ -76,16 +83,15 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   const runningNodes = new Set<string>()
   const listeners = new Set<(nodeId: string, directories: string[]) => void>()
   const operationListeners = new Set<(task: CenterTask) => void>()
-  const polls = new Map<
-    string,
-    { timer?: ReturnType<typeof setTimeout>; inFlight: boolean; delay: number }
-  >()
+  const polls = new Map<string, { timer?: ReturnType<typeof setTimeout>; refresh: () => void }>()
   const speedSamples = new Map<string, { bytes: number; time: number }>()
   let speedTimer: ReturnType<typeof setInterval> | undefined
   let discoveryTimer: ReturnType<typeof setInterval> | undefined
   let stopNodeWatch: (() => void) | undefined
   let session = 0
-  let discovering = false
+  const discovering = ref(false)
+  const discoveryFailures = ref(new Set<string>())
+  let rediscover = false
 
   /** 打开指定分类，未指定时保持会话内选择。 */
   function open(tab?: TaskCategory) {
@@ -101,6 +107,7 @@ export const useTaskCenterStore = defineStore('task-center', () => {
         !['upload', 'download'].includes(task.kind) ||
         !isTaskActive(task) ||
         !['uploading', 'streaming', 'receiving'].includes(task.status) ||
+        task.stage === 'committing' ||
         task.connectionError
       ) {
         task.bytesPerSecond = undefined
@@ -143,7 +150,11 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   /** 发布终态变更并限制会话历史数量。 */
   function finish(task: CenterTask) {
     if (task.finishedAt) return
-    if (task.operationItems) for (const listener of operationListeners) listener(task)
+    if (task.kind === 'upload') {
+      for (const item of task.operationItems || []) {
+        if (item.status === 'pending' || item.status === 'running') item.status = 'cancelled'
+      }
+    } else if (task.operationItems) for (const listener of operationListeners) listener(task)
     task.finishedAt = new Date().toISOString()
     task.bytesPerSecond = undefined
     speedSamples.delete(task.id)
@@ -230,6 +241,11 @@ export const useTaskCenterStore = defineStore('task-center', () => {
         }),
       ]),
     ]
+    task.operationItems = selection.files.map(({ relativePath }) => ({
+      path: relativePath,
+      targetPath: directory.replace(/\/+$/, '') + '/' + relativePath,
+      status: 'pending',
+    }))
     task.totalFiles = selection.files.length
     task.totalBytes = selection.files.reduce((sum, source) => sum + source.file.size, 0)
     tasks.value.push(task)
@@ -245,7 +261,10 @@ export const useTaskCenterStore = defineStore('task-center', () => {
             runner.uploadTask,
             (state: FileUploadTaskState) => {
               if (generation !== session) return
+              if (state.connectionError && !record.connectionError)
+                useToastStore().error(state.connectionError)
               Object.assign(record, {
+                stage: state.committing ? 'committing' : undefined,
                 status: state.status,
                 progress: state.status === 'preparing' ? undefined : state.progressPercent,
                 totalBytes: state.totalBytes,
@@ -263,7 +282,10 @@ export const useTaskCenterStore = defineStore('task-center', () => {
           ),
         )
         try {
-          await runner.startUpload(directory, selection)
+          await runner.startUpload(directory, selection, (index, status, errorSummary) => {
+            const item = record.operationItems?.[index]
+            if (item) Object.assign(item, { status, errorSummary })
+          })
         } finally {
           scope.stop()
           if (generation === session) finish(record)
@@ -379,6 +401,9 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   function applyDownload(task: CenterTask, source: FileTransfer) {
     Object.assign(task, {
       status: source.status,
+      totalFiles: 1,
+      completedFiles: source.status === 'completed' ? 1 : 0,
+      failedFiles: ['failed', 'expired'].includes(source.status) ? 1 : 0,
       totalBytes: source.sizeBytes,
       transferredBytes: source.transferredBytes,
       progress:
@@ -398,6 +423,14 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     const state = {
       timer: undefined as ReturnType<typeof setTimeout> | undefined,
       inFlight: false,
+      refreshPending: false,
+      refresh() {
+        if (state.inFlight) state.refreshPending = true
+        else {
+          clearTimeout(state.timer)
+          void tick()
+        }
+      },
       delay: 1000,
     }
     polls.set(task.id, state)
@@ -416,7 +449,9 @@ export const useTaskCenterStore = defineStore('task-center', () => {
           const response = await client.taskDetail(task.serverId!)
           if (generation !== session || !isTaskActive(task)) return
           if (!response.success || !response.data) throw new Error(response.message)
-          applyOperation(task, response.data)
+          // 迟到的执行中快照不能覆盖取消意图，终态仍以服务端为准。
+          if (task.status !== 'cancelling' || !['queued', 'running'].includes(response.data.status))
+            applyOperation(task, response.data)
         }
         state.delay = 1000
         if (!isTaskActive(task)) {
@@ -426,13 +461,17 @@ export const useTaskCenterStore = defineStore('task-center', () => {
         }
       } catch (error) {
         if (generation !== session || !isTaskActive(task)) return
-        task.connectionError = error instanceof Error ? error.message : String(error)
+        const message = error instanceof Error ? error.message : String(error)
+        if (!task.connectionError)
+          useToastStore().error(task.name + ' · ' + i18n.global.t('taskCenter.connectionError'))
+        task.connectionError = message || i18n.global.t('taskCenter.connectionError')
         state.delay = Math.min(15000, state.delay * 2)
       } finally {
         state.inFlight = false
       }
       if (generation === session && polls.has(task.id))
-        state.timer = setTimeout(() => void tick(), state.delay)
+        state.timer = setTimeout(() => void tick(), state.refreshPending ? 0 : state.delay)
+      state.refreshPending = false
     }
     state.timer = setTimeout(() => void tick(), 1000)
   }
@@ -485,14 +524,7 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   /** 取消操作必须由服务端确认；冲突时继续跟踪真实状态。 */
   async function cancel(id: string) {
     const task = tasks.value.find((task) => task.id === id)
-    if (
-      !task ||
-      !isTaskActive(task) ||
-      task.status === 'cancelling' ||
-      ['download', 'trafficAnalysis'].includes(task.kind) ||
-      ['cleaningUp', 'completed'].includes(task.stage || '')
-    )
-      return
+    if (!task || !canCancelTask(task) || task.status === 'cancelling') return
     if (task.execution === 'browser') {
       if (task.status === 'queued') {
         task.status = 'cancelled'
@@ -504,15 +536,10 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     const generation = session
     const previousStatus = task.status
     task.status = 'cancelling'
-    task.actionError = undefined
     try {
       const response = await fsApi.forNode(task.nodeId).cancelTask(task.serverId!)
       if (generation !== session || !isTaskActive(task)) return
-      if (!response.success || !response.data) {
-        task.status = previousStatus
-        task.actionError = response.message || i18n.global.t('taskCenter.cancelFailed')
-        return
-      }
+      if (!response.success || !response.data) throw new Error(response.message)
       applyOperation(task, response.data)
       if (!isTaskActive(task)) {
         const poll = polls.get(task.id)
@@ -522,25 +549,48 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       }
     } catch (error) {
       if (generation !== session || !isTaskActive(task)) return
-      task.status = previousStatus
-      task.connectionError = error instanceof Error ? error.message : String(error)
+      if (task.stage !== 'rollingBack') task.status = previousStatus
+      useToastStore().error(
+        task.name +
+          ' · ' +
+          ((error instanceof Error && error.message) || i18n.global.t('taskCenter.cancelFailed')),
+      )
+      polls.get(id)?.refresh()
     }
   }
 
   /** 在最多四个节点上并行发现活动任务，不恢复浏览器上传。 */
   async function discover() {
-    if (discovering) return
-    discovering = true
+    if (discovering.value) {
+      rediscover = true
+      return
+    }
+    discovering.value = true
     const generation = session
     const nodes = useNodeStore()
       .nodes.filter((node) => node.status === 'online')
       .map((node) => node.id)
+    for (const id of discoveryFailures.value)
+      if (!nodes.includes(id)) discoveryFailures.value.delete(id)
     const worker = async () => {
       while (nodes.length && generation === session) {
         const nodeId = nodes.shift()!
         const client = fsApi.forNode(nodeId)
         const results = await Promise.allSettled([client.activeTasks(), client.activeTransfers()])
         if (generation !== session) return
+        if (
+          results.some(
+            (result) => result.status === 'rejected' || !result.value.success || !result.value.data,
+          )
+        ) {
+          if (!discoveryFailures.value.has(nodeId))
+            useToastStore().error(
+              i18n.global.t('taskCenter.discoveryFailed', {
+                node: useNodeStore().nodes.find((n) => n.id === nodeId)?.name || nodeId,
+              }),
+            )
+          discoveryFailures.value.add(nodeId)
+        } else discoveryFailures.value.delete(nodeId)
         const [operations, transfers] = results
         if (operations?.status === 'fulfilled' && operations.value.success)
           for (const task of operations.value.data || []) registerOperation(nodeId, task)
@@ -552,7 +602,13 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     try {
       await Promise.all(Array.from({ length: Math.min(nodes.length, 4) }, worker))
     } finally {
-      if (generation === session) discovering = false
+      if (generation === session) {
+        discovering.value = false
+        if (rediscover) {
+          rediscover = false
+          void discover()
+        }
+      }
     }
   }
 
@@ -593,7 +649,9 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     for (const job of uploads.values()) job.dispose()
     uploads.clear()
     runningNodes.clear()
-    discovering = false
+    discovering.value = false
+    rediscover = false
+    discoveryFailures.value.clear()
     tasks.value = []
     selectedTab.value = 'files'
     listeners.clear()
@@ -618,6 +676,9 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     isCurrentSession,
     registerDownload,
     cancel,
+    discover,
+    discovering,
+    discoveryIncomplete: computed(() => discoveryFailures.value.size > 0),
     start,
     reset,
   }
