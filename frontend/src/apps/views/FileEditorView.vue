@@ -3,7 +3,7 @@
  * @file FileEditorView.vue
  * @description 固定节点上的可靠多标签文件编辑器。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { storeToRefs } from 'pinia'
 import EditorMenuBar from '@/apps/views/file-editor/EditorMenuBar.vue'
@@ -39,6 +39,8 @@ const tabs = ref<EditorTab[]>([])
 useFileEditorSession().register(targetNodeId.value, (path) =>
   tabs.value.some((tab) => tab.path === path && tab.loadState !== 'initialError'),
 )
+const workspace = ref<HTMLElement>()
+const tablist = ref<HTMLElement>()
 const activePath = ref('')
 const editorRef = ref<{ disposeDocument: (documentKey: string) => void } | null>(null)
 
@@ -75,6 +77,30 @@ const isLoadBusy = (tab: EditorTab) =>
 
 const isSaveBusy = (tab: EditorTab) => tab.saveState === 'saving' || tab.saveState === 'reconciling'
 
+const saving = computed(() => tabs.value.some(isSaveBusy))
+
+/** 仅滚动标签栏，不触碰编辑区的选区、滚动位置或键盘焦点。 */
+function revealActiveTab() {
+  const list = tablist.value
+  const tab = list?.querySelector<HTMLElement>('.editor-tab.is-active')
+  if (!list || !tab) return
+  const bounds = list.getBoundingClientRect()
+  const item = tab.getBoundingClientRect()
+  if (item.left < bounds.left) list.scrollLeft += item.left - bounds.left
+  else if (item.right > bounds.right) list.scrollLeft += item.right - bounds.right
+}
+
+watch([activePath, () => tabs.value.length], revealActiveTab, { flush: 'post' })
+watch(tablist, (list, _, onCleanup) => {
+  if (!list) return
+  const observer = new ResizeObserver(revealActiveTab)
+  observer.observe(list)
+  onCleanup(() => observer.disconnect())
+})
+onBeforeUnmount(() => {
+  for (const tab of tabs.value) tab.loadSequence++
+})
+
 const statusType = (tab: EditorTab) => {
   if (
     tab.saveState === 'conflict' ||
@@ -86,7 +112,8 @@ const statusType = (tab: EditorTab) => {
   if (tab.isDirty || tab.loadState === 'stale' || tab.durability === 'uncertain') {
     return 'warning' as const
   }
-  if (isLoadBusy(tab) || isSaveBusy(tab)) return 'info' as const
+  if (isLoadBusy(tab) || isSaveBusy(tab) || tab.capabilities?.canWrite === false)
+    return 'info' as const
   return 'success' as const
 }
 
@@ -100,6 +127,7 @@ const statusLabel = (tab: EditorTab) => {
   if (tab.loadState === 'initialError') return t('app.fileEditor.loadFailedShort')
   if (tab.loadState === 'stale') return t('app.fileEditor.stale')
   if (tab.durability === 'uncertain') return t('app.fileEditor.durabilityWarning')
+  if (tab.capabilities?.canWrite === false) return t('app.fileEditor.readOnly')
   return tab.isDirty ? t('app.fileEditor.unsaved') : t('app.fileEditor.saved')
 }
 
@@ -110,6 +138,8 @@ const openTab = async (path: string, document?: FileDocument) => {
   if (existingTab) {
     if (document && existingTab.loadState === 'initialError') applyDocument(existingTab, document)
     activePath.value = path
+    await nextTick()
+    revealActiveTab()
     return
   }
 
@@ -138,9 +168,10 @@ const openTab = async (path: string, document?: FileDocument) => {
   }
 }
 
+/** 保存和读回核对期间禁止关闭，防止丢失提交结果。 */
 const closeTab = (path: string) => {
   const tab = tabs.value.find((t) => t.path === path)
-  if (!tab) return
+  if (!tab || isSaveBusy(tab)) return
 
   if (tab.isDirty) {
     pendingPath.value = path
@@ -149,14 +180,16 @@ const closeTab = (path: string) => {
     return
   }
 
-  performClose(path)
+  void performClose(path)
 }
 
-const performClose = (path: string) => {
+/** 关闭后把焦点交给活动标签，最后一个标签关闭后返回文件菜单。 */
+const performClose = async (path: string) => {
   const index = tabs.value.findIndex((t) => t.path === path)
-  if (index === -1) return
-
-  editorRef.value?.disposeDocument(tabs.value[index].documentKey)
+  const tab = tabs.value[index]
+  if (!tab || isSaveBusy(tab)) return
+  tab.loadSequence++
+  editorRef.value?.disposeDocument(tab.documentKey)
   tabs.value.splice(index, 1)
 
   if (activePath.value === path) {
@@ -166,6 +199,11 @@ const performClose = (path: string) => {
       activePath.value = ''
     }
   }
+  await nextTick()
+  const target = activePath.value
+    ? '[role="tab"][aria-selected="true"]'
+    : '[data-ui="editor-file-menu-trigger"]'
+  workspace.value?.querySelector<HTMLButtonElement>(target)?.focus()
 }
 
 const handleConfirm = async () => {
@@ -175,7 +213,7 @@ const handleConfirm = async () => {
   pendingPath.value = ''
   if (!path) return
   if (kind === 'close') {
-    performClose(path)
+    await performClose(path)
     return
   }
   const tab = tabs.value.find((item) => item.path === path)
@@ -258,15 +296,17 @@ watch(
 )
 
 watch(
-  dirtyTabs,
-  (items) => {
+  [dirtyTabs, saving],
+  ([items, busy]) => {
     if (!props.windowId) return
     windowStore.updateWindowRuntimeState(props.windowId, {
       dirty: items.length > 0,
+      busy,
       allowsNodeSwitch: false,
-      blockLevel: items.length > 0 ? 'dirty' : 'open',
-      blockReason:
-        items.length > 0
+      blockLevel: busy ? 'busy' : items.length > 0 ? 'dirty' : 'open',
+      blockReason: busy
+        ? t('app.fileEditor.guardSaving')
+        : items.length > 0
           ? t('app.fileEditor.guardDirty', { count: items.length })
           : t('app.fileEditor.guardOpen'),
     })
@@ -277,6 +317,7 @@ watch(
 
 <template>
   <div
+    ref="workspace"
     class="file-editor-app"
     data-page="file-editor"
     data-veydeck-app="file-editor"
@@ -314,6 +355,7 @@ watch(
     <!-- Tab 栏 -->
     <div
       v-if="tabs.length > 0"
+      ref="tablist"
       class="tabs-header"
       data-ui="editor-tabs"
       data-slot="tabs"
@@ -331,6 +373,7 @@ watch(
           type="button"
           class="tab-select"
           role="tab"
+          :aria-label="tab.path"
           :aria-selected="activePath === tab.path"
           :aria-controls="editorPanelId"
           :tabindex="activePath === tab.path ? 0 : -1"
@@ -338,19 +381,21 @@ watch(
           @keydown="handleTabKeydown($event, tab)"
         >
           <span class="tab-status" :class="{ 'is-dirty': tab.isDirty }" aria-hidden="true"></span>
-          <VeyTooltip
-            class="tab-name-tooltip"
-            :text="tab.path"
-            :disabled="activePath === tab.path"
-            position="bottom"
-          >
+          <VeyTooltip class="tab-name-tooltip" :text="tab.path" position="bottom">
             <span class="tab-name">{{ tab.name }}</span>
           </VeyTooltip>
         </button>
         <button
           type="button"
           class="tab-close"
-          :aria-label="t('app.fileEditor.closeTab', { name: tab.name })"
+          data-ui="editor-close-tab"
+          :disabled="isSaveBusy(tab)"
+          :title="
+            isSaveBusy(tab)
+              ? t('app.fileEditor.guardSaving')
+              : t('app.fileEditor.closeTab', { name: tab.path })
+          "
+          :aria-label="t('app.fileEditor.closeTab', { name: tab.path })"
           @click.stop="closeTab(tab.path)"
         >
           <VeyIcon name="error" :size="14" />
@@ -371,11 +416,16 @@ watch(
         <div v-if="activeTab.loadState === 'initialLoading'" class="state-overlay">
           {{ t('app.fileEditor.loading') }}
         </div>
-        <div v-else-if="activeTab.loadState === 'initialError'" class="state-overlay error">
-          {{ activeTab.loadError }}
+        <div v-else-if="activeTab.loadState === 'initialError'" class="state-overlay">
+          <VeyButton type="secondary" data-ui="editor-retry" @click="reloadTab()">{{
+            t('common.retry')
+          }}</VeyButton>
         </div>
+        <!-- 加载其它文件时保留 Monaco 实例和所有已打开文档的撤销历史。 -->
         <MonacoEditor
-          v-else
+          v-show="
+            activeTab.loadState !== 'initialLoading' && activeTab.loadState !== 'initialError'
+          "
           ref="editorRef"
           :model-value="activeTab.content"
           :document-key="activeTab.documentKey"
@@ -394,9 +444,10 @@ watch(
           @save="handleSaveByDocumentKey"
         />
       </template>
-      <div v-else class="empty-state">
+      <div v-else class="empty-state" data-ui="editor-empty">
         <VeyIcon name="file" :size="48" class="empty-icon" />
-        <p>{{ t('app.fileEditor.selectFile') }}</p>
+        <strong data-slot="title">{{ t('app.fileEditor.emptyTitle') }}</strong>
+        <p data-slot="description">{{ t('app.fileEditor.emptyDescription') }}</p>
       </div>
     </div>
 
@@ -428,7 +479,10 @@ watch(
       data-ui="editor-confirmation"
       @close="handleCancelConfirmation"
     >
-      <div class="confirmation-message" data-slot="message">{{ confirmationMessage }}</div>
+      <div class="confirmation-message" data-slot="message">
+        <div class="confirmation-path" data-slot="target-path" dir="ltr">{{ pendingPath }}</div>
+        {{ confirmationMessage }}
+      </div>
       <div class="confirmation-actions" data-slot="actions">
         <VeyButton @click="handleCancelConfirmation">{{ t('confirmation.cancel') }}</VeyButton>
         <VeyButton
@@ -480,7 +534,9 @@ watch(
   user-select: none;
   color: var(--vdl-text-secondary);
   font-size: var(--vdl-font-body-sm);
-  transition: all 0.2s ease;
+  transition:
+    background-color 0.2s,
+    color 0.2s;
 }
 
 .tab-select {
@@ -555,21 +611,18 @@ watch(
 }
 
 .editor-tab:hover .tab-close,
-.editor-tab.is-active .tab-close {
+.editor-tab.is-active .tab-close,
+.tab-close:focus-visible {
   opacity: 1;
 }
 
-.tab-close:hover {
-  background: var(--vdl-bg-input);
-  color: var(--vdl-text-primary);
-}
-
-.empty-tabs-placeholder {
-  display: flex;
-  align-items: center;
-  padding: 0 var(--vdl-space-4);
+.tab-close:disabled {
+  cursor: not-allowed;
   color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-body-sm);
+}
+.tab-close:enabled:is(:hover, :focus-visible) {
+  background: var(--vdl-danger-soft);
+  color: var(--vdl-danger);
 }
 
 .editor-status-bar {
@@ -620,26 +673,44 @@ watch(
   z-index: 10;
 }
 
-.state-overlay.error {
-  color: var(--vdl-danger);
-}
-
 .empty-state {
   height: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--vdl-space-4);
-  color: var(--vdl-text-muted);
+  gap: var(--vdl-space-2);
+  padding-inline: var(--vdl-space-4);
+  text-align: center;
+  color: var(--vdl-text-secondary);
+  font-size: var(--vdl-font-body-sm);
 }
 
 .empty-icon {
-  opacity: 0.5;
+  color: var(--vdl-text-muted);
+  margin-bottom: var(--vdl-space-1);
+}
+
+.empty-state strong {
+  color: var(--vdl-text-primary);
+  font-size: var(--vdl-font-body);
+  font-weight: 600;
+}
+
+.empty-state p {
+  margin: 0;
 }
 
 .confirmation-message {
   padding: var(--vdl-space-5) 0;
+}
+
+.confirmation-path {
+  margin-bottom: var(--vdl-space-3);
+  font-family: var(--vdl-font-mono);
+  overflow-wrap: anywhere;
+  max-height: 30dvh;
+  overflow-y: auto;
 }
 
 .confirmation-actions {

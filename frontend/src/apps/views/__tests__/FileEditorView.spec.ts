@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import FileEditorView from '../FileEditorView.vue'
 import zh from '@/locales/zh'
+import en from '@/locales/en'
 import type { EditorTab } from '@/composables/useFileEditor'
 import { useFileEditorSession, createDocumentHandoff } from '@/stores/file-editor-session'
 import { VeyTooltip } from '@/components/ui'
@@ -103,6 +104,34 @@ describe('FileEditorView', () => {
     editor.saveFileContent.mockResolvedValue(true)
   })
 
+  it.each(['zh', 'en'] as const)(
+    '单独启动和关闭最后一个标签时显示相同的打开指引（%s）',
+    async (locale) => {
+      const messages = { zh, en }
+      const wrapper = mount(FileEditorView, {
+        props: { payload: { nodeId: 'node-a' } },
+        global: { plugins: [createPinia(), createI18n({ legacy: false, locale, messages })] },
+      })
+      const empty = () => wrapper.get('[data-ui="editor-empty"]')
+      expect(empty().get('[data-slot="title"]').text()).toBe(
+        messages[locale].app.fileEditor.emptyTitle,
+      )
+      expect(empty().get('[data-slot="description"]').text()).toBe(
+        messages[locale].app.fileEditor.emptyDescription,
+      )
+      expect(empty().find('button').exists()).toBe(false)
+      expect(editor.loadFileContent).not.toHaveBeenCalled()
+      const initialText = empty().text()
+      await wrapper.setProps({ payload: { nodeId: 'node-a', path: '/tmp/file.txt' } })
+      await flushPromises()
+      expect(wrapper.find('[data-ui="editor-empty"]').exists()).toBe(false)
+      await wrapper.get('[data-ui="editor-close-tab"]').trigger('click')
+      await flushPromises()
+      expect(empty().text()).toBe(initialText)
+      wrapper.unmount()
+    },
+  )
+
   it('复用文件管理交接的文本，重复激活不覆盖未保存输入，卸载注销路径', async () => {
     const wrapper = mountView()
     await flushPromises()
@@ -170,7 +199,7 @@ describe('FileEditorView', () => {
     wrapper.unmount()
   })
 
-  it('仅为非激活标签提供组件库路径提示', async () => {
+  it('所有文件标签和关闭按钮均可核对完整路径', async () => {
     const wrapper = mountView()
     await flushPromises()
 
@@ -188,7 +217,71 @@ describe('FileEditorView', () => {
     expect(tooltips[0].props('text')).toBe('/tmp/file.txt')
     expect(tooltips[0].props('disabled')).toBe(false)
     expect(tooltips[1].props('text')).toBe('/tmp/other.txt')
-    expect(tooltips[1].props('disabled')).toBe(true)
+    expect(tooltips[1].props('disabled')).toBe(false)
+    const closes = wrapper.findAll('[data-ui="editor-close-tab"]')
+    expect(closes[1]!.attributes('title')).toBe('关闭 /tmp/other.txt')
+    await closes[1]!.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[role="tab"]').element)
+    await closes[0]!.trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-ui="editor-file-menu-trigger"]').element)
+    wrapper.unmount()
+  })
+
+  it('保存与结果核对期间锁定标签和窗口，恢复后允许关闭', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const { activeTab } = wrapper.vm as unknown as { activeTab: EditorTab }
+    const close = wrapper.get('[data-ui="editor-close-tab"]')
+    for (const state of ['saving', 'reconciling'] as const) {
+      activeTab.saveState = state
+      await wrapper.vm.$nextTick()
+      expect(close.attributes('disabled')).toBeDefined()
+      await close.trigger('click')
+      expect(wrapper.find('[role="tab"]').exists()).toBe(true)
+      expect(editor.updateWindowRuntimeState).toHaveBeenLastCalledWith(
+        'window-a',
+        expect.objectContaining({ busy: true, blockLevel: 'busy' }),
+      )
+    }
+    activeTab.saveState = 'idle'
+    await wrapper.vm.$nextTick()
+    expect(close.attributes('disabled')).toBeUndefined()
+    expect(editor.updateWindowRuntimeState).toHaveBeenLastCalledWith(
+      'window-a',
+      expect.objectContaining({ busy: false }),
+    )
+    wrapper.unmount()
+  })
+
+  it('首次失败提供重试，成功后明确标记只读文件', async () => {
+    editor.loadFileContent.mockImplementationOnce(async (tab: EditorTab) => {
+      tab.loadState = 'initialError'
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-ui="editor-retry"]').trigger('click')
+    await flushPromises()
+    const { activeTab } = wrapper.vm as unknown as { activeTab: EditorTab }
+    activeTab.capabilities = { ...writableCapabilities, canWrite: false }
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-slot="file-status"]').text()).toBe('只读')
+    expect(wrapper.find('[data-ui="editor-retry"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('关闭未保存的后台标签时显示该标签的路径', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    wrapper
+      .getComponent({ name: 'MonacoEditor' })
+      .vm.$emit('change', 'edited', 'node-a:/tmp/file.txt')
+    await wrapper.setProps({ payload: { nodeId: 'node-a', path: '/etc/file.txt' } })
+    await flushPromises()
+    await wrapper.findAll('[data-ui="editor-close-tab"]')[0]!.trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-slot="target-path"]')?.textContent).toBe('/tmp/file.txt')
     wrapper.unmount()
   })
 
@@ -222,6 +315,7 @@ describe('FileEditorView', () => {
     await wrapper.vm.$nextTick()
     expect(editor.loadFileContent).toHaveBeenCalledTimes(1)
     expect(document.body.textContent).toContain('重新加载将丢失当前未保存内容')
+    expect(document.querySelector('[data-slot="target-path"]')?.textContent).toBe('/tmp/file.txt')
 
     const confirmButton = document.querySelector<HTMLButtonElement>(
       '.confirmation-actions button:last-child',

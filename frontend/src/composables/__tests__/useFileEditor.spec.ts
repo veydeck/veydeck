@@ -90,6 +90,42 @@ describe('useFileEditor', () => {
     api.readFile.mockResolvedValue(response(document('initial')))
   })
 
+  it('确认重载后继续输入时不覆盖新文本或推进版本', async () => {
+    const wrapper = mountHarness()
+    const tab = wrapper.vm.editorTab
+    await wrapper.vm.loadFileContent(tab)
+    tab.content = 'confirmed discard'
+    tab.isDirty = true
+    const pending = deferred<ReturnType<typeof response<FileDocument>>>()
+    api.readFile.mockReturnValueOnce(pending.promise)
+    const loading = wrapper.vm.loadFileContent(tab, { discardLocalChanges: true })
+    tab.content = 'new input'
+    pending.resolve(response(document('remote', 'revision-2')))
+    expect(await loading).toBe(false)
+    expect(tab).toMatchObject({
+      content: 'new input',
+      originalContent: 'initial',
+      isDirty: true,
+      revision: 'revision-1',
+      loadState: 'stale',
+    })
+    expect(notifications.warning).toHaveBeenCalledWith(zh.app.fileEditor.reloadInterrupted)
+    wrapper.unmount()
+  })
+
+  it('首次读取失败提示路径与原因，重试后正常加载', async () => {
+    const wrapper = mountHarness()
+    const tab = wrapper.vm.editorTab
+    api.readFile.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.vm.loadFileContent(tab)
+    expect(tab.loadState).toBe('initialError')
+    expect(notifications.error).toHaveBeenCalledWith(expect.stringContaining(tab.path))
+    expect(notifications.error).toHaveBeenCalledWith(expect.stringContaining('offline'))
+    await wrapper.vm.loadFileContent(tab)
+    expect(tab.loadState).toBe('ready')
+    wrapper.unmount()
+  })
+
   it('刷新失败时保留已有内容并进入 stale', async () => {
     const wrapper = mountHarness()
     await wrapper.vm.loadFileContent(wrapper.vm.editorTab)

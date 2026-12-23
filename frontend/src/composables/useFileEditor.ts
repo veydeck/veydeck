@@ -34,7 +34,6 @@ export interface EditorTab {
   durability?: 'durable' | 'uncertain'
   loadSequence: number
   saveSequence: number
-  loadError?: string
   refreshWarning?: string
   saveError?: string
 }
@@ -61,7 +60,6 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
     tab.capabilities = document.capabilities
     tab.isDirty = tab.content !== baseline
     tab.loadState = 'ready'
-    tab.loadError = undefined
     tab.refreshWarning = undefined
   }
 
@@ -71,32 +69,27 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
     if (tab.isDirty && !options.discardLocalChanges) return false
 
     const wasLoaded = ['ready', 'refreshing', 'stale'].includes(tab.loadState)
+    const originalInput = tab.content
     const requestSequence = ++tab.loadSequence
     const requestNodeId = nodeId.value
     const requestPath = tab.path
+    const current = () =>
+      requestSequence === tab.loadSequence &&
+      requestNodeId === nodeId.value &&
+      requestPath === tab.path
     tab.loadState = wasLoaded ? 'refreshing' : 'initialLoading'
-    tab.loadError = undefined
     tab.refreshWarning = undefined
 
     try {
       const response = await fsApi.forNode(requestNodeId).readFile(requestPath)
-      if (
-        requestSequence !== tab.loadSequence ||
-        requestNodeId !== nodeId.value ||
-        requestPath !== tab.path
-      ) {
-        return false
-      }
-      if (!response.success || !response.data) {
-        const message = response.message || t('app.fileEditor.loadError')
-        if (wasLoaded) {
-          tab.loadState = 'stale'
-          tab.refreshWarning = message
-          toastStore.warning(t('app.fileEditor.refreshFailed', { message }))
-        } else {
-          tab.loadState = 'initialError'
-          tab.loadError = message
-        }
+      if (!current()) return false
+      if (!response.success || !response.data)
+        throw new Error(response.message || t('app.fileEditor.loadError'))
+      // 重载确认仅针对请求发出时的文本。后续输入不能被覆盖，也不能冒用新版本保存。
+      if (wasLoaded && tab.content !== originalInput) {
+        tab.loadState = 'stale'
+        tab.refreshWarning = t('app.fileEditor.reloadInterrupted')
+        toastStore.warning(tab.refreshWarning)
         return false
       }
       applyDocument(tab, response.data)
@@ -105,13 +98,7 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
       tab.durability = undefined
       return true
     } catch (error) {
-      if (
-        requestSequence !== tab.loadSequence ||
-        requestNodeId !== nodeId.value ||
-        requestPath !== tab.path
-      ) {
-        return false
-      }
+      if (!current()) return false
       const message = error instanceof Error ? error.message : t('app.fileEditor.loadError')
       if (wasLoaded) {
         tab.loadState = 'stale'
@@ -119,7 +106,7 @@ export function useFileEditor(nodeId: Readonly<Ref<string>>) {
         toastStore.warning(t('app.fileEditor.refreshFailed', { message }))
       } else {
         tab.loadState = 'initialError'
-        tab.loadError = message
+        toastStore.error(t('app.fileEditor.openFailed', { path: requestPath, message }))
       }
       return false
     }

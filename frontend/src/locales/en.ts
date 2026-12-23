@@ -1842,8 +1842,14 @@ const en = {
       uploadDirectoryFailed: 'Failed to create the upload directory',
     },
     fileEditor: {
+      readOnly: 'Read-only',
+      guardSaving: 'Wait for saving and verification to finish before closing.',
+      reloadInterrupted:
+        'The text changed while reloading. Your edits were kept. Check the version on disk again.',
+      openFailed: 'Could not open “{path}”: {message}',
       appName: 'File Editor',
-      selectFile: 'Please select a file',
+      emptyTitle: 'No files open',
+      emptyDescription: 'Open a file from File Manager or another app.',
       loadError: 'Failed to load file',
       refreshFailed: 'Refresh failed; the current content was kept: {message}',
       saveFailed: 'Save failed: {message}',

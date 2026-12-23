@@ -172,6 +172,7 @@ describe('MonacoEditor 多文档模型', () => {
     const secondModel = monacoMock.models[1]
     expect(monacoMock.models).toHaveLength(2)
     expect(monacoMock.setModel).toHaveBeenLastCalledWith(secondModel)
+    expect(firstModel?.getValue()).toBe('content-a')
 
     await wrapper.setProps({
       modelValue: 'content-a',
@@ -180,6 +181,7 @@ describe('MonacoEditor 多文档模型', () => {
     })
     expect(monacoMock.models).toHaveLength(2)
     expect(monacoMock.setModel).toHaveBeenLastCalledWith(firstModel)
+    expect(secondModel?.getValue()).toBe('content-b')
     expect(monacoMock.restoreViewState).toHaveBeenCalled()
     wrapper.unmount()
   })

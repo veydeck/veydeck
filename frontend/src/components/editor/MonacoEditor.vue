@@ -373,20 +373,24 @@ function createEditor() {
 
 // --- 响应式 prop 同步 ---
 
+/** 同一轮更新先定位文档，再同步正文，避免将新文本写入旧模型并清空其撤销栈。 */
 watch(
-  () => props.documentKey,
-  (documentKey) => switchDocument(documentKey),
-)
-
-/** 外部 modelValue 变更 → 同步到编辑器（避免自身触发的循环） */
-watch(
-  () => props.modelValue,
-  (newVal) => {
+  [() => props.documentKey, () => props.modelValue, resolvedLanguage],
+  ([key, value, language], [, , previousLanguage]) => {
     const editor = editorInstance.value
     if (!editor) return
-    if (editor.getValue() !== newVal) {
-      syncingModel = true
-      editor.setValue(newVal)
+    if (key && key !== activeDocumentKey) {
+      switchDocument(key)
+      return
+    }
+    const model = editor.getModel()
+    if (!model) return
+    if (language !== previousLanguage) monaco.editor.setModelLanguage(model, language)
+    if (model.getValue() === value) return
+    syncingModel = true
+    try {
+      model.setValue(value)
+    } finally {
       syncingModel = false
     }
   },
@@ -396,16 +400,6 @@ watch(
   [() => props.id, () => props.name, () => props.ariaLabel, () => props.ariaLabelledby],
   syncInteractiveAttributes,
 )
-
-/** 语言变更 → 更新 model language */
-watch(resolvedLanguage, (lang) => {
-  const editor = editorInstance.value
-  if (!editor) return
-  const model = editor.getModel()
-  if (model) {
-    monaco.editor.setModelLanguage(model, lang)
-  }
-})
 
 /** readOnly 变更 */
 watch(
