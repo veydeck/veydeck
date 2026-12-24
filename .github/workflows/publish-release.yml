@@ -1,21 +1,58 @@
 name: Publish Release
 
-run-name: "Veydeck ${{ inputs.version }}"
+run-name: "Publish Veydeck from ${{ github.ref_name }}"
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: Release version
-        required: true
-        default: 0.1.0-alpha.1
-        type: string
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version and source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 scripts/read-version.py < Cargo.toml)"
+          commit="$(git rev-parse HEAD)"
+          tag="refs/tags/$version"
+          if git show-ref --verify --quiet "$tag"; then
+            commit="$(git rev-parse "$tag^{commit}")"
+            if [[ "$(git show "$commit:Cargo.toml" | python3 scripts/read-version.py)" != "$version" ]]; then
+              echo "Cargo.toml does not match release tag $version"
+              exit 1
+            fi
+          else
+            git fetch origin main
+            if [[ "$commit" != "$(git rev-parse origin/main)" ]]; then
+              echo "New release tags must be created from the latest main commit"
+              exit 1
+            fi
+          fi
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release already exists: $version"
+            exit 1
+          fi
+          echo "Building Veydeck $version from $commit"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    name: Build ${{ needs.prepare.outputs.version }} (${{ matrix.arch }})
     strategy:
       matrix:
         include:
@@ -24,45 +61,11 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
-    outputs:
-      commit: ${{ steps.source.outputs.commit }}
-      exists: ${{ steps.source.outputs.exists }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
-
-      - name: Validate release input
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid SemVer version: $RELEASE_VERSION"
-            exit 1
-          fi
-
-      - name: Resolve release source
-        id: source
-        env:
-          RELEASE_TAG: ${{ inputs.version }}
-        shell: bash
-        run: |
-          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
-            git checkout --detach "refs/tags/$RELEASE_TAG"
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Reusing existing release tag: $RELEASE_TAG"
-          else
-            git fetch origin main
-            if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
-              echo "New release tags must be created from the latest main commit"
-              exit 1
-            fi
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -75,31 +78,6 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-
-      - name: Verify workspace version
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-
-          if [[ "$CARGO_VERSION" != "$RELEASE_VERSION" ]]; then
-            echo "Cargo.toml version is $CARGO_VERSION, expected $RELEASE_VERSION"
-            exit 1
-          fi
-
-      - name: Reject existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.version }}
-        shell: bash
-        run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release already exists: $RELEASE_TAG"
-            exit 1
-          fi
 
       - name: Setup Rust
         env:
@@ -128,7 +106,7 @@ jobs:
 
       - name: Verify signed native upgrade
         env:
-          VEYDECK_TEST_PACKAGE: ${{ github.workspace }}/target/veydeck-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
+          VEYDECK_TEST_PACKAGE: ${{ github.workspace }}/target/veydeck-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
         run: |
           export VEYDECK_DEV_HOME="$(mktemp -d)"
           cargo test -p veydeck --bin veydeck signed_native_release_round_trip -- --ignored
@@ -136,18 +114,21 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
-          path: target/veydeck-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz*
+          path: target/veydeck-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz*
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [prepare, build]
+    name: Publish ${{ needs.prepare.outputs.version }}
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.build.outputs.commit }}
+          ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
@@ -155,47 +136,40 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Verify release sets
-        env:
-          VERSION: ${{ inputs.version }}
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
           for arch in x86_64 aarch64; do
-            ./scripts/verify-release.sh "dist/veydeck-$VERSION-linux-$arch.tar.gz" "$VERSION" "$arch"
+            ./scripts/verify-release.sh "dist/veydeck-$RELEASE_VERSION-linux-$arch.tar.gz" "$RELEASE_VERSION" "$arch"
           done
 
       - name: Ensure release tag
-        if: needs.build.outputs.exists != 'true'
-        env:
-          RELEASE_TAG: ${{ inputs.version }}
         shell: bash
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
-            git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-            if [[ "$(git rev-list -n 1 "$RELEASE_TAG")" != "$(git rev-parse HEAD)" ]]; then
-              echo "Release tag already points to a different commit: $RELEASE_TAG"
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_VERSION" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$RELEASE_VERSION"
+            if [[ "$(git rev-parse "FETCH_HEAD^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+              echo "Release tag already points to a different commit: $RELEASE_VERSION"
               exit 1
             fi
             exit 0
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag --annotate "$RELEASE_TAG" --message "Release $RELEASE_TAG"
-          git push origin "refs/tags/$RELEASE_TAG"
+          git tag --annotate "$RELEASE_VERSION" --message "Release $RELEASE_VERSION"
+          git push origin "refs/tags/$RELEASE_VERSION"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
-          RELEASE_TAG: ${{ inputs.version }}
         shell: bash
         run: |
           RELEASE_FLAGS=()
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
+          if [[ "${RELEASE_VERSION%%+*}" == *-* ]]; then
             RELEASE_FLAGS+=(--prerelease)
           fi
 
-          gh release create "$RELEASE_TAG" dist/veydeck-"$RELEASE_VERSION"-linux-{x86_64,aarch64}.tar.gz{,.sha256,.sig} \
+          gh release create "$RELEASE_VERSION" dist/veydeck-"$RELEASE_VERSION"-linux-{x86_64,aarch64}.tar.gz{,.sha256,.sig} \
             --verify-tag \
             --title "Veydeck $RELEASE_VERSION" \
             --notes "Veydeck $RELEASE_VERSION" \

@@ -33,7 +33,7 @@ grep -Fxq "MINISIGN_SHA256=\"$(sha256sum tools/minisign | cut -d' ' -f1)\"" inst
 grep -Fxq "$(sha256sum tools/minisign)" install.sha256
 minisign -Vq -p "$work/key.pub" -m release.json -x release.json.sig
 channel=stable
-if [[ "$version" == *-* ]]; then channel=prerelease; fi
+if [[ "${version%%+*}" == *-* ]]; then channel=prerelease; fi
 jq -e --arg version "$version" --arg platform "linux-$arch" --arg channel "$channel" \
   --slurpfile contract "$root/release-compatibility.json" \
   '.version == $version and .targetTriple == $platform and .channel == $channel and

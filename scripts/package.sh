@@ -24,14 +24,7 @@ OUT_FILE="$ROOT_DIR/target/veydeck-bundle.tar.gz"
 [[ -x "$BIN_DIR/veydeck" ]] || fail "missing binary: $BIN_DIR/veydeck"
 [[ -x "$BIN_DIR/veydeck-agent" ]] || fail "missing binary: $BIN_DIR/veydeck-agent"
 
-VEYDECK_VERSION=""
-VEYDECK_TOML="$ROOT_DIR/Cargo.toml"
-if [[ -f "$VEYDECK_TOML" ]]; then
-  VEYDECK_VERSION="$(grep -E '^version[[:space:]]*=' "$VEYDECK_TOML" | head -n 1 | awk -F '\"' '{print $2}')"
-fi
-if [[ -z "$VEYDECK_VERSION" ]]; then
-  fail "failed to read veydeck version"
-fi
+VEYDECK_VERSION="$(python3 "$SCRIPT_DIR/read-version.py" < "$ROOT_DIR/Cargo.toml")"
 
 BUNDLE_DIR_NAME="veydeck-$VEYDECK_VERSION"
 [[ -x "$ROOT_DIR/deploy/install.sh" ]] || fail "missing deploy/install.sh"
@@ -149,7 +142,7 @@ rm -rf "$COMPONENT_DIR"
 
 # Auto derive release channel
 CHANNEL="stable"
-if [[ "$VEYDECK_VERSION" == *-* ]]; then
+if [[ "${VEYDECK_VERSION%%+*}" == *-* ]]; then
   CHANNEL="prerelease"
 fi
 RELEASE_CHANNEL="${VEYDECK_RELEASE_CHANNEL:-$CHANNEL}"
