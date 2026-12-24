@@ -483,3 +483,114 @@ async fn suite_recommendations_separate_fresh_installs_from_upgrades() {
     assert_eq!(list.catalog[0].version, "1.0.0");
     assert!(list.catalog[0].has_update);
 }
+
+/// 生成不同节点共享的官方目录，正式版同摘要命中已下载的本地包。
+fn official_index() -> Vec<online::Group> {
+    let versions = ["1.1.0", "1.2.0-rc.1"].map(|version| {
+        let (manifest, _) = fixture(version);
+        serde_json::json!({
+            "manifest": manifest, "tag": format!("versioned-suite-{version}"),
+            "asset": format!("versioned-suite-{version}.vsp"), "publishedAt":"",
+            "sha256":version,"sizeBytes":100
+        })
+    });
+    serde_json::from_value(serde_json::json!([{
+        "suiteId":"versioned-suite","icon":"icon","versions":versions
+    }]))
+    .unwrap()
+}
+
+/// 同一份在线索引与本地历史包合并后，各节点只看到自己的升级目标。
+#[tokio::test]
+async fn online_candidates_are_scoped_to_each_instance() {
+    let pool = setup_test_db().await;
+    sqlx::query("UPDATE system_config SET suite_test_channel=1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (version, node) in [
+        ("0.9.0", None),
+        ("1.0.0", Some("old")),
+        ("1.1.0-beta.1", None),
+        ("1.1.0", Some("stable")),
+        ("1.2.0-rc.1", Some("latest")),
+        ("1.0.0-alpha.1", Some("alpha")),
+    ] {
+        let (manifest, package) = fixture(version);
+        let id = import_package(&pool, &manifest, &package, version)
+            .await
+            .unwrap();
+        if let Some(node) = node {
+            let (mut instance, _) = installation(&id, version, node);
+            instance.status = "enabled".into();
+            insert_instance(&pool, &instance).await.unwrap();
+        }
+    }
+    for (node, expected) in [
+        ("fresh", vec!["1.2.0-rc.1", "1.1.0"]),
+        ("old", vec!["1.2.0-rc.1", "1.1.0"]),
+        ("stable", vec!["1.2.0-rc.1"]),
+        ("latest", vec![]),
+        ("alpha", vec![]),
+    ] {
+        let list = catalog_with_index(
+            &pool,
+            None,
+            Some(node),
+            false,
+            Some((official_index(), Some(1))),
+        )
+        .await
+        .unwrap();
+        let suite = &list.catalog[0];
+        assert_eq!(
+            suite
+                .versions
+                .iter()
+                .filter(|v| v.installable)
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{node}"
+        );
+        assert_eq!(suite.has_update, node != "fresh" && !expected.is_empty());
+        assert_eq!(suite.recommended_package_id.is_some(), !expected.is_empty());
+        if let Some(instance) = list.instances.first() {
+            assert!(
+                suite
+                    .versions
+                    .iter()
+                    .any(|v| v.package_id == instance.package_id)
+            );
+        }
+    }
+    let library = catalog_with_index(
+        &pool,
+        None,
+        Some("latest"),
+        true,
+        Some((official_index(), Some(1))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(library.catalog[0].versions.len(), 6);
+    let offline = catalog_with_index(&pool, None, Some("fresh"), false, None)
+        .await
+        .unwrap();
+    assert_eq!(offline.catalog[0].versions.len(), 6);
+    sqlx::query("UPDATE system_config SET suite_test_channel=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stable = catalog_with_index(
+        &pool,
+        None,
+        Some("old"),
+        false,
+        Some((official_index(), Some(1))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stable.catalog[0].version, "1.1.0");
+    assert_eq!(stable.catalog[0].versions.len(), 2);
+}

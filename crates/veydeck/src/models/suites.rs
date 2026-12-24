@@ -1,5 +1,7 @@
 //! Compose 套件中心模型：清单、目录、实例与应用入口。
 
+use crate::api::suites::online;
+use crate::services::release_channels::LatestChannels;
 use crate::state::DbPool;
 use crate::types::{ApiError, ApiResult, new_uuid_v7};
 use serde::{Deserialize, Serialize};
@@ -309,6 +311,22 @@ pub async fn list_catalog(
     node_id: Option<&str>,
     library: bool,
 ) -> sqlx::Result<SuiteListResponse> {
+    let index = if online::enabled(pool).await? {
+        Some(online::cached(pool).await?)
+    } else {
+        None
+    };
+    catalog_with_index(pool, locale, node_id, library, index).await
+}
+
+/// 先合并官方包与同版本本地包，再按目标节点筛选。纯本地套件及版本库保留多版本管理。
+async fn catalog_with_index(
+    pool: &DbPool,
+    locale: Option<&str>,
+    node_id: Option<&str>,
+    library: bool,
+    index: Option<(Vec<online::Group>, Option<i64>)>,
+) -> sqlx::Result<SuiteListResponse> {
     let test_channel = test_channel_enabled(pool).await?;
     let mut hidden_suite_ids = HashSet::new();
     let mut hidden_prereleases = 0;
@@ -328,13 +346,16 @@ pub async fn list_catalog(
     .bind(library)
     .fetch_all(pool)
     .await?;
-    let online_enabled = crate::api::suites::online::enabled(pool).await?;
+    let online_enabled = index.is_some();
+    let mut channels = HashMap::new();
     let mut refreshed_at = None;
     let mut conflicts = HashMap::new();
-    if online_enabled {
-        let (groups, at) = crate::api::suites::online::cached(pool).await?;
+    if let Some((groups, at)) = index {
         refreshed_at = at;
         for group in groups {
+            if !library {
+                channels.insert(group.suite_id, LatestChannels::default());
+            }
             for release in group.versions {
                 let meta = &release.manifest.metadata;
                 // 同版本不同摘要不得静默复用。保留本地记录用于查看占用和手动处理。
@@ -437,7 +458,22 @@ pub async fn list_catalog(
         let prerelease = version.as_ref().is_some_and(|v| !v.pre.is_empty());
         let visible = version.is_some() && (!prerelease || test_channel);
         let installed = instances.iter().find(|item| item.suite_id == row.suite_id);
-        if !visible && !library && !installed.is_some_and(|i| i.package_id == row.package_id) {
+        let bound = installed.is_some_and(|i| i.package_id == row.package_id);
+        let upgradeable = installed
+            .and_then(|i| semver::Version::parse(&i.version).ok())
+            .zip(version.as_ref())
+            .is_some_and(|(old, target)| veydeck_upgrade::suite::can_upgrade_suite(&old, target));
+        // 当前实例仅用于管理。旧缓存、低版本和仅限新装的目标不能成为额外升级选项。
+        let official = channels.get_mut(&row.suite_id);
+        let online_catalog = official.is_some();
+        if let Some(channel) = official
+            && !bound
+            && (!version.as_ref().is_some_and(|v| channel.take(v))
+                || (installed.is_some() && !upgradeable))
+        {
+            continue;
+        }
+        if !visible && !library && !bound {
             if prerelease {
                 hidden_prereleases += 1;
                 hidden_suite_ids.insert(row.suite_id);
@@ -448,6 +484,7 @@ pub async fn list_catalog(
             .map_err(|err| sqlx::Error::Decode(Box::new(err)))?;
         let conflicting_checksum = conflicts.remove(&row.package_id);
         let installable = visible
+            && !(online_catalog && bound)
             && conflicting_checksum.is_none()
             && row.status == "available"
             && contracts.contains(&manifest.compatibility.platform_contract_version)
@@ -461,14 +498,7 @@ pub async fn list_catalog(
         let package = SuitePackageItem {
             conflicting_checksum,
             online: package_id.starts_with("online:"),
-            upgradeable: installable
-                && installed
-                    .and_then(|i| semver::Version::parse(&i.version).ok())
-                    .is_some_and(|old| {
-                        version
-                            .as_ref()
-                            .is_some_and(|v| veydeck_upgrade::suite::can_upgrade_suite(&old, v))
-                    }),
+            upgradeable: installable && upgradeable,
             package_id: package_id.clone(),
             prerelease,
             installable,

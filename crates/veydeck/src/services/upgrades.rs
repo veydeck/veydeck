@@ -15,6 +15,7 @@ use crate::models::upgrades::{
     list_schedulable_targets, list_targets_by_plan, mark_target_failed, update_plan_status,
     update_target_status, update_targets_status, upsert_release,
 };
+use crate::services::release_channels::LatestChannels;
 use crate::state::DbPool;
 use crate::types::{ApiError, ApiResult, new_uuid_v7};
 use axum::extract::Multipart;
@@ -233,7 +234,15 @@ pub async fn list_synced_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
-    let releases = candidates.into_iter().map(|(_, view)| view).collect();
+    // 手动上传和供节点同步的同版包不占在线升级名额。
+    let mut channels = LatestChannels::default();
+    let releases = candidates
+        .into_iter()
+        .filter(|(version, view)| {
+            view.node_sync_eligible || view.release.source != "github" || channels.take(version)
+        })
+        .map(|(_, view)| view)
+        .collect();
     Ok(ReleaseCatalog {
         include_prerelease,
         releases,
@@ -381,28 +390,38 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
         ));
     }
 
-    let url = format!("https://api.github.com/repos/{repository}/releases?per_page=100");
-    let mut request = reqwest::Client::new()
-        .get(url)
-        .timeout(Duration::from_secs(30))
-        .header(reqwest::header::USER_AGENT, "veydeck-upgrade-manager");
-    if let Some(token) = config
-        .github_token
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        request = request.bearer_auth(token);
+    // 发布时间与 SemVer 优先级无关，同版节点包也可能在后续页。整批读完再入库。
+    let client = reqwest::Client::new();
+    let mut releases = Vec::new();
+    for page in 1_u32.. {
+        let url =
+            format!("https://api.github.com/repos/{repository}/releases?per_page=100&page={page}");
+        let mut request = client
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .header(reqwest::header::USER_AGENT, "veydeck-upgrade-manager");
+        if let Some(token) = config
+            .github_token
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            request = request.bearer_auth(token);
+        }
+        let batch = request
+            .send()
+            .await
+            .map_err(|err| ApiError::Internal(format!("failed to sync GitHub releases: {err}")))?
+            .error_for_status()
+            .map_err(|err| ApiError::BadRequest(format!("GitHub release request failed: {err}")))?
+            .json::<Vec<GithubRelease>>()
+            .await
+            .map_err(|err| ApiError::Internal(format!("failed to parse GitHub releases: {err}")))?;
+        let last = batch.len() < 100;
+        releases.extend(batch);
+        if last {
+            break;
+        }
     }
-
-    let releases = request
-        .send()
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to sync GitHub releases: {err}")))?
-        .error_for_status()
-        .map_err(|err| ApiError::BadRequest(format!("GitHub release request failed: {err}")))?
-        .json::<Vec<GithubRelease>>()
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to parse GitHub releases: {err}")))?;
 
     merge_github_releases(pool, releases).await
 }
@@ -415,6 +434,7 @@ async fn merge_github_releases(
     let synced_at = Utc::now().to_rfc3339();
     let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
     let include_prerelease = system_config::include_prerelease(pool).await?;
+    let mut candidates = Vec::new();
     for release in releases {
         if release.draft || (release.prerelease && !include_prerelease) {
             continue;
@@ -431,6 +451,16 @@ async fn merge_github_releases(
         {
             continue;
         }
+        candidates.push((target, release));
+    }
+    candidates.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+    let mut channels = LatestChannels::default();
+    let existing_releases = list_releases(pool)
+        .await?
+        .into_iter()
+        .map(|r| (r.version.clone(), r))
+        .collect::<HashMap<_, _>>();
+    for (target, release) in candidates {
         let version = target.to_string();
         let channel = if release.prerelease {
             "prerelease"
@@ -442,9 +472,21 @@ async fn merge_github_releases(
         let mut assets = collect_release_package_assets(&version, raw_assets);
         let mut suite_entry_https = false;
         let mut supported_suite_contract_versions = "[]".to_owned();
-        let existing = get_release_by_version(pool, &version).await?;
-        // 不新增缺件版本。已有未验记录仍须刷新，避免远端撤下附件后旧记录继续可选。
-        if existing.is_none() && assets.is_empty() {
+        let existing = existing_releases.get(&version);
+        // 先检查本机三件套，再占用通道名额。同版仅供节点同步，允许只有其他架构。
+        let available = if target == *CURRENT_VERSION {
+            !assets.is_empty()
+        } else {
+            assets
+                .iter()
+                .any(|a| a.target_triple.as_deref() == Some(current_target_triple()))
+        };
+        if available {
+            if target != *CURRENT_VERSION && !channels.take(&target) {
+                continue;
+            }
+        } else if existing.is_none() {
+            // 已登记的缺件记录仍需刷新，避免远端撤下附件后继续可选。
             continue;
         }
         if let Some(existing) = existing {
@@ -452,7 +494,7 @@ async fn merge_github_releases(
             if existing.source == "upload" {
                 continue;
             }
-            let previous = packages::assets(&existing)?;
+            let previous = packages::assets(existing)?;
             let pinned: HashSet<_> = previous
                 .iter()
                 .filter(|a| a.component.is_none() && a.signature_sha256.is_some())
@@ -463,7 +505,8 @@ async fn merge_github_releases(
                     continue;
                 }
                 suite_entry_https = existing.suite_entry_https;
-                supported_suite_contract_versions = existing.supported_suite_contract_versions;
+                supported_suite_contract_versions =
+                    existing.supported_suite_contract_versions.clone();
                 let pinned_names: HashSet<_> = previous
                     .iter()
                     .filter(|a| a.target_triple.as_ref().is_some_and(|p| pinned.contains(p)))
@@ -2690,8 +2733,10 @@ mod tests {
         let mut batch = [
             "0.0.1",
             "v32.0.0",
-            "32.0.0-alpha.2",
+            "31.0.0",
             "32.0.0-alpha.10",
+            "32.1.0-alpha.2",
+            "32.1.0-alpha.10",
             current,
         ]
         .into_iter()
@@ -2707,28 +2752,78 @@ mod tests {
             release.assets.remove(index);
             batch.push(release);
         }
+        // 较高版本只有其他架构时不能遮挡本机可用的正式版。
+        let mut foreign = github_release("36.0.0");
+        let other = if current_target_triple() == "linux-x86_64" {
+            "linux-aarch64"
+        } else {
+            "linux-x86_64"
+        };
+        for asset in &mut foreign.assets {
+            asset.name = asset.name.replace(current_target_triple(), other);
+        }
+        batch.push(foreign);
         let mut mismatch = github_release("35.0.0");
         mismatch.prerelease = true;
         batch.push(mismatch);
         let catalog = merge_github_releases(&pool, batch).await.unwrap();
-        assert_eq!(list_releases(&pool).await.unwrap().len(), 4);
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 3);
         assert_eq!(
             catalog
                 .releases
                 .iter()
                 .map(|r| r.release.version.as_str())
                 .collect::<Vec<_>>(),
-            ["32.0.0", "32.0.0-alpha.10", "32.0.0-alpha.2", current]
+            ["32.1.0-alpha.10", "32.0.0", current]
         );
-        assert!(catalog.releases[..3].iter().all(|r| r.upgrade_eligible
+        assert!(catalog.releases[..2].iter().all(|r| r.upgrade_eligible
             && !r.node_sync_eligible
             && r.release.signature_status == "unknown"));
-        assert!(catalog.releases[3].node_sync_eligible && !catalog.releases[3].upgrade_eligible);
+        assert!(catalog.releases[2].node_sync_eligible && !catalog.releases[2].upgrade_eligible);
         let mut withdrawn = github_release("32.0.0");
         withdrawn.assets.clear();
         let refreshed = merge_github_releases(&pool, vec![withdrawn]).await.unwrap();
-        assert_eq!(refreshed.releases.len(), 3);
-        assert_eq!(list_releases(&pool).await.unwrap().len(), 4);
+        assert_eq!(refreshed.releases.len(), 2);
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 3);
+    }
+
+    /// 正式版发布后覆盖旧预发布候选，历史记录、手动上传和已创建计划仍然可用。
+    #[tokio::test]
+    async fn github_latest_channels_preserve_uploads_and_plans() {
+        let (pool, audit) = upgrade_fixture().await;
+        update_release_channel(&pool, true).await.unwrap();
+        let plan = create_plan(&pool, upgrade_payload(None), &audit)
+            .await
+            .unwrap();
+        let batch = |versions: &[&str]| versions.iter().map(|v| github_release(v)).collect();
+        merge_github_releases(&pool, batch(&["31.0.0", "32.0.0-rc.1"]))
+            .await
+            .unwrap();
+        let catalog = merge_github_releases(
+            &pool,
+            batch(&["32.0.0-rc.1", "31.0.0", "32.0.0", "32.0.0+build.2"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            catalog
+                .releases
+                .iter()
+                .filter(|v| v.upgrade_eligible)
+                .map(|v| v.release.version.as_str())
+                .collect::<Vec<_>>(),
+            [NEXT_VERSION, "32.0.0"]
+        );
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 5);
+        assert_eq!(list_synced_releases(&pool).await.unwrap().releases.len(), 3);
+        assert_eq!(
+            detail(&pool, &plan.plan.plan_id)
+                .await
+                .unwrap()
+                .plan
+                .target_version,
+            NEXT_VERSION
+        );
     }
 
     /// 历史记录在本地刷新时重新判断，缺件记录保留在数据库中。

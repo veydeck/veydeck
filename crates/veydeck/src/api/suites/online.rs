@@ -1,5 +1,6 @@
 //! 官方套件目录。只有经过签名验证的索引能指定待下载的发布资产。
 use super::*;
+use crate::services::release_channels::LatestChannels;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -27,7 +28,7 @@ pub(crate) struct Release {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Group {
-    suite_id: String,
+    pub suite_id: String,
     pub icon: String,
     pub versions: Vec<Release>,
 }
@@ -47,21 +48,31 @@ fn verify(body: &[u8], signature: &[u8]) -> ApiResult<Vec<Group>> {
     )
     .verify(body, signature)
     .map_err(|_| invalid())?;
-    let index: Index = serde_json::from_slice(body).map_err(|_| invalid())?;
+    validate_index(serde_json::from_slice(body).map_err(|_| invalid())?)
+}
+
+/// 历史签名索引可能包含全部版本。目录与下载接口共用筛选结果，避免按旧摘要下载。
+fn validate_index(mut index: Index) -> ApiResult<Vec<Group>> {
+    let invalid = || ApiError::BadRequest("Invalid official suite index or signature".into());
     if index.schema_version != 1 || index.suites.is_empty() {
         return Err(invalid());
     }
     let mut seen = BTreeSet::new();
-    for group in &index.suites {
+    for group in &mut index.suites {
         validate_id("suiteId", &group.suite_id)?;
-        if group.versions.is_empty() || !group.icon.starts_with("data:image/png;base64,iVBOR") {
+        if !seen.insert(group.suite_id.clone())
+            || group.versions.is_empty()
+            || !group.icon.starts_with("data:image/png;base64,iVBOR")
+        {
             return Err(invalid());
         }
-        for release in &group.versions {
+        let mut versions = Vec::new();
+        let mut tags = BTreeSet::new();
+        for release in std::mem::take(&mut group.versions) {
             let meta = &release.manifest.metadata;
+            let version = semver::Version::parse(&meta.version).map_err(|_| invalid())?;
             if meta.suite_id != group.suite_id
-                || semver::Version::parse(&meta.version).is_err()
-                || !seen.insert((&meta.suite_id, &meta.version))
+                || !tags.insert(release.tag.clone())
                 || release.tag != format!("{}-{}", meta.suite_id, meta.version)
                 || release.asset != format!("{}.vsp", release.tag)
                 || !(1..=MAX_SUITE_PACKAGE_BYTES as i64).contains(&release.size_bytes)
@@ -70,7 +81,15 @@ fn verify(body: &[u8], signature: &[u8]) -> ApiResult<Vec<Group>> {
             {
                 return Err(invalid());
             }
+            versions.push((version, release));
         }
+        versions.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+        let mut channels = LatestChannels::default();
+        group.versions = versions
+            .into_iter()
+            .filter(|(version, _)| channels.take(version))
+            .map(|(_, release)| release)
+            .collect();
     }
     Ok(index.suites)
 }
@@ -311,6 +330,45 @@ async fn resolve_package(pool: &DbPool, checksum: &str) -> ApiResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 旧索引乱序返回多个版本时也只保留最新候选，仍须检查被淘汰版本的资产路径。
+    #[test]
+    fn historical_index_filters_only_after_validation() {
+        let mut versions = Vec::new();
+        for version in [
+            "1.0.0",
+            "2.0.0-beta.2",
+            "1.1.0",
+            "1.1.0-rc.1",
+            "2.0.0-beta.10",
+        ] {
+            versions.push(serde_json::json!({
+                "manifest": {
+                    "kind":"ComposeSuite",
+                    "metadata":{"suiteId":"demo","version":version,"name":"demo","slug":"demo",
+                        "icon":"icon.png","minVeydeckVersion":"0.1.0"},
+                    "compatibility":{"platformContractVersion":1},
+                    "runtime":{"type":"compose","composeFile":"compose.yaml"}
+                },
+                "tag":format!("demo-{version}"),"asset":format!("demo-{version}.vsp"),
+                "publishedAt":"", "sha256":"a".repeat(64),"sizeBytes":100
+            }));
+        }
+        let mut data = serde_json::json!({"schemaVersion":1, "suites":[{
+            "suiteId":"demo","icon":"data:image/png;base64,iVBOR","versions":versions
+        }]});
+        let groups = validate_index(serde_json::from_value(data.clone()).unwrap()).unwrap();
+        assert_eq!(
+            groups[0]
+                .versions
+                .iter()
+                .map(|v| v.manifest.metadata.version.as_str())
+                .collect::<Vec<_>>(),
+            ["2.0.0-beta.10", "1.1.0"]
+        );
+        data["suites"][0]["versions"][0]["asset"] = serde_json::json!("invalid.vsp");
+        assert!(validate_index(serde_json::from_value(data).unwrap()).is_err());
+    }
 
     /// 发布后直接用生产验签、下载与导入解析器检查所有版本。
     #[tokio::test]

@@ -19,6 +19,7 @@ pub mod node_state_machine;
 pub mod node_target_guard;
 pub mod node_task_recovery;
 pub mod node_validation;
+pub(crate) mod release_channels;
 pub mod runtime_logs;
 pub mod runtime_metrics;
 pub mod script_runs;
