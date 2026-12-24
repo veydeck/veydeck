@@ -82,9 +82,9 @@ enum Commands {
         #[arg(long)]
         disable: bool,
     },
-    /// 卸载服务，支持 --purge 清理数据
+    /// 卸载本机服务，使用 --purge 同时清理数据和 veydeckctl
     Uninstall {
-        /// 是否清理所有相关数据目录
+        /// 卸载服务并清理数据，全部成功后删除本机安装的 veydeckctl 和软链接
         #[arg(long)]
         purge: bool,
         /// 仅检查卸载条件，不停止服务或删除文件。
@@ -220,7 +220,7 @@ fn normalize_listen_host(host: &str) -> String {
 /// 打印命令行工具用法。
 fn print_usage() {
     eprintln!(
-        "Usage:\n  veydeckctl stop [veydeck|agent]\n  veydeckctl restart <veydeck|agent>\n  veydeckctl status\n  veydeckctl info\n  veydeckctl passwd [--username <username>] [password]\n  veydeckctl user --username <username>\n  veydeckctl entry [--regenerate|--set <entry>|--disable]\n  veydeckctl uninstall [--purge|--check]\n  veydeckctl self uninstall"
+        "Usage:\n  veydeckctl stop [veydeck|agent]\n  veydeckctl restart <veydeck|agent>\n  veydeckctl status\n  veydeckctl info\n  veydeckctl passwd [--username <username>] [password]\n  veydeckctl user --username <username>\n  veydeckctl entry [--regenerate|--set <entry>|--disable]\n  veydeckctl uninstall [--purge|--check]\n    --purge  Remove data and then veydeckctl after successful service removal\n  veydeckctl self uninstall"
     );
 }
 
@@ -317,18 +317,20 @@ fn format_uninstall_blocked_message(inventory: &NonLocalNodeInventory) -> String
     message
 }
 
-/// 按既定顺序执行预检和卸载，并在全部服务卸载成功后统一清理数据。
-fn run_uninstall_sequence<V, U, P>(
+/// 预检、卸载或数据清理任一步失败时，保留工具供排查和重试。
+fn run_uninstall_sequence<V, U, P, S>(
     targets: &[&str],
     purge: bool,
     mut validate: V,
     mut uninstall: U,
-    mut purge_common_dirs: P,
+    purge_common_dirs: P,
+    uninstall_self: S,
 ) -> Result<()>
 where
     V: FnMut() -> Result<()>,
     U: FnMut(&str) -> Result<()>,
-    P: FnMut() -> Result<()>,
+    P: FnOnce() -> Result<()>,
+    S: FnOnce() -> Result<()>,
 {
     validate()?;
     for target in targets {
@@ -336,6 +338,19 @@ where
     }
     if purge {
         purge_common_dirs()?;
+        uninstall_self()?;
+    }
+    Ok(())
+}
+
+/// 先移除命令入口，再删除工具本体。允许入口缺失或已断链，绝不递归删除同名目录。
+fn remove_tool_entries(link: &Path, binary: &Path) -> Result<()> {
+    for path in [link, binary] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => anyhow::bail!("Failed to remove {}: {err}", path.display()),
+        }
     }
     Ok(())
 }
@@ -723,20 +738,11 @@ impl Context {
         serde_json::from_str(&raw).ok()
     }
 
-    /// 安全删除文件或目录（如果存在）。
+    /// 缺失的路径视为已清理，权限、挂载等实际删除错误必须中断卸载。
     fn remove_file_if_exists(&self, path: &str) -> Result<()> {
-        let exists = if self.use_sudo {
-            let status_e = self.run_command_silent("test", &["-e", path]);
-            let status_l = self.run_command_silent("test", &["-L", path]);
-            status_e.map(|s| s.success()).unwrap_or(false)
-                || status_l.map(|s| s.success()).unwrap_or(false)
-        } else {
-            let p = Path::new(path);
-            p.exists() || p.is_symlink()
-        };
-
-        if exists {
-            self.run_command_silent("rm", &["-rf", path])?;
+        let status = self.run_command_silent("rm", &["-rf", "--", path])?;
+        if !status.success() {
+            anyhow::bail!("Failed to remove {path} ({status})");
         }
         Ok(())
     }
@@ -787,7 +793,13 @@ impl Context {
         output::info(format_args!("Uninstalling {service}..."));
 
         self.stop_service_and_verify(&service)?;
-        let _ = self.run_command_silent("systemctl", &["disable", &service]);
+        if !self
+            .run_command_silent("systemctl", &["disable", &service])?
+            .success()
+            && self.service_installed(target)
+        {
+            anyhow::bail!("Failed to disable {service}");
+        }
 
         self.remove_file_if_exists(&format!("/etc/systemd/system/{}.service", service))?;
         self.remove_file_if_exists(&format!("/usr/lib/systemd/system/{}.service", service))?;
@@ -797,7 +809,13 @@ impl Context {
             service
         ))?;
 
-        let _ = self.run_command_silent("systemctl", &["daemon-reload"]);
+        if !self
+            .run_command_silent("systemctl", &["daemon-reload"])?
+            .success()
+        {
+            anyhow::bail!("Failed to reload systemd after removing {service}");
+        }
+        // 单元已移除时 systemd 可能没有对应的失败状态。
         let _ = self.run_command_silent("systemctl", &["reset-failed", &service]);
 
         self.remove_file_if_exists(&format!("/usr/local/bin/{}", service))?;
@@ -869,8 +887,10 @@ impl Context {
     /// 卸载 `veydeckctl` 工具自身。
     fn uninstall_self(&self) -> Result<()> {
         output::info("Uninstalling veydeckctl...");
-        self.remove_file_if_exists("/usr/local/bin/veydeckctl")?;
-        self.remove_file_if_exists("/usr/bin/veydeckctl")?;
+        remove_tool_entries(
+            Path::new("/usr/bin/veydeckctl"),
+            Path::new("/usr/local/bin/veydeckctl"),
+        )?;
         output::success("veydeckctl uninstall completed");
         Ok(())
     }
@@ -1125,6 +1145,7 @@ fn run_app(cli: Cli, context: Context) -> Result<()> {
                     output::info("Removing Veydeck data and configuration...");
                     context.purge_common_dirs()
                 },
+                || context.uninstall_self(),
             )?;
             output::section("== Uninstall completed");
         }
@@ -1177,8 +1198,8 @@ mod tests {
 
     use super::{
         Cli, Commands, NonLocalNodeInventory, NonLocalNodeSummary,
-        format_uninstall_blocked_message, query_non_local_nodes, run_uninstall_sequence,
-        select_stop_targets, select_uninstall_targets, service_has_stopped,
+        format_uninstall_blocked_message, query_non_local_nodes, remove_tool_entries,
+        run_uninstall_sequence, select_stop_targets, select_uninstall_targets, service_has_stopped,
         uninstall_requires_node_check, validate_password, validate_safe_entry_value,
     };
 
@@ -1225,29 +1246,109 @@ mod tests {
         assert!(select_uninstall_targets("unknown").is_err());
     }
 
+    /// 两种服务与单独部署都必须在数据清理之后才删除命令行工具。
     #[test]
-    fn uninstall_sequence_runs_selected_targets_and_purges_once() {
-        let targets = select_uninstall_targets("all").unwrap();
-        let mut uninstalled = Vec::new();
-        let mut purge_count = 0;
+    fn purge_removes_tool_last_for_each_role() {
+        for role in ["all", "agent", "veydeck"] {
+            let targets = select_uninstall_targets(role).unwrap();
+            let steps = std::cell::RefCell::new(Vec::new());
+            run_uninstall_sequence(
+                &targets,
+                true,
+                || {
+                    steps.borrow_mut().push("check".to_owned());
+                    Ok(())
+                },
+                |target| {
+                    steps.borrow_mut().push(target.to_owned());
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("data".to_owned());
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("self".to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut expected = vec!["check"];
+            expected.extend(targets);
+            expected.extend(["data", "self"]);
+            assert_eq!(steps.into_inner(), expected);
+        }
+    }
 
-        run_uninstall_sequence(
-            &targets,
+    /// 数据清理失败时保留工具，自删除失败时也必须报告卸载未完成。
+    #[test]
+    fn purge_propagates_cleanup_failures() {
+        let data_error = run_uninstall_sequence(
+            &["agent"],
             true,
             || Ok(()),
-            |target| {
-                uninstalled.push(target.to_string());
-                Ok(())
-            },
-            || {
-                purge_count += 1;
-                Ok(())
-            },
+            |_| Ok(()),
+            || anyhow::bail!("data"),
+            || panic!("tool must be retained"),
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(data_error.to_string(), "data");
+        let tool_error = run_uninstall_sequence(
+            &["agent"],
+            true,
+            || Ok(()),
+            |_| Ok(()),
+            || Ok(()),
+            || anyhow::bail!("self"),
+        )
+        .unwrap_err();
+        assert_eq!(tool_error.to_string(), "self");
+    }
 
-        assert_eq!(uninstalled, vec!["agent", "veydeck"]);
-        assert_eq!(purge_count, 1);
+    /// 仅操作临时副本，验证 Linux 可以删除正在运行的程序，且缺失或断开的入口可重试。
+    #[test]
+    fn tool_removal_handles_running_binary_and_broken_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        let binary = dir.path().join("veydeckctl");
+        std::fs::copy("/bin/sleep", &binary).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        assert!(remove_tool_entries(&link, &binary).is_err());
+        assert!(binary.exists());
+        std::fs::remove_dir(&link).unwrap();
+        symlink(&binary, &link).unwrap();
+        let mut child = std::process::Command::new(&link).arg("5").spawn().unwrap();
+        remove_tool_entries(&link, &binary).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!link.is_symlink() && !binary.exists());
+        symlink(&binary, &link).unwrap();
+        remove_tool_entries(&link, &binary).unwrap();
+        assert!(!link.is_symlink());
+        remove_tool_entries(&link, &binary).unwrap();
+    }
+
+    /// 预检与彻底卸载不能组合，单独自卸载入口仍可使用。
+    #[test]
+    fn uninstall_check_excludes_purge() {
+        assert!(Cli::try_parse_from(["veydeckctl", "uninstall", "--check", "--purge"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["veydeckctl", "uninstall", "--check"])
+                .unwrap()
+                .command,
+            Commands::Uninstall {
+                check: true,
+                purge: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["veydeckctl", "self", "uninstall"])
+                .unwrap()
+                .command,
+            Commands::SelfCmd { .. }
+        ));
     }
 
     #[test]
@@ -1268,6 +1369,7 @@ mod tests {
                 purge_count += 1;
                 Ok(())
             },
+            || panic!("tool must be retained"),
         )
         .unwrap();
 
@@ -1294,6 +1396,7 @@ mod tests {
                 purge_count += 1;
                 Ok(())
             },
+            || panic!("tool must be retained"),
         );
 
         assert!(result.is_err());
@@ -1370,7 +1473,7 @@ mod tests {
 
         let result = run_uninstall_sequence(
             &["agent", "veydeck"],
-            false,
+            true,
             || Err(anyhow::anyhow!("managed nodes still exist")),
             |_| {
                 uninstall_count += 1;
@@ -1380,6 +1483,7 @@ mod tests {
                 purge_count += 1;
                 Ok(())
             },
+            || panic!("tool must be retained"),
         );
 
         assert!(result.is_err());
