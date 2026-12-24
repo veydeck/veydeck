@@ -203,9 +203,11 @@ fn load_env() {
     let _ = dotenvy::dotenv();
 }
 
+/// 首次纳管同时上报资源，部署完成后无需等待首个心跳。
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EnrollRequest {
+    resource: Option<veydeck_contracts::types::HostSystemSummary>,
     target_triple: &'static str,
     signing_public_key: String,
     enrollment_token: String,
@@ -215,9 +217,11 @@ struct EnrollRequest {
     command_credential: String,
 }
 
+/// 本地注册和远端重连均使用本次采集的资源快照。
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterRequest {
+    resource: Option<veydeck_contracts::types::HostSystemSummary>,
     target_triple: &'static str,
     sequence: i64,
     signature: String,
@@ -512,6 +516,15 @@ fn ensure_controller_compatible(
     Ok(())
 }
 
+/// 注册和心跳共用阻塞采样任务，采集失败只跳过本次快照。
+async fn collect_runtime_resource() -> Option<veydeck_contracts::types::HostSystemSummary> {
+    tokio::task::spawn_blocking(services::system_metrics::collect_snapshot)
+        .await
+        .ok()?
+        .ok()
+}
+
+/// 建立会话时只采样一次，首次纳管和重新注册使用相同的资源格式。
 async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessionState> {
     let identity = load_or_init_identity(pool, config::get()).await?;
     let veydeck_url = match identity.mode {
@@ -533,6 +546,10 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
         .flatten();
     let command_credential = generate_command_credential()?;
 
+    // 慢采样不应影响建立会话，超时后由常规心跳补充。
+    let resource = tokio::time::timeout(Duration::from_secs(1), collect_runtime_resource())
+        .await
+        .unwrap_or_default();
     let session = if let Some(token) = consumed_token {
         use ring::signature::KeyPair;
         let (key, _) = reverse_connection::identity(pool).await?;
@@ -542,6 +559,7 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&EnrollRequest {
+                resource,
                 target_triple: veydeck_upgrade::current_target_triple(),
                 signing_public_key: hex::encode(key.public_key().as_ref()),
                 enrollment_token: token.to_owned(),
@@ -591,6 +609,7 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&RegisterRequest {
+                resource,
                 target_triple: veydeck_upgrade::current_target_triple(),
                 sequence,
                 signature,
@@ -911,10 +930,7 @@ async fn maintain_runtime_session(
                 }
             }
             _ = ticker.tick() => {
-                let resource = tokio::task::spawn_blocking(services::system_metrics::collect_snapshot)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok());
+                let resource = collect_runtime_resource().await;
 
                 let response = client
                     .post(format!("{}/api/v1/runtime/heartbeat", session.veydeck_url.trim_end_matches('/')))
@@ -1084,6 +1100,16 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod runtime_session_tests {
     use super::ensure_heartbeat_sequence_applied;
+
+    /// 验证真实采样能提供节点管理使用的版本、CPU 和内存字段。
+    #[tokio::test]
+    async fn runtime_snapshot_contains_display_metrics() {
+        let sample = super::collect_runtime_resource().await.unwrap();
+        assert_eq!(sample.version, env!("CARGO_PKG_VERSION"));
+        assert!(sample.memory_total_bytes > 0);
+        assert!((0.0..=100.0).contains(&sample.memory_percent));
+        assert!((0.0..=100.0).contains(&sample.cpu_percent));
+    }
 
     #[test]
     fn ignored_heartbeat_sequence_requires_re_registration() {

@@ -425,7 +425,7 @@ pub async fn close_session_by_id(
     Ok(result.rows_affected())
 }
 
-/// 根据 heartbeat 与 sequence 刷新租约。
+/// 在更新时复核会话与租约，防止重连期间迟到的心跳重新激活旧会话并覆盖新快照。
 pub async fn refresh_session_lease_with_sequence(
     pool: &DbPool,
     session_id: &str,
@@ -438,22 +438,20 @@ pub async fn refresh_session_lease_with_sequence(
         r#"
         UPDATE node_sessions
         SET
-            lease_id = ?,
             lease_expires_at = ?,
             last_heartbeat_at = ?,
             heartbeat_sequence = ?,
-            last_seen_at = ?,
-            status = 'active'
-        WHERE session_id = ?
+            last_seen_at = ?
+        WHERE session_id = ? AND lease_id = ? AND status = 'active'
           AND heartbeat_sequence < ?
         "#,
     )
-    .bind(lease_id)
     .bind((now + Duration::seconds(lease_ttl_seconds)).to_rfc3339())
     .bind(now.to_rfc3339())
     .bind(sequence)
     .bind(now.to_rfc3339())
     .bind(session_id)
+    .bind(lease_id)
     .bind(sequence)
     .execute(pool)
     .await?;

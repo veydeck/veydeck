@@ -70,6 +70,8 @@ pub struct RuntimeCallbackProbeResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollPayload {
+    /// 注册时的节点快照，采样不可用时由后续心跳补充。
+    pub resource: Option<veydeck_contracts::types::HostSystemSummary>,
     pub target_triple: String,
     pub signing_public_key: String,
     pub enrollment_token: String,
@@ -82,6 +84,8 @@ pub struct EnrollPayload {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPayload {
+    /// 注册时的节点快照，采样不可用时由后续心跳补充。
+    pub resource: Option<veydeck_contracts::types::HostSystemSummary>,
     pub target_triple: String,
     pub sequence: i64,
     pub signature: String,
@@ -560,6 +564,7 @@ pub async fn enroll(
             .certificate_request
             .as_ref()
             .and_then(|value| value.csr_pem.as_deref()),
+        payload.resource,
     )
     .await;
     let response = match result {
@@ -686,6 +691,7 @@ pub async fn register(
         &state.metadata_db,
         &payload.agent_id,
         &payload.target_triple,
+        payload.resource,
     )
     .await;
     match result {
@@ -1210,6 +1216,7 @@ mod tests {
             )
         };
         let mut payload = RegisterPayload {
+            resource: None,
             target_triple: veydeck_upgrade::current_target_triple().into(),
             sequence: 1,
             signature: sign(1),

@@ -6,9 +6,10 @@ use veydeck_contracts::types::HostSystemSummary;
 
 /// 采集节点健康检查所需的兼容摘要。
 pub fn collect_snapshot() -> anyhow::Result<HostSystemSummary> {
-    let mut system = System::new_all();
+    // 摘要无需扫描进程。两次 CPU 读数间须满足平台最小采样间隔。
+    let mut system = System::new();
     system.refresh_cpu_usage();
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     system.refresh_cpu_usage();
     system.refresh_memory();
 

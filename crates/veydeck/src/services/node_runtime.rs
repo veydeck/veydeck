@@ -15,6 +15,7 @@ use crate::state::DbPool;
 use crate::types::{ApiError, new_uuid_v7};
 use chrono::{Duration, Utc};
 use ring::digest;
+use veydeck_contracts::types::HostSystemSummary;
 
 /// runtime 默认租约 TTL。
 pub const DEFAULT_LEASE_TTL_SECONDS: i64 = 30;
@@ -127,8 +128,10 @@ async fn activate_session(
     session: &NodeSessionRecord,
     first_registration: bool,
     platform: &str,
+    resource: Option<HostSystemSummary>,
 ) -> sqlx::Result<()> {
-    if let Err(error) = mark_node_online(pool, &session.node_id, first_registration, platform).await
+    if let Err(error) =
+        mark_node_online(pool, session, first_registration, platform, resource).await
     {
         close_session_by_id(pool, &session.session_id, "registration_failed", "closed").await?;
         return Err(error);
@@ -136,35 +139,66 @@ async fn activate_session(
     Ok(())
 }
 
-async fn mark_node_online(
+/// 原子合并资源字段，避免覆盖节点的其他元数据。新会话不沿用旧版本信息，
+/// 同一会话偶发采样失败则保留最近一次有效快照。
+async fn record_node_report(
     pool: &DbPool,
-    node_id: &str,
-    update_registered_at: bool,
-    platform: &str,
+    session: &NodeSessionRecord,
+    sequence: i64,
+    platform: Option<&str>,
+    registered_at: Option<&str>,
+    resource: Option<HostSystemSummary>,
 ) -> sqlx::Result<()> {
-    let previous = get_node_by_id(pool, node_id).await?;
-    transition_to_online(pool, node_id).await?;
-    let now = Utc::now().to_rfc3339();
-    let registered_at = if update_registered_at {
-        Some(now.clone())
-    } else {
-        None
-    };
     sqlx::query(
         r#"
-        UPDATE nodes
-        SET
-            upgrade_platform = ?,
-            registered_at = COALESCE(?, registered_at),
-            last_seen_at = ?
-        WHERE node_id = ?
+        UPDATE nodes SET
+            upgrade_platform = COALESCE(?1, upgrade_platform),
+            registered_at = COALESCE(?2, registered_at),
+            last_seen_at = ?3,
+            metadata = CASE
+                WHEN ?4 IS NULL AND ?5 > 0 THEN metadata
+                WHEN NOT json_valid(metadata) OR json_type(metadata) != 'object'
+                    THEN CASE WHEN ?4 IS NULL THEN '{}' ELSE json_object('resource', json(?4)) END
+                WHEN ?4 IS NULL THEN json_remove(metadata, '$.resource')
+                ELSE json_set(metadata, '$.resource', json(?4))
+            END
+        WHERE node_id = ?6 AND EXISTS (
+            SELECT 1 FROM node_sessions
+            WHERE session_id = ?7 AND status = 'active' AND heartbeat_sequence = ?5
+        )
         "#,
     )
     .bind(platform)
     .bind(registered_at)
-    .bind(&now)
-    .bind(node_id)
+    .bind(Utc::now().to_rfc3339())
+    .bind(resource.map(sqlx::types::Json))
+    .bind(sequence)
+    .bind(&session.node_id)
+    .bind(&session.session_id)
     .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 注册响应发出前写入首份资源信息，控制通道建立后即可直接查询。
+async fn mark_node_online(
+    pool: &DbPool,
+    session: &NodeSessionRecord,
+    update_registered_at: bool,
+    platform: &str,
+    resource: Option<HostSystemSummary>,
+) -> sqlx::Result<()> {
+    let node_id = session.node_id.as_str();
+    let previous = get_node_by_id(pool, node_id).await?;
+    transition_to_online(pool, node_id).await?;
+    record_node_report(
+        pool,
+        session,
+        0,
+        Some(platform),
+        update_registered_at.then_some(session.registered_at.as_str()),
+        resource,
+    )
     .await?;
 
     if previous
@@ -207,6 +241,7 @@ pub async fn enroll_node(
     platform: &str,
     public_key_algorithm: &str,
     csr_pem: Option<&str>,
+    resource: Option<HostSystemSummary>,
 ) -> Result<RuntimeEnrollResult, ApiError> {
     let platform = veydeck_upgrade::normalize_target_triple(platform)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
@@ -269,7 +304,7 @@ pub async fn enroll_node(
     let session = new_session(&node_id, &agent_id);
     insert_node_session(pool, &session).await?;
 
-    activate_session(pool, &session, true, &platform).await?;
+    activate_session(pool, &session, true, &platform, resource).await?;
 
     Ok(RuntimeEnrollResult {
         node_id,
@@ -284,6 +319,7 @@ pub async fn register_node(
     pool: &DbPool,
     agent_id: &str,
     platform: &str,
+    resource: Option<HostSystemSummary>,
 ) -> Result<RuntimeRegisterResult, ApiError> {
     let platform = veydeck_upgrade::normalize_target_triple(platform)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
@@ -317,7 +353,7 @@ pub async fn register_node(
     .await?;
     let session = new_session(&identity.node_id, agent_id);
     insert_node_session(pool, &session).await?;
-    activate_session(pool, &session, false, &platform).await?;
+    activate_session(pool, &session, false, &platform, resource).await?;
 
     Ok(RuntimeRegisterResult {
         node_id: identity.node_id,
@@ -336,7 +372,7 @@ pub async fn heartbeat(
     session_id: &str,
     lease_id: &str,
     sequence: i64,
-    resource: Option<veydeck_contracts::types::HostSystemSummary>,
+    resource: Option<HostSystemSummary>,
 ) -> Result<RuntimeHeartbeatResult, ApiError> {
     if sequence <= 0 {
         return Err(ApiError::BadRequest(
@@ -374,51 +410,7 @@ pub async fn heartbeat(
             sequence_ignored: true,
         });
     }
-    if let Some(res) = resource {
-        let current_metadata_raw: Option<String> =
-            sqlx::query_scalar("SELECT metadata FROM nodes WHERE node_id = ?")
-                .bind(&session.node_id)
-                .fetch_optional(pool)
-                .await?;
-
-        let mut meta = match current_metadata_raw
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        {
-            Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
-            _ => serde_json::json!({}),
-        };
-        if let Some(obj) = meta.as_object_mut() {
-            obj.insert(
-                "resource".to_string(),
-                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
-            );
-        }
-
-        sqlx::query(
-            r#"
-            UPDATE nodes
-            SET metadata = ?, last_seen_at = ?
-            WHERE node_id = ?
-            "#,
-        )
-        .bind(serde_json::to_string(&meta).unwrap_or_default())
-        .bind(Utc::now().to_rfc3339())
-        .bind(&session.node_id)
-        .execute(pool)
-        .await?;
-    } else {
-        sqlx::query(
-            r#"
-            UPDATE nodes
-            SET last_seen_at = ?
-            WHERE node_id = ?
-            "#,
-        )
-        .bind(Utc::now().to_rfc3339())
-        .bind(&session.node_id)
-        .execute(pool)
-        .await?;
-    }
+    record_node_report(pool, &session, sequence, None, None, resource).await?;
 
     Ok(RuntimeHeartbeatResult {
         lease_id: session.lease_id,
@@ -566,6 +558,103 @@ mod tests {
         record
     }
 
+    /// 构造可区分首份上报、重新注册和心跳的节点快照。
+    fn snapshot(version: &str, cpu: f32) -> super::HostSystemSummary {
+        serde_json::from_value(serde_json::json!({
+            "version": version, "cpuPercent": cpu, "memoryUsedBytes": 256,
+            "memoryTotalBytes": 1024, "memoryPercent": 25.0
+        }))
+        .unwrap()
+    }
+
+    /// 在任何心跳到达前读取列表和详情，重连后也必须返回本次会话的快照。
+    #[tokio::test]
+    async fn registration_populates_list_and_detail_before_first_heartbeat() {
+        use crate::services::node_read_model::{get_node_detail, list_node_summaries};
+        let pool = setup_test_db().await;
+        let node_id = Uuid::new_v4().to_string();
+        let platform = veydeck_upgrade::current_target_triple();
+        insert_test_node(&pool, &node_id).await;
+        insert_test_enrollment(&pool, &node_id, "first").await;
+        sqlx::query("UPDATE nodes SET metadata = ? WHERE node_id = ?")
+            .bind(r#"{"rack":"r1"}"#)
+            .bind(&node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        enroll_node(
+            &pool,
+            "first",
+            platform,
+            "ed25519",
+            None,
+            Some(snapshot("1.0.0", 12.5)),
+        )
+        .await
+        .unwrap();
+        for (version, cpu) in [("1.0.0", 12.5), ("1.1.0", 22.5)] {
+            if version == "1.1.0" {
+                register_node(&pool, &node_id, platform, Some(snapshot(version, cpu)))
+                    .await
+                    .unwrap();
+            }
+            let list = list_node_summaries(&pool).await.unwrap();
+            let item = list.iter().find(|node| node.node_id == node_id).unwrap();
+            let detail = get_node_detail(&pool, &node_id).await.unwrap().unwrap();
+            for view in [item, &detail.node] {
+                let metadata = view.metadata.as_ref().unwrap();
+                assert_eq!(metadata["rack"], "r1");
+                assert_eq!(metadata["resource"]["version"], version);
+                assert_eq!(metadata["resource"]["cpuPercent"], cpu);
+                assert_eq!(metadata["resource"]["memoryPercent"], 25.0);
+            }
+        }
+    }
+
+    /// 新会话采样失败时不能显示旧版本，后续有效心跳补齐，重复心跳不能回退数据。
+    #[tokio::test]
+    async fn missing_registration_snapshot_is_recovered_by_heartbeat() {
+        let pool = setup_test_db().await;
+        let id = Uuid::new_v4().to_string();
+        let platform = veydeck_upgrade::current_target_triple();
+        insert_test_node(&pool, &id).await;
+        insert_test_enrollment(&pool, &id, "first").await;
+        enroll_node(
+            &pool,
+            "first",
+            platform,
+            "ed25519",
+            None,
+            Some(snapshot("1.0.0", 5.0)),
+        )
+        .await
+        .unwrap();
+        let session = register_node(&pool, &id, platform, None).await.unwrap();
+        let read = || async {
+            let node = get_node_by_id(&pool, &id).await.unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&node.metadata).unwrap()
+        };
+        assert!(read().await.get("resource").is_none());
+        for (sequence, sample, ignored) in [
+            (1, Some(snapshot("1.1.0", 15.0)), false),
+            (1, Some(snapshot("1.0.0", 5.0)), true),
+            (2, None, false),
+        ] {
+            let result = heartbeat(
+                &pool,
+                &id,
+                &session.session_id,
+                &session.lease_id,
+                sequence,
+                sample,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.sequence_ignored, ignored);
+            assert_eq!(read().await["resource"]["version"], "1.1.0");
+        }
+    }
+
     #[tokio::test]
     async fn enroll_node_creates_identity_session_and_marks_token_used() {
         let pool = setup_test_db().await;
@@ -580,6 +669,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             Some("csr"),
+            None,
         )
         .await
         .unwrap();
@@ -634,6 +724,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -644,7 +735,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            register_node(&pool, &id, veydeck_upgrade::current_target_triple())
+            register_node(&pool, &id, veydeck_upgrade::current_target_triple(), None)
                 .await
                 .is_err()
         );
@@ -657,7 +748,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            register_node(&pool, &id, veydeck_upgrade::current_target_triple())
+            register_node(&pool, &id, veydeck_upgrade::current_target_triple(), None)
                 .await
                 .is_err()
         );
@@ -666,6 +757,7 @@ mod tests {
             &issued.token,
             veydeck_upgrade::current_target_triple(),
             "ed25519",
+            None,
             None,
         )
         .await
@@ -689,15 +781,21 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
         update_node_status(&pool, &node_id, NodeStatus::DeployFailed)
             .await
             .unwrap();
-        let recovered = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
-            .await
-            .unwrap();
+        let recovered = register_node(
+            &pool,
+            &node_id,
+            veydeck_upgrade::current_target_triple(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_ne!(first.session_id, recovered.session_id);
         assert_eq!(
             get_node_by_id(&pool, &node_id)
@@ -711,9 +809,14 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
-                .await
-                .is_err()
+            register_node(
+                &pool,
+                &node_id,
+                veydeck_upgrade::current_target_triple(),
+                None
+            )
+            .await
+            .is_err()
         );
         assert!(
             get_active_session_by_agent_id(&pool, &node_id)
@@ -737,6 +840,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -752,13 +856,30 @@ mod tests {
         .unwrap();
         assert!(!first_heartbeat.sequence_ignored);
 
-        let second = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
-            .await
-            .unwrap();
+        let second = register_node(
+            &pool,
+            &node_id,
+            veydeck_upgrade::current_target_triple(),
+            None,
+        )
+        .await
+        .unwrap();
 
         assert!(second.session_replaced);
         assert_ne!(second.session_id, first.session_id);
         assert_ne!(second.lease_id, first.lease_id);
+
+        // 模拟旧心跳已通过前置检查，但执行续租时会话已被替换。
+        let applied = super::refresh_session_lease_with_sequence(
+            &pool,
+            &first.session_id,
+            &first.lease_id,
+            DEFAULT_LEASE_TTL_SECONDS,
+            177,
+        )
+        .await
+        .unwrap();
+        assert!(!applied);
 
         let sessions = list_sessions_by_node_id(&pool, &node_id, 10).await.unwrap();
         assert_eq!(sessions.len(), 2);
@@ -817,6 +938,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -826,7 +948,8 @@ mod tests {
                 token,
                 veydeck_upgrade::current_target_triple(),
                 "ed25519",
-                None
+                None,
+                None,
             )
             .await
             .is_err()
@@ -846,6 +969,7 @@ mod tests {
             token,
             veydeck_upgrade::current_target_triple(),
             "ed25519",
+            None,
             None,
         )
         .await
@@ -919,6 +1043,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -956,6 +1081,7 @@ mod tests {
             token,
             veydeck_upgrade::current_target_triple(),
             "ed25519",
+            None,
             None,
         )
         .await
@@ -1002,6 +1128,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1013,6 +1140,7 @@ mod tests {
             &second_token,
             veydeck_upgrade::current_target_triple(),
             "ed25519",
+            None,
             None,
         )
         .await
@@ -1040,6 +1168,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             Some("csr-e2e-enroll"),
+            None,
         )
         .await
         .unwrap();
@@ -1082,12 +1211,18 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             None,
+            None,
         )
         .await
         .unwrap();
-        let recovered = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
-            .await
-            .unwrap();
+        let recovered = register_node(
+            &pool,
+            &node_id,
+            veydeck_upgrade::current_target_triple(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(recovered.session_replaced);
         assert_ne!(first.session_id, recovered.session_id);
 
@@ -1121,6 +1256,7 @@ mod tests {
             token,
             veydeck_upgrade::current_target_triple(),
             "ed25519",
+            None,
             None,
         )
         .await
@@ -1169,6 +1305,7 @@ mod tests {
             veydeck_upgrade::current_target_triple(),
             "ed25519",
             Some("csr-before-rotate"),
+            None,
         )
         .await
         .unwrap();
