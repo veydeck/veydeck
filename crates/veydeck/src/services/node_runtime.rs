@@ -126,8 +126,10 @@ async fn activate_session(
     pool: &DbPool,
     session: &NodeSessionRecord,
     first_registration: bool,
+    platform: &str,
 ) -> sqlx::Result<()> {
-    if let Err(error) = mark_node_online(pool, &session.node_id, first_registration).await {
+    if let Err(error) = mark_node_online(pool, &session.node_id, first_registration, platform).await
+    {
         close_session_by_id(pool, &session.session_id, "registration_failed", "closed").await?;
         return Err(error);
     }
@@ -138,6 +140,7 @@ async fn mark_node_online(
     pool: &DbPool,
     node_id: &str,
     update_registered_at: bool,
+    platform: &str,
 ) -> sqlx::Result<()> {
     let previous = get_node_by_id(pool, node_id).await?;
     transition_to_online(pool, node_id).await?;
@@ -151,11 +154,13 @@ async fn mark_node_online(
         r#"
         UPDATE nodes
         SET
+            upgrade_platform = ?,
             registered_at = COALESCE(?, registered_at),
             last_seen_at = ?
         WHERE node_id = ?
         "#,
     )
+    .bind(platform)
     .bind(registered_at)
     .bind(&now)
     .bind(node_id)
@@ -199,9 +204,12 @@ pub async fn settle_node_after_session_loss(pool: &DbPool, node_id: &str) -> sql
 pub async fn enroll_node(
     pool: &DbPool,
     enrollment_token: &str,
+    platform: &str,
     public_key_algorithm: &str,
     csr_pem: Option<&str>,
 ) -> Result<RuntimeEnrollResult, ApiError> {
+    let platform = veydeck_upgrade::normalize_target_triple(platform)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let token_hash = token_hash(enrollment_token);
     let enrollment = get_enrollment_by_token_hash(pool, &token_hash)
         .await?
@@ -261,7 +269,7 @@ pub async fn enroll_node(
     let session = new_session(&node_id, &agent_id);
     insert_node_session(pool, &session).await?;
 
-    activate_session(pool, &session, true).await?;
+    activate_session(pool, &session, true, &platform).await?;
 
     Ok(RuntimeEnrollResult {
         node_id,
@@ -275,7 +283,13 @@ pub async fn enroll_node(
 pub async fn register_node(
     pool: &DbPool,
     agent_id: &str,
+    platform: &str,
 ) -> Result<RuntimeRegisterResult, ApiError> {
+    let platform = veydeck_upgrade::normalize_target_triple(platform)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    if agent_id == "local" && platform != veydeck_upgrade::current_target_triple() {
+        return Err(ApiError::BadRequest("local Agent platform mismatch".into()));
+    }
     let identity = get_identity_by_agent_id(pool, agent_id)
         .await?
         .ok_or_else(|| ApiError::BadRequest("unknown agent identity".to_string()))?;
@@ -303,7 +317,7 @@ pub async fn register_node(
     .await?;
     let session = new_session(&identity.node_id, agent_id);
     insert_node_session(pool, &session).await?;
-    activate_session(pool, &session, false).await?;
+    activate_session(pool, &session, false, &platform).await?;
 
     Ok(RuntimeRegisterResult {
         node_id: identity.node_id,
@@ -560,12 +574,25 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let result = enroll_node(&pool, token, "ed25519", Some("csr"))
-            .await
-            .unwrap();
+        let result = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            Some("csr"),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(result.node_id, node_id);
         assert_eq!(result.agent_id, node_id);
+        let platform: String =
+            sqlx::query_scalar("SELECT upgrade_platform FROM nodes WHERE node_id=?")
+                .bind(&node_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(platform, veydeck_upgrade::current_target_triple());
 
         let identity = get_identity_by_agent_id(&pool, &node_id)
             .await
@@ -601,14 +628,26 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         insert_test_node(&pool, &id).await;
         insert_test_enrollment(&pool, &id, "first").await;
-        let first = enroll_node(&pool, "first", "ed25519", None).await.unwrap();
+        let first = enroll_node(
+            &pool,
+            "first",
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         update_node_status(&pool, &id, NodeStatus::Deploying)
             .await
             .unwrap();
         deregister(&pool, &first.session_id, "shutdown")
             .await
             .unwrap();
-        assert!(register_node(&pool, &id).await.is_err());
+        assert!(
+            register_node(&pool, &id, veydeck_upgrade::current_target_triple())
+                .await
+                .is_err()
+        );
         assert_eq!(
             get_node_by_id(&pool, &id).await.unwrap().unwrap().status,
             "deploying"
@@ -617,10 +656,20 @@ mod tests {
         update_node_status(&pool, &id, NodeStatus::AwaitingRegistration)
             .await
             .unwrap();
-        assert!(register_node(&pool, &id).await.is_err());
-        enroll_node(&pool, &issued.token, "ed25519", None)
-            .await
-            .unwrap();
+        assert!(
+            register_node(&pool, &id, veydeck_upgrade::current_target_triple())
+                .await
+                .is_err()
+        );
+        enroll_node(
+            &pool,
+            &issued.token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             get_node_by_id(&pool, &id).await.unwrap().unwrap().status,
             "online"
@@ -634,13 +683,21 @@ mod tests {
         let node_id = Uuid::new_v4().to_string();
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, "rollback-token").await;
-        let first = enroll_node(&pool, "rollback-token", "ed25519", None)
-            .await
-            .unwrap();
+        let first = enroll_node(
+            &pool,
+            "rollback-token",
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         update_node_status(&pool, &node_id, NodeStatus::DeployFailed)
             .await
             .unwrap();
-        let recovered = register_node(&pool, &node_id).await.unwrap();
+        let recovered = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
+            .await
+            .unwrap();
         assert_ne!(first.session_id, recovered.session_id);
         assert_eq!(
             get_node_by_id(&pool, &node_id)
@@ -653,7 +710,11 @@ mod tests {
         update_node_status(&pool, &node_id, NodeStatus::Retired)
             .await
             .unwrap();
-        assert!(register_node(&pool, &node_id).await.is_err());
+        assert!(
+            register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
+                .await
+                .is_err()
+        );
         assert!(
             get_active_session_by_agent_id(&pool, &node_id)
                 .await
@@ -670,7 +731,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let first = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         let first_heartbeat = heartbeat(
             &pool,
             &node_id,
@@ -683,7 +752,9 @@ mod tests {
         .unwrap();
         assert!(!first_heartbeat.sequence_ignored);
 
-        let second = register_node(&pool, &node_id).await.unwrap();
+        let second = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
+            .await
+            .unwrap();
 
         assert!(second.session_replaced);
         assert_ne!(second.session_id, first.session_id);
@@ -740,8 +811,26 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        enroll_node(&pool, token, "ed25519", None).await.unwrap();
-        assert!(enroll_node(&pool, token, "ed25519", None).await.is_err());
+        enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            enroll_node(
+                &pool,
+                token,
+                veydeck_upgrade::current_target_triple(),
+                "ed25519",
+                None
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -752,7 +841,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let session = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         let before = get_session_by_id(&pool, &session.session_id)
             .await
             .unwrap()
@@ -816,7 +913,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         let _ = insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let session = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         deregister(&pool, &session.session_id, "shutdown")
             .await
             .unwrap();
@@ -846,7 +951,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let session = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         let old = get_identity_by_agent_id(&pool, &node_id)
             .await
             .unwrap()
@@ -883,13 +996,27 @@ mod tests {
         let token = "conflict-token";
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
-        let _first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let _first = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
 
         let second_token = format!("conflict-token-{}", Uuid::new_v4().simple());
         insert_test_enrollment(&pool, &node_id, &second_token).await;
-        let err = enroll_node(&pool, &second_token, "ed25519", None)
-            .await
-            .expect_err("issued token should fail when node already has active session");
+        let err = enroll_node(
+            &pool,
+            &second_token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .expect_err("issued token should fail when node already has active session");
         assert!(format!("{err:?}").contains("runtime session conflict for enrollment"));
 
         let node = get_node_by_id(&pool, &node_id)
@@ -907,9 +1034,15 @@ mod tests {
 
         // 模拟部署阶段签发 enrollment token。
         let issued = issue_enrollment_token(&pool, &node_id).await.unwrap();
-        let enrolled = enroll_node(&pool, &issued.token, "ed25519", Some("csr-e2e-enroll"))
-            .await
-            .unwrap();
+        let enrolled = enroll_node(
+            &pool,
+            &issued.token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            Some("csr-e2e-enroll"),
+        )
+        .await
+        .unwrap();
         let heartbeat_result = heartbeat(
             &pool,
             &node_id,
@@ -943,8 +1076,18 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let first = enroll_node(&pool, token, "ed25519", None).await.unwrap();
-        let recovered = register_node(&pool, &node_id).await.unwrap();
+        let first = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
+        let recovered = register_node(&pool, &node_id, veydeck_upgrade::current_target_triple())
+            .await
+            .unwrap();
         assert!(recovered.session_replaced);
         assert_ne!(first.session_id, recovered.session_id);
 
@@ -973,7 +1116,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(&pool, token, "ed25519", None).await.unwrap();
+        let session = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            None,
+        )
+        .await
+        .unwrap();
         sqlx::query(
             r#"
             UPDATE node_sessions
@@ -1012,9 +1163,15 @@ mod tests {
         insert_test_node(&pool, &node_id).await;
         insert_test_enrollment(&pool, &node_id, token).await;
 
-        let session = enroll_node(&pool, token, "ed25519", Some("csr-before-rotate"))
-            .await
-            .unwrap();
+        let session = enroll_node(
+            &pool,
+            token,
+            veydeck_upgrade::current_target_triple(),
+            "ed25519",
+            Some("csr-before-rotate"),
+        )
+        .await
+        .unwrap();
         let old = get_identity_by_agent_id(&pool, &node_id)
             .await
             .unwrap()

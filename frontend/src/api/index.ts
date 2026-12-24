@@ -37,7 +37,7 @@ class HttpClient {
             config.url.includes('/upgrade') ||
             config.url.includes('/repair')
           ) {
-            config.timeout = 300000
+            config.timeout = Math.max(config.timeout ?? 0, 300000)
           }
         }
         return config

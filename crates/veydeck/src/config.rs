@@ -13,9 +13,7 @@ pub const DEFAULT_CONTROLLER_PORT_STR: &str = "7310";
 const DEFAULT_DEV_DATA_DIR: &str = ".veydeck";
 const DEFAULT_AGENT_BINARY: &str = "/usr/local/bin/veydeck-agent";
 const DEFAULT_VEYDECKCTL_PATH: &str = "/usr/local/bin/veydeckctl";
-const DEFAULT_RELEASE_REPOSITORY: &str = "owner/veydeck";
-const DEFAULT_RELEASE_CHANNEL: &str = "stable";
-const DEFAULT_RELEASE_ASSET_PATTERN: &str = "veydeck-{version}-{target}.tar.gz";
+const DEFAULT_RELEASE_REPOSITORY: &str = "veydeck/veydeck";
 pub const DEFAULT_RUNTIME_PROTOCOL_VERSION: &str = "1";
 
 fn default_true() -> bool {
@@ -71,12 +69,21 @@ fn default_release_repository() -> String {
     DEFAULT_RELEASE_REPOSITORY.to_string()
 }
 
-fn default_release_channel() -> String {
-    DEFAULT_RELEASE_CHANNEL.to_string()
+/// 仅用于首次初始化升级设置，后续由管理员在线调整。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseChannel {
+    Stable,
+    Prerelease,
 }
 
-fn default_release_asset_pattern() -> String {
-    DEFAULT_RELEASE_ASSET_PATTERN.to_string()
+/// Cargo 将 Alpha、Beta、RC 等预发布标识与构建元数据分开提供。
+fn default_release_channel() -> ReleaseChannel {
+    if env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        ReleaseChannel::Stable
+    } else {
+        ReleaseChannel::Prerelease
+    }
 }
 
 fn default_download_cache_dir() -> String {
@@ -123,13 +130,10 @@ pub struct UpgradeConfig {
     #[serde(default = "default_release_repository")]
     pub release_repository: String,
     #[serde(default = "default_release_channel")]
-    pub release_channel: String,
-    #[serde(default = "default_release_asset_pattern")]
-    pub asset_pattern: String,
+    pub release_channel: ReleaseChannel,
     #[serde(default = "default_download_cache_dir")]
     pub download_cache_dir: String,
     pub github_token: Option<String>,
-    pub checksum_asset_name: Option<String>,
     #[serde(default = "default_true")]
     pub controller_auto_restart: bool,
 }
@@ -139,10 +143,8 @@ impl Default for UpgradeConfig {
         Self {
             release_repository: default_release_repository(),
             release_channel: default_release_channel(),
-            asset_pattern: default_release_asset_pattern(),
             download_cache_dir: default_download_cache_dir(),
             github_token: None,
-            checksum_asset_name: None,
             controller_auto_restart: true,
         }
     }
@@ -325,7 +327,7 @@ mod tests {
         let raw = r#"agentBinary = "/custom/agent"
 veydeckctlPath = "/custom/ctl"
 [upgrade]
-releaseChannel = "preview"
+releaseChannel = "stable"
 [agentVersionCompatibility]
 requireSemver = false"#;
         for (prefix, expected) in [("", true), ("cookieSecure = false\n", false)] {
@@ -333,7 +335,7 @@ requireSemver = false"#;
             assert_eq!(config.cookie_secure, expected);
             assert_eq!(config.agent_binary, "/custom/agent");
             assert_eq!(config.veydeckctl_path, "/custom/ctl");
-            assert_eq!(config.upgrade.release_channel, "preview");
+            assert_eq!(config.upgrade.release_channel, ReleaseChannel::Stable);
             assert!(!config.agent_version_compatibility.require_semver);
         }
     }

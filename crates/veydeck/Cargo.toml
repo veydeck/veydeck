@@ -28,6 +28,7 @@ tower-http = { workspace = true, features = ["trace", "cors", "limit", "timeout"
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["io"] }
 tokio-stream = { workspace = true }
+tempfile = "3"
 bcrypt = { workspace = true }
 tracing = { workspace = true }
 shadow-rs = { workspace = true, features = ["metadata"] }

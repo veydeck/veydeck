@@ -52,6 +52,11 @@ async fn create_pool(path: &str) -> Result<DbPool> {
         .run(&pool)
         .await
         .map_err(|error| anyhow::anyhow!(migration_failure_message(Path::new(path), &error)))?;
+    crate::models::system_config::initialize_upgrade_channel(
+        &pool,
+        crate::config::get().upgrade.release_channel == crate::config::ReleaseChannel::Prerelease,
+    )
+    .await?;
     tracing::info!("Database migrations completed");
 
     Ok(pool)

@@ -9,8 +9,8 @@ fail() {
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-RUST_TARGET="${VEYDECK_RUST_TARGET:-x86_64-unknown-linux-musl}"
-TARGET_TRIPLE="${VEYDECK_TARGET_TRIPLE:-linux-x86_64}"
+RUST_TARGET="${VEYDECK_RUST_TARGET:-$(uname -m)-unknown-linux-musl}"
+TARGET_TRIPLE="${VEYDECK_TARGET_TRIPLE:-linux-$(uname -m)}"
 
 PROFILE="release"
 while [[ $# -gt 0 ]]; do

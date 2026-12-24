@@ -17,6 +17,11 @@ pub enum SignatureError {
     VerificationFailed,
 }
 
+/// 两端启动时先检查内置发布公钥，避免升级时才发现配置错误。
+pub fn validate_release_key() -> Result<(), SignatureError> {
+    parse_minisign_public_key(VEYDECK_RELEASE_PUBLIC_KEY).map(|_| ())
+}
+
 /// 使用内置发布公钥验签。
 pub fn verify_release_signature(
     message: &[u8],

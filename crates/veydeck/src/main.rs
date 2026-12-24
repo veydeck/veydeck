@@ -75,7 +75,10 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    services::upgrades::initialize_controller_process_identity();
+    if let Err(err) = veydeck_upgrade::signature::validate_release_key() {
+        eprintln!("{err}");
+        return std::process::ExitCode::FAILURE;
+    }
     load_env();
     let _log_guard = veydeck_api::logging::init("master");
     let args = Cli::parse();

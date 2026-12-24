@@ -13,7 +13,7 @@ use axum::{
     extract::{Multipart, Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde_json::{Value, json};
 use std::{net::IpAddr, sync::Arc};
@@ -22,6 +22,39 @@ use std::{net::IpAddr, sync::Arc};
 pub async fn list_releases(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
     let releases = upgrades::list_synced_releases(&state.metadata_db).await?;
     Ok(ApiResponse::success_with_raw("Upgrade releases loaded", Some(releases)).into_response())
+}
+
+/// 主控全局使用一个升级通道。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReleaseChannelPayload {
+    include_prerelease: bool,
+}
+
+/// 管理员保存通道后立即返回可见版本，无需访问 GitHub。
+async fn update_channel(
+    State(state): State<Arc<AppState>>,
+    admin: AuthenticatedAdmin,
+    headers: HeaderMap,
+    Json(payload): Json<ReleaseChannelPayload>,
+) -> ApiResult<Response> {
+    let result =
+        upgrades::update_release_channel(&state.metadata_db, payload.include_prerelease).await;
+    record_upgrade_change(
+        &state,
+        &admin,
+        &headers,
+        "upgrade_channel_updated",
+        "upgrade_releases",
+        "catalog",
+        false,
+        &result,
+        json!({"includePrerelease": payload.include_prerelease}),
+        "PUT",
+        "/api/v1/upgrades/releases/channel",
+    )
+    .await?;
+    Ok(ApiResponse::success_with_raw("Upgrade channel saved", Some(result?)).into_response())
 }
 
 /// 从 GitHub 同步发布版本。
@@ -40,7 +73,9 @@ pub async fn sync_releases(
         "catalog",
         false,
         &result,
-        json!({ "releaseCount": result.as_ref().ok().map(Vec::len) }),
+        json!({ "releaseCount": result.as_ref().ok().map(|catalog| catalog.releases.len()) }),
+        "POST",
+        "/api/v1/upgrades/releases/sync",
     )
     .await?;
     let releases = result?;
@@ -70,6 +105,8 @@ pub async fn upload_release(
         false,
         &release_res,
         json!({ "version": release_res.as_ref().ok().map(|release| &release.version) }),
+        "POST",
+        "/api/v1/upgrades/releases/upload",
     )
     .await?;
     let release = upgrades::build_release_view(release_res?);
@@ -78,12 +115,23 @@ pub async fn upload_release(
 
 /// 检测指定升级版本与已安装套件的契约兼容性。
 pub async fn check_suite_compatibility(
+    _admin: AuthenticatedAdmin,
     State(state): State<Arc<AppState>>,
     Path(version): Path<String>,
     Json(payload): Json<SuiteCompatibilityCheckPayload>,
 ) -> ApiResult<Response> {
     let report = upgrades::check_suite_compatibility(&state.metadata_db, &version, payload).await?;
     Ok(ApiResponse::success_with_raw("Suite compatibility checked", Some(report)).into_response())
+}
+
+/// 管理员可在不创建草稿的情况下获取阻断原因和节点范围。
+async fn preflight(
+    State(state): State<Arc<AppState>>,
+    _admin: AuthenticatedAdmin,
+    Json(payload): Json<UpgradePlanCreatePayload>,
+) -> ApiResult<Response> {
+    let report = upgrades::preflight_plan(&state.metadata_db, &payload).await?;
+    Ok(ApiResponse::success_with_raw("Upgrade preflight completed", Some(report)).into_response())
 }
 
 /// 创建升级计划。
@@ -155,6 +203,8 @@ pub async fn delete_release(
         true,
         &res,
         json!({ "version": version }),
+        "DELETE",
+        "/api/v1/upgrades/release/{version}/delete",
     )
     .await?;
     res?;
@@ -196,6 +246,8 @@ async fn record_upgrade_change<T>(
     high_impact: bool,
     result: &ApiResult<T>,
     mut metadata: Value,
+    method: &str,
+    path: &str,
 ) -> ApiResult<()> {
     let audit = upgrade_audit_context(admin, headers)?;
     let failed = result.is_err();
@@ -206,6 +258,7 @@ async fn record_upgrade_change<T>(
         );
         if let Err(error) = result {
             values.insert("errorCode".to_string(), json!(error.code.as_str()));
+            values.insert("reason".to_string(), json!(error.message));
         }
     }
     let builder = OperationEventBuilder::new(
@@ -218,7 +271,7 @@ async fn record_upgrade_change<T>(
     .target_type(target_kind)
     .target_id(target_id)
     .trace_id(&audit.trace_id)
-    .request("POST", "/api/v1/upgrades")
+    .request(method, path)
     .status(if failed {
         LogStatus::Failed
     } else {
@@ -239,6 +292,7 @@ async fn record_upgrade_change<T>(
 pub fn upgrades_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/releases/list", get(list_releases))
+        .route("/releases/channel", put(update_channel))
         .route("/releases/sync", post(sync_releases))
         .route("/releases/upload", post(upload_release))
         .route("/release/{version}/delete", delete(delete_release))
@@ -246,6 +300,7 @@ pub fn upgrades_router() -> Router<Arc<AppState>> {
             "/release/{version}/compatibility/check",
             post(check_suite_compatibility),
         )
+        .route("/plan/preflight", post(preflight))
         .route("/plan/create", post(create_plan))
         .route("/plan/latest", get(latest_plan))
         .route("/plan/{plan_id}/start", post(start_plan))

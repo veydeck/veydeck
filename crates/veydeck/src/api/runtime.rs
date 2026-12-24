@@ -70,6 +70,7 @@ pub struct RuntimeCallbackProbeResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollPayload {
+    pub target_triple: String,
     pub signing_public_key: String,
     pub enrollment_token: String,
     pub node: RuntimeNodePayload,
@@ -81,6 +82,7 @@ pub struct EnrollPayload {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPayload {
+    pub target_triple: String,
     pub sequence: i64,
     pub signature: String,
     pub agent_id: String,
@@ -548,6 +550,7 @@ pub async fn enroll(
     let result = node_runtime::enroll_node(
         &state.metadata_db,
         &payload.enrollment_token,
+        &payload.target_triple,
         payload
             .certificate_request
             .as_ref()
@@ -636,6 +639,7 @@ async fn verify_registration(
         &payload.agent_id,
         payload.sequence,
         &payload.command_credential,
+        &payload.target_triple,
     );
     key.verify(
         &statement,
@@ -678,7 +682,12 @@ pub async fn register(
             .module(LogModule::System)
             .target_type("agent")
             .target_id(&payload.agent_id);
-    let result = node_runtime::register_node(&state.metadata_db, &payload.agent_id).await;
+    let result = node_runtime::register_node(
+        &state.metadata_db,
+        &payload.agent_id,
+        &payload.target_triple,
+    )
+    .await;
     match result {
         Ok(result) => {
             store_command_access(
@@ -939,6 +948,13 @@ pub async fn download_upgrade_artifact(
             format!("attachment; filename=\"{}\"", artifact.file_name),
         )
         .header("x-veydeck-sha256", artifact.sha256)
+        .header(
+            "x-veydeck-signature",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                artifact.signature,
+            ),
+        )
         .body(Body::from(bytes))?;
     Ok(response)
 }
@@ -1188,11 +1204,13 @@ mod tests {
                     "test",
                     seq,
                     &credential,
+                    veydeck_upgrade::current_target_triple(),
                 ))
                 .as_ref(),
             )
         };
         let mut payload = RegisterPayload {
+            target_triple: veydeck_upgrade::current_target_triple().into(),
             sequence: 1,
             signature: sign(1),
             agent_id: "test".into(),
@@ -1204,6 +1222,9 @@ mod tests {
         };
         assert!(verify_registration(&pool, &payload).await.is_err());
         payload.command_credential = credential.clone();
+        payload.target_triple = "unknown".into();
+        assert!(verify_registration(&pool, &payload).await.is_err());
+        payload.target_triple = veydeck_upgrade::current_target_triple().into();
         verify_registration(&pool, &payload).await.unwrap();
         assert!(verify_registration(&pool, &payload).await.is_err());
         payload.sequence = 2;

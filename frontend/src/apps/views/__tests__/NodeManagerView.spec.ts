@@ -156,7 +156,9 @@ describe('NodeManagerView', () => {
         api: { status: 'passed', message: 'API 正常' },
       }) as never,
     )
-    vi.mocked(upgradesApi.listReleases).mockResolvedValue(response([]) as never)
+    vi.mocked(upgradesApi.listReleases).mockResolvedValue(
+      response({ includePrerelease: true, releases: [] }) as never,
+    )
   })
 
   it('新增节点校验在字段旁提示并聚焦首个错误，不重复弹出 Toast', async () => {
@@ -186,15 +188,18 @@ describe('NodeManagerView', () => {
       tags: [],
     })
     vi.mocked(upgradesApi.listReleases).mockResolvedValue(
-      response([
-        { version: '9.0.0', channel: 'stable', upgradeEligible: true, nodeSyncEligible: false },
-        {
-          version: '0.1.0-alpha.3',
-          channel: 'prerelease',
-          upgradeEligible: true,
-          nodeSyncEligible: true,
-        },
-      ]) as never,
+      response({
+        includePrerelease: true,
+        releases: [
+          { version: '9.0.0', channel: 'stable', upgradeEligible: true, nodeSyncEligible: false },
+          {
+            version: '0.1.0-alpha.3',
+            channel: 'prerelease',
+            upgradeEligible: true,
+            nodeSyncEligible: true,
+          },
+        ],
+      }) as never,
     )
     const plan = { plan: { planId: 'sync-plan' }, targets: [], events: [] }
     vi.mocked(upgradesApi.createPlan).mockResolvedValue(response(plan) as never)
@@ -231,9 +236,12 @@ describe('NodeManagerView', () => {
       tags: [],
     })
     vi.mocked(upgradesApi.listReleases).mockResolvedValue(
-      response([
-        { version: '9.0.0', channel: 'stable', upgradeEligible: true, nodeSyncEligible: false },
-      ]) as never,
+      response({
+        includePrerelease: true,
+        releases: [
+          { version: '9.0.0', channel: 'stable', upgradeEligible: true, nodeSyncEligible: false },
+        ],
+      }) as never,
     )
     const wrapper = mountView()
     await flushPromises()

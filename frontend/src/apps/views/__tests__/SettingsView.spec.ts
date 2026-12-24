@@ -15,6 +15,10 @@ const api = vi.hoisted(() => ({
   fetchSecurity: vi.fn(),
   updateSecurity: vi.fn(),
   listReleases: vi.fn(),
+  preflight: vi.fn(),
+  syncReleases: vi.fn(),
+  updateChannel: vi.fn(),
+  uploadRelease: vi.fn(),
   checkSuiteCompatibility: vi.fn(),
   createPlan: vi.fn(),
   startPlan: vi.fn(),
@@ -52,7 +56,10 @@ vi.mock('@/api/modules/security', () => ({
 vi.mock('@/api/modules/upgrades', () => ({
   upgradesApi: {
     listReleases: api.listReleases,
-    uploadRelease: vi.fn(),
+    uploadRelease: api.uploadRelease,
+    preflight: api.preflight,
+    syncReleases: api.syncReleases,
+    updateChannel: api.updateChannel,
     createPlan: api.createPlan,
     startPlan: api.startPlan,
     detail: vi.fn(),
@@ -110,6 +117,10 @@ const release = (version = '1.0.0') => ({
   upgradeEligible: true,
 })
 
+/** 构造带主控通道选择的版本列表。 */
+const catalog = (releases: unknown[], includePrerelease = true) =>
+  success({ includePrerelease, releases })
+
 const mountSettings = async (sectionStubs: Record<string, unknown> = {}) => {
   const router = createRouter({
     history: createMemoryHistory(),
@@ -134,6 +145,11 @@ const mountSettings = async (sectionStubs: Record<string, unknown> = {}) => {
         VeyCard: CardStub,
         VeyMenu: MenuStub,
         VeyButton: ButtonStub,
+        VeySwitch: {
+          props: ['modelValue', 'disabled'],
+          emits: ['update:modelValue'],
+          template: `<button :disabled="disabled" :aria-checked="modelValue" @click="$emit('update:modelValue', !modelValue)" />`,
+        },
         VeyTag: { template: '<span><slot /></span>' },
         VeyAlert: { props: ['title'], template: '<div>{{ title }}</div>' },
         ...sectionStubs,
@@ -152,7 +168,16 @@ describe('SettingsView', () => {
     api.fetchSecurity.mockResolvedValue(
       success({ safeEntry: '', safeEntryEnabled: false, passwordComplexity: false }),
     )
-    api.listReleases.mockResolvedValue(success([]))
+    api.listReleases.mockResolvedValue(catalog([]))
+    api.preflight.mockResolvedValue(
+      success({
+        nodes: [],
+        blockers: [],
+        targetVersion: '1.0.0',
+        currentVersion: '0.9.0',
+        compatibility: null,
+      }),
+    )
     api.checkSuiteCompatibility.mockResolvedValue(
       success({
         releaseVersion: '1.0.0',
@@ -231,7 +256,7 @@ describe('SettingsView', () => {
   it('版本列表失败可以重试，兼容性检测期间锁定版本变更', async () => {
     api.listReleases
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce(success([release()]))
+      .mockResolvedValueOnce(catalog([release()]))
     const wrapper = await mountSettings()
     await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
     await flushPromises()
@@ -339,7 +364,7 @@ describe('SettingsView', () => {
     expect(setIntervalSpy).not.toHaveBeenCalled()
   })
   it('纵向版本条目保留全部信息与直接可用的操作', async () => {
-    api.listReleases.mockResolvedValue(success([release()]))
+    api.listReleases.mockResolvedValue(catalog([release()]))
     const wrapper = await mountSettings()
     await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
     await flushPromises()
@@ -357,7 +382,7 @@ describe('SettingsView', () => {
   })
 
   it('套件检测结果展示在对应版本条目内', async () => {
-    api.listReleases.mockResolvedValue(success([release('1.0.0'), release('0.9.0')]))
+    api.listReleases.mockResolvedValue(catalog([release('1.0.0'), release('0.9.0')]))
     const wrapper = await mountSettings()
     await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
     await flushPromises()
@@ -375,14 +400,88 @@ describe('SettingsView', () => {
     wrapper.unmount()
   })
 
+  it('切换通道后立即应用主控目录，保存失败保留原选择且不触发同步', async () => {
+    api.listReleases.mockResolvedValue(catalog([release('1.0.0-beta.1')]))
+    api.updateChannel
+      .mockResolvedValueOnce(catalog([], false))
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountSettings()
+    await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
+    await flushPromises()
+    const toggle = wrapper.get('[data-ui="upgrade-include-prerelease"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(api.updateChannel).toHaveBeenCalledWith(false)
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(wrapper.find('[data-ui="upgrade-release-item"]').exists()).toBe(false)
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(api.updateChannel).toHaveBeenLastCalledWith(true)
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(api.syncReleases).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('同步 GitHub 后展示平台，预检失败时不创建草稿', async () => {
+    api.syncReleases.mockResolvedValue(
+      catalog([
+        {
+          ...release(),
+          source: 'github',
+          assets: JSON.stringify([{ targetTriple: 'linux-x86_64', signatureStatus: 'unknown' }]),
+        },
+      ]),
+    )
+    api.preflight.mockResolvedValue(
+      success({
+        nodes: [],
+        blockers: ['缺少制品'],
+        targetVersion: '1.0.0',
+        currentVersion: '0.9.0',
+        compatibility: null,
+      }),
+    )
+    const wrapper = await mountSettings()
+    await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-ui="upgrade-sync"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot="release-platform"]').text()).toContain('linux-x86_64')
+    api.listReleases.mockResolvedValue(catalog([release()]))
+    await wrapper.get('[data-ui="upgrade-release-start"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-slot="preflight-blocker"]').text()).toContain('缺少制品')
+    expect(api.createPlan).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('缺少外层校验文件时禁止上传', async () => {
+    const wrapper = await mountSettings()
+    await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
+    await flushPromises()
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      value: [new File(['archive'], 'veydeck-1.0.0-linux-x86_64.tar.gz')],
+    })
+    await input.trigger('change')
+    expect(wrapper.get('[data-ui="upgrade-upload-submit"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('完整显示选择的长文件名', async () => {
     const wrapper = await mountSettings()
     await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
     await flushPromises()
-    const filename =
-      'veydeck-0.1.0-alpha.3-linux-aarch64-custom-build-with-long-release-name.tar.gz'
+    const filename = 'veydeck-0.1.0-alpha.3-custom-build-with-long-release-name-linux-x86_64.tar.gz'
     const input = wrapper.get('input[type="file"]')
-    Object.defineProperty(input.element, 'files', { value: [new File(['package'], filename)] })
+    Object.defineProperty(input.element, 'files', {
+      value: [
+        new File(['signature'], filename + '.sig'),
+        new File(['package'], filename),
+        new File(['checksum'], filename + '.sha256'),
+      ],
+    })
     await input.trigger('change')
     expect(wrapper.get('[data-ui="upgrade-file-name"]').text()).toBe(filename)
     expect(wrapper.get('[data-ui="upgrade-upload-submit"]').attributes('disabled')).toBeUndefined()
@@ -390,7 +489,7 @@ describe('SettingsView', () => {
   })
 
   it('执行详情归组主控组件并保留完整错误与计划编号', async () => {
-    api.listReleases.mockResolvedValue(success([release()]))
+    api.listReleases.mockResolvedValue(catalog([release()]))
     const detail = {
       plan: {
         planId: 'plan-with-long-identifier-0123456789abcdef',

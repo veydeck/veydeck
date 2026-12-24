@@ -13,9 +13,10 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 0)}"
 BUILD_DATE="@$EPOCH"
 PUBLISHED_AT="$(TZ=UTC git log -1 --date=format-local:'%Y-%m-%dT%H:%M:%SZ' --format=%cd 2>/dev/null || echo "1970-01-01T00:00:00Z")"
-TARGET="x86_64-unknown-linux-musl"
+TARGET="$(uname -m)-unknown-linux-musl"
 RUST_TARGET="${VEYDECK_RUST_TARGET:-$TARGET}"
-TARGET_TRIPLE="${VEYDECK_TARGET_TRIPLE:-linux-x86_64}"
+TARGET_TRIPLE="${VEYDECK_TARGET_TRIPLE:-linux-$(uname -m)}"
+[[ "$RUST_TARGET" == "$TARGET" && "$TARGET_TRIPLE" == "linux-$(uname -m)" ]] || fail "expected native Linux musl target"
 BUILD_PROFILE="${VEYDECK_BUILD_PROFILE:-release}"
 BIN_DIR="$ROOT_DIR/target/$RUST_TARGET/$BUILD_PROFILE"
 OUT_FILE="$ROOT_DIR/target/veydeck-bundle.tar.gz"
@@ -45,11 +46,7 @@ mkdir -p "$STAGING_DIR/$BUNDLE_DIR_NAME/templates"
 
 cp "$ROOT_DIR/deploy/install.sh" "$STAGING_DIR/$BUNDLE_DIR_NAME/"
 
-if [[ -x "$BIN_DIR/veydeckctl" ]]; then
-  cp "$BIN_DIR/veydeckctl" "$STAGING_DIR/$BUNDLE_DIR_NAME/veydeckctl"
-elif [[ -x "$ROOT_DIR/deploy/veydeckctl" ]]; then
-  cp "$ROOT_DIR/deploy/veydeckctl" "$STAGING_DIR/$BUNDLE_DIR_NAME/"
-fi
+cp "$BIN_DIR/veydeckctl" "$STAGING_DIR/$BUNDLE_DIR_NAME/veydeckctl"
 
 TEMPLATE_SRC="$ROOT_DIR/deploy/templates"
 [[ -d "$TEMPLATE_SRC" ]] || fail "missing templates dir: $TEMPLATE_SRC"
@@ -158,4 +155,10 @@ tar \
   -czf "$OUT_FILE" \
   "$BUNDLE_DIR_NAME"
 
+sha_file "$OUT_FILE"
+rm -f "$OUT_FILE.sig"
+sign_file "$OUT_FILE"
+if [[ "$BUILD_PROFILE" == release ]]; then
+  "$SCRIPT_DIR/verify-release.sh" "$OUT_FILE" "$VEYDECK_VERSION" "$(uname -m)"
+fi
 echo "package done: $OUT_FILE"

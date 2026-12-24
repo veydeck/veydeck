@@ -1634,6 +1634,7 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
         Upgrades,
         false,
         [
+            "upgrade_channel_updated",
             "upgrade_releases_sync",
             "upgrade_release_upload",
             "upgrade_plan_created",

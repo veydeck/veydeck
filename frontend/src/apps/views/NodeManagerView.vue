@@ -1250,7 +1250,7 @@ const openUpgradeDialog = async () => {
   try {
     const res = await upgradesApi.listReleases()
     if (res.success && res.data) {
-      releases.value = res.data.filter((r) => r.nodeSyncEligible)
+      releases.value = res.data.releases.filter((r) => r.nodeSyncEligible)
       upgradeForm.targetVersion = releases.value[0]?.version ?? ''
     }
   } catch {

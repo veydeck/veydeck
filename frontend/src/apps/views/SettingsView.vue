@@ -8,6 +8,9 @@ import {
   upgradesApi,
   type SuiteCompatibilityReport,
   type UpgradePlanDetail,
+  type UpgradePreflight,
+  type UpgradeReleaseCatalog,
+  type UpgradeReleaseAsset,
   type UpgradeReleaseRecord,
   type UpgradeTargetRecord,
 } from '@/api/modules/upgrades'
@@ -26,6 +29,7 @@ import {
   VeyEmpty,
   VeyLoading,
   VeyTag,
+  VeySwitch,
 } from '@/components/ui'
 import SettingsLoading from './settings/SettingsLoading.vue'
 import AboutSettings from './settings/AboutSettings.vue'
@@ -75,7 +79,24 @@ const compatibilityCheckingVersion = ref('')
 const compatibilityReport = ref<SuiteCompatibilityReport | null>(null)
 
 // 上传与回显相关变量
-const uploadFile = ref<File | null>(null)
+const uploadSet = ref<{
+  file: File
+  checksum: File
+  signature: File
+  version: string
+  platform: string
+} | null>(null)
+const preflight = ref<UpgradePreflight | null>(null)
+const preflightVersion = ref('')
+const syncing = ref(false)
+const includePrerelease = ref(false)
+const savingChannel = ref(false)
+
+/** 只展示完整版本包，各组件和校验附件不单独列出。 */
+function releasePlatforms(release: UpgradeReleaseRecord): UpgradeReleaseAsset[] {
+  const assets: UpgradeReleaseAsset[] = JSON.parse(release.assets || '[]')
+  return assets.filter((asset) => asset.targetTriple && !asset.component)
+}
 const uploadProgress = ref(0)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isValidating = ref(false)
@@ -98,6 +119,9 @@ const upgradeProgressPercent = computed(() => {
 
 const upgradeBusy = computed(
   () =>
+    !!preflightVersion.value ||
+    syncing.value ||
+    savingChannel.value ||
     !!deletingVersion.value ||
     upgradeLoading.value ||
     upgradeUploading.value ||
@@ -376,6 +400,34 @@ const savePassword = async () => {
   }
 }
 
+/** 切换通道后只保留仍可见的选择。 */
+function applyCatalog(catalog: UpgradeReleaseCatalog) {
+  includePrerelease.value = catalog.includePrerelease
+  upgradeReleases.value = catalog.releases
+  releasesLoaded.value = true
+  releaseLoadFailed.value = false
+  if (!catalog.releases.some((release) => release.version === selectedUpgradeVersion.value)) {
+    selectedUpgradeVersion.value = catalog.releases[0]?.version || ''
+  }
+}
+
+/** 以主控保存结果为准，失败时保留原通道和检查结果。 */
+async function updateChannel(include: boolean) {
+  if (upgradeBusy.value || !releasesLoaded.value) return
+  savingChannel.value = true
+  try {
+    const response = await upgradesApi.updateChannel(include)
+    if (!response.success || !response.data) throw new Error(response.message)
+    applyCatalog(response.data)
+    preflight.value = null
+    compatibilityReport.value = null
+  } catch {
+    toastStore.error(t('app.settings.upgrade.channelFailed'))
+  } finally {
+    savingChannel.value = false
+  }
+}
+
 /** 读取失败时保留现有列表，允许手动重试。 */
 const loadUpgradeReleases = async () => {
   if (upgradeLoading.value) return
@@ -388,9 +440,7 @@ const loadUpgradeReleases = async () => {
       toastStore.error(response.message || t('app.settings.upgrade.loadFailed'))
       return
     }
-    upgradeReleases.value = response.data
-    releasesLoaded.value = true
-    selectedUpgradeVersion.value ||= upgradeReleases.value[0]?.version || ''
+    applyCatalog(response.data)
   } catch {
     releaseLoadFailed.value = true
     toastStore.error(t('app.settings.upgrade.loadFailed'))
@@ -399,28 +449,68 @@ const loadUpgradeReleases = async () => {
   }
 }
 
+/** 手动刷新时清除之前的预检结论，防止与新制品状态并列。 */
+async function refreshReleaseList() {
+  if (upgradeBusy.value) return
+  await loadUpgradeReleases()
+  if (!releaseLoadFailed.value) {
+    preflight.value = null
+    compatibilityReport.value = null
+  }
+}
+
+/** 同步远端目录后保留当前列表位置，清除过期的检查结果。 */
+async function syncReleases() {
+  if (upgradeBusy.value) return
+  syncing.value = true
+  try {
+    const response = await upgradesApi.syncReleases()
+    if (!response.success || !response.data) throw new Error(response.message)
+    applyCatalog(response.data)
+    preflight.value = null
+    compatibilityReport.value = null
+  } catch {
+    toastStore.error(t('app.settings.upgrade.syncFailed'))
+  } finally {
+    syncing.value = false
+  }
+}
+
 const triggerFileSelect = () => {
   fileInputRef.value?.click()
 }
 
+/** 按完整文件名关联三件套，不依赖系统文件选择顺序。 */
 const onUpgradeFileChange = (event: Event) => {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0] ?? null
-  if (file) {
-    const fileName = file.name.toLowerCase()
-    if (!fileName.endsWith('.tar.gz') && !fileName.endsWith('.tgz')) {
-      toastStore.error(t('app.settings.upgrade.invalidFormat'))
-      uploadFile.value = null
-      input.value = ''
-      return
-    }
+  const files = Array.from(input.files || [])
+  input.value = ''
+  const file = files.find((item) => item.name.endsWith('.tar.gz'))
+  const match = file?.name.match(
+    /^veydeck-(\d+\.\d+\.\d+(?:-[\w.-]+)?)-(linux-(?:x86_64|aarch64))\.tar\.gz$/,
+  )
+  const checksum = files.find((item) => item.name === file?.name + '.sha256')
+  const signature = files.find((item) => item.name === file?.name + '.sig')
+  if (
+    files.length !== 3 ||
+    !file ||
+    !match ||
+    !checksum ||
+    !signature ||
+    checksum.size > 16384 ||
+    signature.size > 16384
+  ) {
+    uploadSet.value = null
+    toastStore.error(t('app.settings.upgrade.invalidFormat'))
+    return
   }
-  uploadFile.value = file
+  uploadSet.value = { file, checksum, signature, version: match[1]!, platform: match[2]! }
 }
 
+/** 只读取两个小附件的文本，完整包交由浏览器直接流式上传。 */
 const uploadUpgradeRelease = async () => {
   if (upgradeBusy.value) return
-  if (!uploadFile.value) {
+  if (!uploadSet.value) {
     toastStore.error(t('app.settings.upgrade.selectFile'))
     return
   }
@@ -429,7 +519,13 @@ const uploadUpgradeRelease = async () => {
   uploadProgress.value = 0
   try {
     const formData = new FormData()
-    formData.append('file', uploadFile.value)
+    const { file, checksum, signature, version, platform } = uploadSet.value
+    formData.append('version', version)
+    formData.append('targetTriple', platform)
+    formData.append('channel', version.includes('-') ? 'prerelease' : 'stable')
+    formData.append('sha256', await checksum.text())
+    formData.append('signature', await signature.text())
+    formData.append('file', file)
 
     const response = await upgradesApi.uploadRelease(formData, (progressEvent) => {
       if (progressEvent.total) {
@@ -443,18 +539,22 @@ const uploadUpgradeRelease = async () => {
     if (!response.success) {
       const msg = response.message || 'app.settings.upgrade.uploadFailed'
       toastStore.error(te(msg) ? t(msg) : msg)
+      await loadUpgradeReleases()
       return
     }
 
-    toastStore.success(t('app.settings.upgrade.uploadSuccess'))
     compatibilityReport.value = null
-
+    preflight.value = null
     await loadUpgradeReleases()
-    if (response.data?.version) {
+    const hidden = version.includes('-') && !includePrerelease.value
+    toastStore.success(
+      t(hidden ? 'app.settings.upgrade.uploadHidden' : 'app.settings.upgrade.uploadSuccess'),
+    )
+    if (!hidden && response.data?.version) {
       selectedUpgradeVersion.value = response.data.version
     }
     // 上传成功后清空选择的文件
-    uploadFile.value = null
+    uploadSet.value = null
     if (fileInputRef.value) {
       fileInputRef.value.value = ''
     }
@@ -542,10 +642,43 @@ const isTargetVersionEligible = (targetVersion: string) => {
   return release?.upgradeEligible ?? false
 }
 
+/** 预检无阻断时才展示确认窗口，仍由主控在启动时重新检查。 */
 const startUpgradeForVersion = async (version: string) => {
   if (upgradeBusy.value) return
+  preflightVersion.value = version
+  preflight.value = null
+  try {
+    const response = await upgradesApi.preflight({
+      targetVersion: version,
+      component: 'cluster',
+      includeOffline: true,
+    })
+    if (!response.success || !response.data) throw new Error(response.message)
+    preflight.value = response.data
+    compatibilityReport.value = response.data.compatibility
+    await loadUpgradeReleases()
+    if (response.data.blockers.length) return
+  } catch {
+    toastStore.error(t('app.settings.upgrade.preflightFailed'))
+    return
+  } finally {
+    preflightVersion.value = ''
+  }
+  const summary = preflight.value.nodes
+    .map((node) =>
+      [
+        node.name,
+        node.targetTriple,
+        t(node.online ? 'app.settings.upgrade.online' : 'app.settings.upgrade.offline'),
+      ].join(' · '),
+    )
+    .join('\n')
   const confirmed = await showConfirmation(
-    t('app.settings.upgrade.startConfirm', { version }),
+    [
+      preflight.value.currentVersion + ' → ' + version,
+      summary,
+      t('app.settings.upgrade.startConfirm', { version }),
+    ].join('\n'),
     t('app.settings.upgrade.start'),
     t('common.confirm'),
     t('common.cancel'),
@@ -569,6 +702,7 @@ const checkSuiteCompatibility = async (version: string) => {
       return
     }
     compatibilityReport.value = response.data
+    await loadUpgradeReleases()
   } catch {
     toastStore.error(t('app.settings.upgrade.compatibilityCheckFailed'))
   } finally {
@@ -602,6 +736,7 @@ const deleteReleaseForVersion = async (version: string) => {
     const response = await upgradesApi.deleteRelease(version)
     if (response.success) {
       upgradeReleases.value = upgradeReleases.value.filter((item) => item.version !== version)
+      if (preflight.value?.targetVersion === version) preflight.value = null
       if (compatibilityReport.value?.releaseVersion === version) compatibilityReport.value = null
       toastStore.success(t('app.settings.upgrade.deleteSuccess'))
       await loadUpgradeReleases()
@@ -832,6 +967,31 @@ onBeforeUnmount(() => {
             <div v-if="!upgradePlan" class="upgrade-main-flow">
               <div class="upgrade-toolbar">
                 <h3 class="sub-title">{{ t('app.settings.upgrade.releases') }}</h3>
+                <VeySwitch
+                  data-ui="upgrade-include-prerelease"
+                  :model-value="includePrerelease"
+                  :active-text="t('app.settings.upgrade.includePrerelease')"
+                  :aria-label="t('app.settings.upgrade.includePrerelease')"
+                  :disabled="upgradeBusy || !releasesLoaded"
+                  @update:model-value="updateChannel"
+                />
+                <VeyButton
+                  type="secondary"
+                  size="small"
+                  data-ui="upgrade-sync"
+                  :loading="syncing"
+                  :disabled="upgradeBusy"
+                  @click="syncReleases"
+                  >{{ t('app.settings.upgrade.sync') }}</VeyButton
+                >
+                <VeyButton
+                  type="secondary"
+                  size="small"
+                  data-ui="upgrade-refresh"
+                  :disabled="upgradeBusy"
+                  @click="refreshReleaseList"
+                  >{{ t('common.refresh') }}</VeyButton
+                >
                 <VeyButton
                   type="secondary"
                   size="small"
@@ -846,7 +1006,8 @@ onBeforeUnmount(() => {
                 <input
                   ref="fileInputRef"
                   type="file"
-                  accept=".tgz,.tar.gz"
+                  multiple
+                  accept=".tar.gz,.sha256,.sig"
                   :disabled="upgradeBusy"
                   style="display: none"
                   @change="onUpgradeFileChange"
@@ -859,10 +1020,10 @@ onBeforeUnmount(() => {
                     }}</span>
                     <span
                       class="upload-file-name"
-                      :class="{ 'is-empty': !uploadFile }"
+                      :class="{ 'is-empty': !uploadSet }"
                       data-ui="upgrade-file-name"
                     >
-                      {{ uploadFile?.name || t('app.settings.upgrade.noFileSelected') }}
+                      {{ uploadSet?.file.name || t('app.settings.upgrade.noFileSelected') }}
                     </span>
                   </div>
                   <div class="upload-actions">
@@ -879,7 +1040,7 @@ onBeforeUnmount(() => {
                     <VeyButton
                       type="primary"
                       :loading="upgradeUploading && !isValidating"
-                      :disabled="!uploadFile || upgradeBusy"
+                      :disabled="!uploadSet || upgradeBusy"
                       data-ui="upgrade-upload-submit"
                       @click="uploadUpgradeRelease"
                     >
@@ -932,12 +1093,28 @@ onBeforeUnmount(() => {
                               : t('app.settings.upgrade.prereleaseChannel')
                           }}
                         </VeyTag>
+                        <VeyTag data-slot="release-source">{{
+                          release.source === 'github'
+                            ? 'GitHub'
+                            : t('app.settings.upgrade.localUpload')
+                        }}</VeyTag>
+                        <VeyTag
+                          v-for="asset in releasePlatforms(release)"
+                          :key="asset.name"
+                          :type="statusTagType(asset.signatureStatus)"
+                          data-slot="release-platform"
+                          >{{ asset.targetTriple }} ·
+                          {{ verificationLabel(asset.signatureStatus || 'unknown') }}</VeyTag
+                        >
                       </div>
                       <div class="release-actions">
                         <VeyButton
                           size="small"
                           type="primary"
-                          :loading="upgradeStarting && selectedUpgradeVersion === release.version"
+                          :loading="
+                            preflightVersion === release.version ||
+                            (upgradeStarting && selectedUpgradeVersion === release.version)
+                          "
                           :disabled="!isTargetVersionEligible(release.version) || upgradeBusy"
                           data-ui="upgrade-release-start"
                           @click="startUpgradeForVersion(release.version)"
@@ -990,6 +1167,34 @@ onBeforeUnmount(() => {
                         </dd>
                       </div>
                     </dl>
+                    <div
+                      v-if="preflight?.targetVersion === release.version"
+                      data-ui="upgrade-preflight"
+                      aria-live="polite"
+                    >
+                      <strong>{{ preflight.currentVersion }} → {{ release.version }}</strong>
+                      <div
+                        v-for="node in preflight.nodes"
+                        :key="node.nodeId"
+                        data-slot="preflight-node"
+                      >
+                        {{ node.name }} · {{ node.targetTriple || '—' }} ·
+                        {{
+                          t(
+                            node.online
+                              ? 'app.settings.upgrade.online'
+                              : 'app.settings.upgrade.offline',
+                          )
+                        }}
+                      </div>
+                      <div
+                        v-for="reason in preflight.blockers"
+                        :key="reason"
+                        data-slot="preflight-blocker"
+                      >
+                        {{ reason }}
+                      </div>
+                    </div>
                     <div
                       v-if="compatibilityReport?.releaseVersion === release.version"
                       class="compatibility-report"
@@ -1389,9 +1594,17 @@ onBeforeUnmount(() => {
 }
 
 .upgrade-toolbar .sub-title {
-  margin: 0;
+  margin: 0 auto 0 0;
 }
 
+[data-ui='upgrade-preflight'] {
+  overflow-wrap: anywhere;
+  display: grid;
+  gap: var(--vdl-space-1);
+}
+[data-slot='preflight-blocker'] {
+  color: var(--vdl-danger);
+}
 .upload-file-summary {
   flex: 1 1 200px;
   min-width: 0;

@@ -16,6 +16,7 @@ pub struct UpgradeAsset {
     pub target_triple: Option<String>,
     pub sha256: Option<String>,
     pub signature_name: Option<String>,
+    pub signature_sha256: Option<String>,
     pub signature_status: Option<String>,
 }
 
@@ -222,24 +223,6 @@ pub async fn get_release_by_version(
     .await
 }
 
-/// 更新发布版本声明支持的套件平台契约版本。
-pub async fn update_release_suite_contract_versions(
-    pool: &DbPool,
-    version: &str,
-    supported_versions: &str,
-    suite_entry_https: bool,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE upgrade_releases SET supported_suite_contract_versions = ?, suite_entry_https = ? WHERE version = ?",
-    )
-    .bind(supported_versions)
-    .bind(suite_entry_https)
-    .bind(version)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// 根据版本删除同步的发布版本。
 pub async fn delete_release_by_version(pool: &DbPool, version: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM upgrade_releases WHERE version = ?")
@@ -250,7 +233,10 @@ pub async fn delete_release_by_version(pool: &DbPool, version: &str) -> sqlx::Re
 }
 
 /// 写入升级计划。
-pub async fn insert_plan(pool: &DbPool, record: &UpgradePlanRecord) -> sqlx::Result<()> {
+pub async fn insert_plan<'e>(
+    pool: impl Executor<'e, Database = Sqlite>,
+    record: &UpgradePlanRecord,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO upgrade_plans (
@@ -344,7 +330,10 @@ pub async fn update_plan_status(
 }
 
 /// 写入升级目标。
-pub async fn insert_target(pool: &DbPool, record: &UpgradeTargetRecord) -> sqlx::Result<()> {
+pub async fn insert_target<'e>(
+    pool: impl Executor<'e, Database = Sqlite>,
+    record: &UpgradeTargetRecord,
+) -> sqlx::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO upgrade_targets (

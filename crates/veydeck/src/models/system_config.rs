@@ -14,6 +14,29 @@ pub async fn ensure_system_config(pool: &DbPool) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// 首次启动确定升级通道，后续启动不得覆盖管理员已保存的选择。
+pub async fn initialize_upgrade_channel(pool: &DbPool, include: bool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE system_config SET upgrade_include_prerelease=? WHERE id=1 AND upgrade_include_prerelease IS NULL")
+        .bind(include).execute(pool).await?;
+    Ok(())
+}
+
+/// 读取全局升级通道，所有管理员与节点共用。
+pub async fn include_prerelease(pool: &DbPool) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT upgrade_include_prerelease FROM system_config WHERE id=1")
+        .fetch_one(pool)
+        .await
+}
+
+/// 仅更新通道，保留版本记录、制品缓存与历史计划。
+pub async fn set_include_prerelease(pool: &DbPool, include: bool) -> sqlx::Result<()> {
+    sqlx::query("UPDATE system_config SET upgrade_include_prerelease=? WHERE id=1")
+        .bind(include)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// 更新安全入口与密码复杂度配置。
 pub async fn update_security_settings(
     pool: &DbPool,

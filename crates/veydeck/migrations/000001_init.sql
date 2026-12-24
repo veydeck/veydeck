@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS suite_index (
 );
 
 CREATE TABLE IF NOT EXISTS system_config (
+    -- 仅首次启动按主控版本或指定通道初始化，后续保留管理员的选择。
+    upgrade_include_prerelease INTEGER CHECK (upgrade_include_prerelease IN (0,1)),
     suite_test_channel INTEGER NOT NULL DEFAULT 0 CHECK (suite_test_channel IN (0,1)),
     suite_online_enabled INTEGER NOT NULL DEFAULT 1 CHECK (suite_online_enabled IN (0,1)),
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -140,6 +142,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     desired_role TEXT,
     schedulable INTEGER NOT NULL DEFAULT 1 CHECK (schedulable IN (0, 1)),
     metadata TEXT NOT NULL DEFAULT '{}',
+    -- 平台信息只由注册流程写入，离线后保留，不允许编辑节点资料时覆盖。
+    upgrade_platform TEXT CHECK (upgrade_platform IN ('linux-x86_64', 'linux-aarch64')),
     registered_at TEXT,
     last_seen_at TEXT,
     last_probe_at TEXT,

@@ -23,8 +23,8 @@ pub struct UpgradePrepareRequest {
     pub target_id: String,
     pub target_version: String,
     pub asset_url: String,
-    pub sha256: Option<String>,
-    pub signature: Option<String>,
+    pub sha256: String,
+    pub target_triple: String,
 }
 
 /// Agent 升级应用请求。
@@ -159,6 +159,7 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
     let response = match client.get(&payload.asset_url).send().await {
         Ok(response) => response,
         Err(err) => {
+            let err = err.without_url();
             let detail = format!("failed to download upgrade asset: {err}");
             tracing::warn!(
                 plan_id = %payload.plan_id,
@@ -192,19 +193,27 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
         return Err(AgentError::BadRequest(detail).into());
     }
 
+    use base64::Engine;
+    let digest_matches = response
+        .headers()
+        .get("x-veydeck-sha256")
+        .and_then(|v| v.to_str().ok())
+        == Some(payload.sha256.as_str());
     let header_signature = response
         .headers()
         .get("x-veydeck-signature")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+        .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some(signature) = header_signature.filter(|_| digest_matches) else {
+        let err = AgentError::BadRequest("invalid upgrade checksum or signature headers".into());
+        persist_failed_prepare_state(&mut current_state, err.to_string()).await;
+        return Err(err.into());
+    };
 
     let total_size = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
-    let mut bytes = Vec::with_capacity(if total_size > 0 {
-        total_size as usize
-    } else {
-        1024 * 1024
-    });
+    let mut bytes = Vec::with_capacity(total_size.min(1024 * 1024) as usize);
     let mut stream = response.bytes_stream();
     use futures_util::StreamExt;
     let mut last_percent = 0;
@@ -224,6 +233,11 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
                 return Err(AgentError::Internal(detail).into());
             }
         };
+        if bytes.len() + chunk.len() > 256 * 1024 * 1024 {
+            let err = AgentError::BadRequest("upgrade component too large".into());
+            persist_failed_prepare_state(&mut current_state, err.to_string()).await;
+            return Err(err.into());
+        }
         bytes.extend_from_slice(&chunk);
         downloaded += chunk.len() as u64;
         let percent = (downloaded * 100).checked_div(total_size).unwrap_or(0) as u32;
@@ -262,25 +276,9 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
     current_state.updated_at = chrono::Utc::now().to_rfc3339();
     save_state(&current_state).await?;
 
-    if let Some(expected) = payload.sha256.as_deref()
-        && let Err(err) = verify_sha256(&bytes, expected)
+    if let Err(err) =
+        verify_sha256(&bytes, &payload.sha256).and_then(|_| verify_signature(&bytes, &signature))
     {
-        persist_failed_prepare_state(&mut current_state, err.to_string()).await;
-        return Err(err.into());
-    }
-    let signature = match payload
-        .signature
-        .as_deref()
-        .or(header_signature.as_deref())
-        .ok_or_else(|| AgentError::BadRequest("upgrade asset signature is required".to_string()))
-    {
-        Ok(signature) => signature,
-        Err(err) => {
-            persist_failed_prepare_state(&mut current_state, err.to_string()).await;
-            return Err(err.into());
-        }
-    };
-    if let Err(err) = verify_signature(&bytes, signature) {
         persist_failed_prepare_state(&mut current_state, err.to_string()).await;
         return Err(err.into());
     }
@@ -292,7 +290,16 @@ pub async fn prepare(payload: UpgradePrepareRequest) -> ApiResult<AgentUpgradeSt
     let binary = match extract_named_file_from_tar_gz(&bytes, "veydeck-agent")
         .map_err(|err| AgentError::BadRequest(err.to_string()))
     {
-        Ok(binary) => binary,
+        Ok(binary) => {
+            if let Err(err) = veydeck_upgrade::target_triple::validate_binary_platform(
+                &binary,
+                &payload.target_triple,
+            ) {
+                persist_failed_prepare_state(&mut current_state, err.to_string()).await;
+                return Err(AgentError::BadRequest(err.to_string()).into());
+            }
+            binary
+        }
         Err(err) => {
             persist_failed_prepare_state(&mut current_state, err.to_string()).await;
             return Err(err.into());
@@ -473,6 +480,13 @@ fn validate_prepare_payload(payload: &UpgradePrepareRequest) -> Result<(), Agent
     {
         return Err(AgentError::BadRequest(
             "planId, targetId and targetVersion are required".to_string(),
+        ));
+    }
+    if payload.target_triple != veydeck_upgrade::current_target_triple()
+        || veydeck_upgrade::checksum::normalize_sha256(&payload.sha256).is_err()
+    {
+        return Err(AgentError::BadRequest(
+            "invalid upgrade platform or checksum".into(),
         ));
     }
     if !payload.asset_url.starts_with("https://") {

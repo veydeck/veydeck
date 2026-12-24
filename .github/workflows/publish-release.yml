@@ -10,23 +10,23 @@ on:
         required: true
         default: 0.1.0-alpha.1
         type: string
-      rust_target:
-        description: Rust target triple
-        required: true
-        default: x86_64-unknown-linux-musl
-        type: string
-      target_triple:
-        description: Release asset target name
-        required: true
-        default: linux-x86_64
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      exists: ${{ steps.source.outputs.exists }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -61,6 +61,8 @@ jobs:
             fi
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -101,7 +103,7 @@ jobs:
 
       - name: Setup Rust
         env:
-          RUST_TARGET: ${{ inputs.rust_target }}
+          RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
         shell: bash
         run: |
           rustup show active-toolchain
@@ -118,28 +120,52 @@ jobs:
 
       - name: Build release package
         env:
-          VEYDECK_RUST_TARGET: ${{ inputs.rust_target }}
-          VEYDECK_TARGET_TRIPLE: ${{ inputs.target_triple }}
+          VEYDECK_RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
+          VEYDECK_TARGET_TRIPLE: linux-${{ matrix.arch }}
           VEYDECK_SIGNING_PRIVATE_KEY: ${{ secrets.VEYDECK_SIGNING_PRIVATE_KEY }}
           VEYDECK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.VEYDECK_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: ./scripts/build-release.sh
 
-      - name: Resolve release asset
-        id: asset
+      - name: Verify signed native upgrade
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          TARGET_TRIPLE: ${{ inputs.target_triple }}
-        shell: bash
+          VEYDECK_TEST_PACKAGE: ${{ github.workspace }}/target/veydeck-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz
         run: |
-          ASSET="target/veydeck-$RELEASE_VERSION-$TARGET_TRIPLE.tar.gz"
-          if [[ ! -f "$ASSET" ]]; then
-            echo "Release asset not found: $ASSET"
-            exit 1
-          fi
-          echo "path=$ASSET" >> "$GITHUB_OUTPUT"
+          export VEYDECK_DEV_HOME="$(mktemp -d)"
+          cargo test -p veydeck --bin veydeck signed_native_release_round_trip -- --ignored
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: target/veydeck-${{ inputs.version }}-linux-${{ matrix.arch }}.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Verify release sets
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          for arch in x86_64 aarch64; do
+            ./scripts/verify-release.sh "dist/veydeck-$VERSION-linux-$arch.tar.gz" "$VERSION" "$arch"
+          done
 
       - name: Ensure release tag
-        if: steps.source.outputs.exists != 'true'
+        if: needs.build.outputs.exists != 'true'
         env:
           RELEASE_TAG: ${{ inputs.version }}
         shell: bash
@@ -162,7 +188,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.version }}
-          RELEASE_ASSET: ${{ steps.asset.outputs.path }}
         shell: bash
         run: |
           RELEASE_FLAGS=()
@@ -170,7 +195,7 @@ jobs:
             RELEASE_FLAGS+=(--prerelease)
           fi
 
-          gh release create "$RELEASE_TAG" "$RELEASE_ASSET" \
+          gh release create "$RELEASE_TAG" dist/veydeck-"$RELEASE_VERSION"-linux-{x86_64,aarch64}.tar.gz{,.sha256,.sig} \
             --verify-tag \
             --title "Veydeck $RELEASE_VERSION" \
             --notes "Veydeck $RELEASE_VERSION" \

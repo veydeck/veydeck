@@ -68,6 +68,10 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if let Err(err) = veydeck_upgrade::signature::validate_release_key() {
+        eprintln!("{err}");
+        return std::process::ExitCode::FAILURE;
+    }
     let _args = Cli::parse();
 
     load_env();
@@ -184,6 +188,7 @@ fn load_env() {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EnrollRequest {
+    target_triple: &'static str,
     signing_public_key: String,
     enrollment_token: String,
     node: RuntimeNode,
@@ -195,6 +200,7 @@ struct EnrollRequest {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RegisterRequest {
+    target_triple: &'static str,
     sequence: i64,
     signature: String,
     agent_id: String,
@@ -518,6 +524,7 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&EnrollRequest {
+                target_triple: veydeck_upgrade::current_target_triple(),
                 signing_public_key: hex::encode(key.public_key().as_ref()),
                 enrollment_token: token.to_owned(),
                 node: node.clone(),
@@ -550,8 +557,12 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
         };
         let (sequence, signature) = if identity.mode == AgentMode::Remote {
             let (key, seq) = reverse_connection::identity(pool).await?;
-            let statement =
-                veydeck_transport::registration_statement(&agent_id, seq, &command_credential);
+            let statement = veydeck_transport::registration_statement(
+                &agent_id,
+                seq,
+                &command_credential,
+                veydeck_upgrade::current_target_triple(),
+            );
             (seq, hex::encode(key.sign(&statement).as_ref()))
         } else {
             (0, String::new())
@@ -562,6 +573,7 @@ async fn establish_runtime_session(pool: &DbPool) -> anyhow::Result<RuntimeSessi
                 veydeck_url.trim_end_matches('/')
             ))
             .json(&RegisterRequest {
+                target_triple: veydeck_upgrade::current_target_triple(),
                 sequence,
                 signature,
                 agent_id,

@@ -1,23 +1,26 @@
 //! 在线升级服务：同步发布版本、创建计划并驱动目标状态。
 
+mod packages;
+mod preflight;
 use crate::models::node_provisioning::get_node_provisioning_by_node_id;
 use crate::models::node_runtime_client::NodeRuntimeClient;
 use crate::models::node_sessions::get_active_session_by_node_id;
 use crate::models::nodes::list_nodes;
+use crate::models::system_config;
 use crate::models::upgrades::{
     UpgradeArtifactTokenRecord, UpgradeAsset, UpgradeEventRecord, UpgradePlanRecord,
     UpgradeReleaseRecord, UpgradeTargetRecord, count_targets_by_plan, count_targets_by_plan_status,
     get_artifact_token_by_hash, get_plan, get_release_by_version, insert_artifact_token,
     insert_event, insert_plan, insert_target, list_events_by_plan, list_releases,
     list_schedulable_targets, list_targets_by_plan, mark_target_failed, update_plan_status,
-    update_release_suite_contract_versions, update_target_status, update_targets_status,
-    upsert_release,
+    update_target_status, update_targets_status, upsert_release,
 };
 use crate::state::DbPool;
 use crate::types::{ApiError, ApiResult, new_uuid_v7};
 use axum::extract::Multipart;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use flate2::read::GzDecoder;
+pub use preflight::preflight_plan;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+
 use veydeck_api::response::ApiResponse as RuntimeApiResponse;
 use veydeck_upgrade::{
     COMPONENT_AGENT, COMPONENT_CONTROLLER, component_artifact_names, compute_file_sha256,
@@ -37,14 +41,6 @@ use veydeck_upgrade::{
 
 /// 区分主控进程实例，防止同版本覆盖时将发起重启的进程判定为新进程。
 static CONTROLLER_PROCESS_TOKEN: LazyLock<String> = LazyLock::new(new_uuid_v7);
-/// 在主控入口记录启动时间，为旧版升级事件提供进程切换依据。
-static CONTROLLER_PROCESS_STARTED_AT: LazyLock<DateTime<Utc>> = LazyLock::new(Utc::now);
-
-/// 必须在服务启动前初始化，避免首次恢复时才记录时间而误判同一进程。
-pub fn initialize_controller_process_identity() {
-    LazyLock::force(&CONTROLLER_PROCESS_STARTED_AT);
-    LazyLock::force(&CONTROLLER_PROCESS_TOKEN);
-}
 
 /// 串行化计划启动与版本包变更，保证执行期间读取的签名包不会被替换。
 static RELEASE_ARTIFACT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -151,8 +147,6 @@ pub struct CachedUpgradeArtifact {
     pub sha256: String,
     pub binary_sha256: String,
     pub signature: String,
-    pub signature_path: PathBuf,
-    pub target_triple: String,
 }
 
 /// Agent 升级 API 请求。
@@ -163,8 +157,8 @@ struct AgentUpgradePrepareRequest {
     target_id: String,
     target_version: String,
     asset_url: String,
-    sha256: Option<String>,
-    signature: Option<String>,
+    sha256: String,
+    target_triple: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,6 +195,7 @@ struct AgentSystemSummary {
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
+    draft: bool,
     tag_name: String,
     html_url: String,
     prerelease: bool,
@@ -216,10 +211,34 @@ struct GithubAsset {
     content_type: Option<String>,
 }
 
-/// 查询本地已同步发布版本。
-pub async fn list_synced_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeReleaseView>> {
-    let releases = list_releases(pool).await?;
-    Ok(releases.into_iter().map(build_release_view).collect())
+/// 同时返回通道与匹配的版本，避免界面分别读取时出现不一致。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseCatalog {
+    pub include_prerelease: bool,
+    pub releases: Vec<UpgradeReleaseView>,
+}
+
+/// 查询可见版本，保留隐藏版本供已创建的计划继续执行。
+pub async fn list_synced_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
+    let include_prerelease = system_config::include_prerelease(pool).await?;
+    let releases = list_releases(pool)
+        .await?
+        .into_iter()
+        .filter(|release| include_prerelease || release.channel == "stable")
+        .map(build_release_view)
+        .collect();
+    Ok(ReleaseCatalog {
+        include_prerelease,
+        releases,
+    })
+}
+
+/// 与同步入库串行执行，避免关闭通道后仍导入预发布版本。
+pub async fn update_release_channel(pool: &DbPool, include: bool) -> ApiResult<ReleaseCatalog> {
+    let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    system_config::set_include_prerelease(pool, include).await?;
+    list_synced_releases(pool).await
 }
 
 /// 检测目标版本与当前已安装套件实例的平台契约兼容性。
@@ -228,18 +247,29 @@ pub async fn check_suite_compatibility(
     version: &str,
     payload: SuiteCompatibilityCheckPayload,
 ) -> ApiResult<SuiteCompatibilityReport> {
+    let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    check_compatibility_locked(pool, version, payload).await
+}
+
+/// 预检已持有制品锁，避免首次获取兼容性声明时重复加锁。
+async fn check_compatibility_locked(
+    pool: &DbPool,
+    version: &str,
+    payload: SuiteCompatibilityCheckPayload,
+) -> ApiResult<SuiteCompatibilityReport> {
     let version = normalize_version(version)?;
     let release = get_release_by_version(pool, &version)
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("release {version} is not synced")))?;
-    let mut supported = serde_json::from_str::<Vec<u32>>(
-        &release.supported_suite_contract_versions,
-    )
-    .map_err(|err| ApiError::Internal(format!("failed to parse release compatibility: {err}")))?;
-    let mut https = release.suite_entry_https;
-    if supported.is_empty() && release.source == "github" {
-        (supported, https) = resolve_github_release_compatibility(pool, &release).await?;
-    }
+    let release = if release.supported_suite_contract_versions == "[]" && release.source == "github"
+    {
+        prepare_platform(pool, &version, current_target_triple()).await?
+    } else {
+        release
+    };
+    let supported = serde_json::from_str::<Vec<u32>>(&release.supported_suite_contract_versions)
+        .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let https = release.suite_entry_https;
     validate_supported_suite_contract_versions(&supported)?;
 
     let requested_nodes = payload
@@ -335,62 +365,8 @@ pub async fn check_suite_compatibility(
     })
 }
 
-/// 下载并校验 GitHub 完整版本包，解析其签名保护的兼容声明。
-async fn resolve_github_release_compatibility(
-    pool: &DbPool,
-    release: &UpgradeReleaseRecord,
-) -> ApiResult<(Vec<u32>, bool)> {
-    let assets = serde_json::from_str::<Vec<UpgradeAsset>>(&release.assets)
-        .map_err(|err| ApiError::Internal(format!("failed to parse release assets: {err}")))?;
-    let target_triple = current_target_triple();
-    let package = select_release_package_asset(&assets, target_triple)?;
-    let names = release_package_names(&release.version, target_triple)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let package_bytes = download_bytes(&package.download_url).await?;
-    let checksum_text =
-        download_text(&signature_or_checksum_url(&assets, &names.checksum)?).await?;
-    let expected = parse_checksum_text(&checksum_text, &names.package)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    verify_sha256(&package_bytes, &expected)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let package_signature =
-        download_text(&signature_or_checksum_url(&assets, &names.signature)?).await?;
-    verify_release_signature(&package_bytes, &package_signature)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-
-    let package_path =
-        std::env::temp_dir().join(format!("veydeck-release-metadata-{}.tar.gz", new_uuid_v7()));
-    tokio::fs::write(&package_path, &package_bytes)
-        .await
-        .map_err(ApiError::Io)?;
-    let metadata_result = parse_release_metadata(&package_path);
-    let _ = tokio::fs::remove_file(&package_path).await;
-    let metadata = metadata_result?;
-    let metadata_target = normalize_target_triple(&metadata.target_triple)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    if normalize_version(&metadata.version)? != release.version || metadata_target != target_triple
-    {
-        return Err(ApiError::BadRequest(
-            "release.json does not match the selected release package".to_string(),
-        ));
-    }
-
-    let supported = metadata.compatibility.supported_suite_contract_versions;
-    let serialized = serde_json::to_string(&supported).map_err(|err| {
-        ApiError::Internal(format!("failed to serialize release compatibility: {err}"))
-    })?;
-    update_release_suite_contract_versions(
-        pool,
-        &release.version,
-        &serialized,
-        metadata.compatibility.suite_entry_https,
-    )
-    .await?;
-    Ok((supported, metadata.compatibility.suite_entry_https))
-}
-
 /// 从 GitHub 同步发布版本元数据。
-pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeReleaseView>> {
+pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
     let config = &crate::config::get().upgrade;
     let repository = config.release_repository.trim();
     if repository.is_empty() || !repository.contains('/') {
@@ -399,9 +375,10 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeRelease
         ));
     }
 
-    let url = format!("https://api.github.com/repos/{repository}/releases");
+    let url = format!("https://api.github.com/repos/{repository}/releases?per_page=100");
     let mut request = reqwest::Client::new()
         .get(url)
+        .timeout(Duration::from_secs(30))
         .header(reqwest::header::USER_AGENT, "veydeck-upgrade-manager");
     if let Some(token) = config
         .github_token
@@ -421,46 +398,72 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeRelease
         .await
         .map_err(|err| ApiError::Internal(format!("failed to parse GitHub releases: {err}")))?;
 
+    merge_github_releases(pool, releases).await
+}
+
+/// 网络请求结束后再读取当前通道，应用请求期间管理员保存的选择。
+async fn merge_github_releases(
+    pool: &DbPool,
+    releases: Vec<GithubRelease>,
+) -> ApiResult<ReleaseCatalog> {
     let synced_at = Utc::now().to_rfc3339();
+    let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    let include_prerelease = system_config::include_prerelease(pool).await?;
     for release in releases {
-        let version = normalize_version(&release.tag_name)?;
+        if release.draft || (release.prerelease && !include_prerelease) {
+            continue;
+        }
+        let Ok(version) = normalize_version(&release.tag_name) else {
+            continue;
+        };
         let channel = if release.prerelease {
             "prerelease"
         } else {
             "stable"
         };
-        if config.release_channel == "stable" && channel != "stable" {
-            continue;
-        }
 
         let raw_assets = release.assets;
-        let assets = collect_release_package_assets(&version, raw_assets);
-        let package_assets = assets
-            .iter()
-            .filter(|asset| asset.target_triple.is_some())
-            .collect::<Vec<_>>();
-        let checksum_status = aggregate_status(
-            !package_assets.is_empty(),
-            package_assets.iter().all(|asset| asset.sha256.is_some()),
-        );
-        let signature_status = aggregate_status(
-            !package_assets.is_empty(),
-            package_assets
+        let mut assets = collect_release_package_assets(&version, raw_assets);
+        let mut suite_entry_https = false;
+        let mut supported_suite_contract_versions = "[]".to_owned();
+        if let Some(existing) = get_release_by_version(pool, &version).await? {
+            // 已验证版本锁定内容。同步可以补充新架构，不允许覆盖上传版或已验证平台。
+            if existing.source == "upload" {
+                continue;
+            }
+            let previous = packages::assets(&existing)?;
+            let pinned: HashSet<_> = previous
                 .iter()
-                .all(|asset| asset.signature_status.as_deref() == Some("verified")),
-        );
-        let cached = get_release_by_version(pool, &version)
-            .await?
-            .filter(|existing| {
-                existing.source == "github"
-                    && serde_json::from_str::<serde_json::Value>(&existing.assets).ok()
-                        == serde_json::to_value(&assets).ok()
-            });
-        let suite_entry_https = cached.as_ref().is_some_and(|r| r.suite_entry_https);
-        let supported_suite_contract_versions = cached
-            .map(|existing| existing.supported_suite_contract_versions)
-            .unwrap_or_else(|| "[]".to_string());
-
+                .filter(|a| a.component.is_none() && a.signature_sha256.is_some())
+                .filter_map(|a| a.target_triple.clone())
+                .collect();
+            if !pinned.is_empty() {
+                if ensure_release_not_running(pool, &version).await.is_err() {
+                    continue;
+                }
+                suite_entry_https = existing.suite_entry_https;
+                supported_suite_contract_versions = existing.supported_suite_contract_versions;
+                let pinned_names: HashSet<_> = previous
+                    .iter()
+                    .filter(|a| a.target_triple.as_ref().is_some_and(|p| pinned.contains(p)))
+                    .flat_map(|a| {
+                        [
+                            a.name.clone(),
+                            format!("{}.sha256", a.name),
+                            format!("{}.sig", a.name),
+                        ]
+                    })
+                    .collect();
+                assets.retain(|a| !pinned_names.contains(&a.name));
+                assets.extend(
+                    previous
+                        .into_iter()
+                        .filter(|a| pinned_names.contains(&a.name)),
+                );
+            }
+        }
+        let checksum_status = packages::status(&assets);
+        let signature_status = checksum_status.clone();
         upsert_release(
             pool,
             &UpgradeReleaseRecord {
@@ -470,7 +473,8 @@ pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<Vec<UpgradeRelease
                 channel: channel.to_string(),
                 source: "github".to_string(),
                 release_url: release.html_url,
-                assets: serde_json::to_string(&assets).unwrap_or_else(|_| "[]".to_string()),
+                assets: serde_json::to_string(&assets)
+                    .map_err(|err| ApiError::Internal(err.to_string()))?,
                 checksum_status: checksum_status.to_string(),
                 signature_status: signature_status.to_string(),
                 supported_suite_contract_versions,
@@ -504,8 +508,7 @@ pub fn build_release_view(release: UpgradeReleaseRecord) -> UpgradeReleaseView {
 
     UpgradeReleaseView {
         node_sync_eligible: release.version == env!("CARGO_PKG_VERSION")
-            && release.checksum_status == "verified"
-            && release.signature_status == "verified",
+            && release.checksum_status != "missing",
         upgrade_eligible,
         upgrade_block_reason,
         release,
@@ -518,42 +521,28 @@ pub async fn create_plan(
     payload: UpgradePlanCreatePayload,
     audit: &UpgradeAuditContext,
 ) -> ApiResult<UpgradePlanDetail> {
+    create_with(pool, payload, audit, prepare_platform).await
+}
+
+/// 将一次预检得到的范围与目标一起写入，失败时整笔回滚。
+async fn create_with(
+    pool: &DbPool,
+    payload: UpgradePlanCreatePayload,
+    audit: &UpgradeAuditContext,
+    prepare: impl AsyncFn(&DbPool, &str, &str) -> ApiResult<UpgradeReleaseRecord>,
+) -> ApiResult<UpgradePlanDetail> {
+    let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    let report = preflight::check(pool, &payload, prepare).await?;
+    report.require_ready()?;
     let target_version = normalize_version(&payload.target_version)?;
-
-    let target_semver = Version::parse(&target_version)
-        .map_err(|err| ApiError::BadRequest(format!("Invalid target version format: {err}")))?;
-    let current_version_str = env!("CARGO_PKG_VERSION");
-    let current_semver = Version::parse(current_version_str).map_err(|err| {
-        ApiError::Internal(format!(
-            "Invalid current control service version format: {err}"
-        ))
-    })?;
-
     let component = payload.component.clone();
-    let include_controller = validate_plan_scope(
-        &component,
-        payload.node_ids.as_deref(),
-        &target_semver,
-        &current_semver,
-    )?;
-
-    if get_release_by_version(pool, &target_version)
-        .await?
-        .is_none()
-    {
-        return Err(ApiError::BadRequest(format!(
-            "target release {target_version} is not synced"
-        )));
-    }
-
-    validate_release_for_plan(pool, &target_version, payload.node_ids.as_deref()).await?;
-    enforce_suite_compatibility(pool, &target_version, payload.node_ids.as_deref()).await?;
-
+    let include_controller = component == "cluster";
     let plan_id = new_uuid_v7();
     let include_offline = payload.include_offline.unwrap_or(true);
     let scope = json!({
         "nodeIds": payload.node_ids.clone().unwrap_or_default(),
         "includeOffline": include_offline,
+        "platforms":report.platforms(),
     });
     let strategy = json!({
         "maxConcurrency": payload.max_concurrency.unwrap_or(3).clamp(1, 100),
@@ -576,11 +565,12 @@ pub async fn create_plan(
         created_at: now.clone(),
         updated_at: now.clone(),
     };
-    insert_plan(pool, &plan).await?;
+    let mut tx = pool.begin().await?;
+    insert_plan(&mut *tx, &plan).await?;
 
     if include_controller {
         insert_target(
-            pool,
+            &mut *tx,
             &UpgradeTargetRecord {
                 target_id: new_uuid_v7(),
                 plan_id: plan_id.clone(),
@@ -601,15 +591,29 @@ pub async fn create_plan(
         .await?;
     }
 
-    create_agent_targets(
-        pool,
-        &plan_id,
-        &target_version,
-        payload.node_ids,
-        include_offline,
-    )
-    .await?;
-
+    for node in report.nodes {
+        insert_target(
+            &mut *tx,
+            &UpgradeTargetRecord {
+                target_id: new_uuid_v7(),
+                plan_id: plan_id.clone(),
+                target_type: "agent".into(),
+                node_id: Some(node.node_id),
+                current_version: node.version,
+                target_version: target_version.clone(),
+                status: if node.online { "pending" } else { "deferred" }.into(),
+                sub_status: None,
+                retry_count: 0,
+                error_detail: None,
+                started_at: None,
+                finished_at: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
     record_event(
         pool,
         &plan_id,
@@ -647,175 +651,36 @@ fn validate_plan_scope(
     }
 }
 
-async fn create_agent_targets(
-    pool: &DbPool,
-    plan_id: &str,
-    target_version: &str,
-    node_ids: Option<Vec<String>>,
-    include_offline: bool,
-) -> ApiResult<()> {
-    let selected = node_ids.unwrap_or_default();
-    let nodes = list_nodes(pool).await?;
-    let now = Utc::now().to_rfc3339();
-    for node in nodes {
-        if node.status == "retired" || node.status == "draft" {
-            continue;
-        }
-        if !selected.is_empty() && !selected.iter().any(|item| item == &node.node_id) {
-            continue;
-        }
-        let active = get_active_session_by_node_id(pool, &node.node_id).await?;
-        let status = if node.node_id == "local" || active.is_some() {
-            "pending"
-        } else if include_offline {
-            "deferred"
-        } else {
-            continue;
-        };
-        insert_target(
-            pool,
-            &UpgradeTargetRecord {
-                target_id: new_uuid_v7(),
-                plan_id: plan_id.to_string(),
-                target_type: "agent".to_string(),
-                node_id: Some(node.node_id.clone()),
-                current_version: node.metadata.parse::<serde_json::Value>().ok().and_then(
-                    |value| {
-                        value
-                            .get("resource")
-                            .and_then(|r| r.get("version"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    },
-                ),
-                target_version: target_version.to_string(),
-                status: status.to_string(),
-                sub_status: None,
-                retry_count: 0,
-                error_detail: None,
-                started_at: None,
-                finished_at: None,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            },
-        )
-        .await?;
-    }
-
-    Ok(())
-}
-
-/// 创建与启动之间可能安装新套件，两个阶段都以当前实例和目标制品重新核对。
-async fn enforce_suite_compatibility(
-    pool: &DbPool,
-    version: &str,
-    nodes: Option<&[String]>,
-) -> ApiResult<()> {
-    let report = check_suite_compatibility(
-        pool,
-        version,
-        SuiteCompatibilityCheckPayload {
-            node_ids: nodes.filter(|ids| !ids.is_empty()).map(|ids| ids.to_vec()),
-        },
-    )
-    .await?;
-    if let Some(item) = report.instances.iter().find(|i| i.status == "incompatible") {
-        return Err(ApiError::BadRequest(format!(
-            "套件 {} 与目标版本不兼容：{}",
-            item.suite_name, item.reason
-        )));
-    }
-    Ok(())
-}
-
-async fn validate_release_for_plan(
-    pool: &DbPool,
-    target_version: &str,
-    node_ids: Option<&[String]>,
-) -> ApiResult<()> {
-    let release = get_release_by_version(pool, target_version)
-        .await?
-        .ok_or_else(|| {
-            ApiError::BadRequest(format!("target release {target_version} is not synced"))
-        })?;
-    if release.checksum_status != "verified" || release.signature_status != "verified" {
-        return Err(ApiError::BadRequest(
-            "target release checksum and signature must be verified".to_string(),
-        ));
-    }
-    let assets = serde_json::from_str::<Vec<UpgradeAsset>>(&release.assets)
-        .map_err(|err| ApiError::Internal(format!("failed to parse release assets: {err}")))?;
-    ensure_release_has_target(&assets, current_target_triple())?;
-    let selected = node_ids.unwrap_or_default();
-    let nodes = list_nodes(pool).await?;
-    if selected.is_empty() && !nodes.iter().any(|node| node.node_id == "local") {
-        return Err(ApiError::BadRequest("local node is missing".to_string()));
-    }
-    for id in selected {
-        if !nodes
-            .iter()
-            .any(|node| &node.node_id == id && !matches!(node.status.as_str(), "retired" | "draft"))
-        {
-            return Err(ApiError::BadRequest(format!(
-                "node {id} is not available for version sync"
-            )));
-        }
-    }
-    for node in nodes {
-        if node.status == "retired" || node.status == "draft" {
-            continue;
-        }
-        if !selected.is_empty() && !selected.iter().any(|item| item == &node.node_id) {
-            continue;
-        }
-        let target_triple = if node.node_id == "local" {
-            current_target_triple().to_string()
-        } else {
-            node_target_triple_from_metadata(&node.metadata)?
-        };
-        ensure_release_has_target(&assets, &target_triple)?;
-    }
-    Ok(())
-}
-
-fn ensure_release_has_target(assets: &[UpgradeAsset], target_triple: &str) -> ApiResult<()> {
-    if assets.iter().any(|asset| {
-        asset.target_triple.as_deref() == Some(target_triple)
-            && asset.sha256.is_some()
-            && asset.signature_status.as_deref() == Some("verified")
-    }) {
-        Ok(())
-    } else {
-        Err(ApiError::BadRequest(format!(
-            "release package for targetTriple {target_triple} is not verified"
-        )))
-    }
-}
-
+/// 平台只信任注册流程写入的值，离线节点沿用最后一次有效注册结果。
 async fn node_target_triple(pool: &DbPool, node_id: &str) -> ApiResult<String> {
-    let node = list_nodes(pool)
-        .await?
-        .into_iter()
-        .find(|node| node.node_id == node_id)
-        .ok_or(ApiError::NotFound)?;
-    node_target_triple_from_metadata(&node.metadata)
+    if node_id == "local" {
+        return Ok(current_target_triple().into());
+    }
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT upgrade_platform FROM nodes WHERE node_id=?")
+            .bind(node_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    normalize_target_triple(value.as_deref().unwrap_or_default())
+        .map_err(|_| ApiError::BadRequest(format!("节点 {node_id} 未上报有效平台")))
 }
 
-fn node_target_triple_from_metadata(metadata: &str) -> ApiResult<String> {
-    let parsed = serde_json::from_str::<serde_json::Value>(metadata).unwrap_or_else(|_| json!({}));
-    let value = parsed
-        .get("targetTriple")
-        .or_else(|| parsed.get("target_triple"))
-        .and_then(|value| value.as_str())
-        .unwrap_or_else(|| current_target_triple());
-    normalize_target_triple(value).map_err(|err| ApiError::BadRequest(err.to_string()))
-}
-
-/// 校验计划范围并互斥启动升级，避免多个计划同时替换二进制。
+/// 启动前复核预检快照，任何平台变化都要求重新建立计划。
 pub async fn start_plan(
     pool: &DbPool,
     plan_id: &str,
     audit: &UpgradeAuditContext,
+) -> ApiResult<UpgradePlanDetail> {
+    start_with(pool, plan_id, audit, prepare_platform).await
+}
+
+/// 重新解析草稿范围并验证互斥条件。
+async fn start_with(
+    pool: &DbPool,
+    plan_id: &str,
+    audit: &UpgradeAuditContext,
+    prepare: impl AsyncFn(&DbPool, &str, &str) -> ApiResult<UpgradeReleaseRecord>,
 ) -> ApiResult<UpgradePlanDetail> {
     let _artifact_guard = RELEASE_ARTIFACT_LOCK.lock().await;
     let plan = get_plan(pool, plan_id).await?.ok_or(ApiError::NotFound)?;
@@ -829,21 +694,28 @@ pub async fn start_plan(
     let node_ids: Vec<String> =
         serde_json::from_value(scope.get("nodeIds").cloned().unwrap_or(json!([])))
             .map_err(|err| ApiError::Internal(format!("invalid upgrade nodeIds: {err}")))?;
-    let target_version = Version::parse(&plan.target_version)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
-    validate_plan_scope(
-        &plan.component,
-        if plan.component == "cluster" {
-            None
-        } else {
-            Some(&node_ids)
-        },
-        &target_version,
-        &current_version,
-    )?;
-    enforce_suite_compatibility(pool, &plan.target_version, Some(&node_ids)).await?;
+    let payload = UpgradePlanCreatePayload {
+        target_version: plan.target_version.clone(),
+        component: plan.component.clone(),
+        node_ids: (plan.component == "agent").then_some(node_ids),
+        include_offline: scope["includeOffline"].as_bool(),
+        max_concurrency: None,
+        failure_threshold_percent: None,
+    };
+    let report = preflight::check(pool, &payload, prepare).await?;
+    report.require_ready()?;
+    let targets = list_targets_by_plan(pool, plan_id).await?;
+    let ids: HashSet<_> = targets
+        .iter()
+        .filter_map(|t| t.node_id.as_deref())
+        .collect();
+    if scope["platforms"] != json!(report.platforms())
+        || ids != report.platforms().keys().copied().collect()
+    {
+        return Err(ApiError::BadRequest(
+            "升级目标或平台已变化，请重新创建计划".into(),
+        ));
+    }
     let now = Utc::now().to_rfc3339();
     update_plan_audit_context(pool, plan_id, audit).await?;
     let started = sqlx::query("UPDATE upgrade_plans SET status='running',started_at=?,finished_at=NULL WHERE plan_id=? AND status IN ('draft','paused') AND NOT EXISTS (SELECT 1 FROM upgrade_plans WHERE status='running') AND NOT EXISTS (SELECT 1 FROM upgrade_targets WHERE status='running' AND plan_id != ?)")
@@ -1155,8 +1027,7 @@ async fn reconcile_running_controller_with_hash(
         .ok_or_else(|| ApiError::Internal("controller restart event is missing".to_string()))?;
     let metadata: serde_json::Value = serde_json::from_str(&event.metadata)
         .map_err(|err| ApiError::Internal(format!("invalid controller restart metadata: {err}")))?;
-    let restarted =
-        controller_restart_observed(&metadata, &event.created_at, *CONTROLLER_PROCESS_STARTED_AT)?;
+    let restarted = controller_restart_observed(&metadata)?;
     let running_hash = read_running_binary_sha256().await?;
     if !controller_target_restarted_on_target_version(
         target,
@@ -1261,25 +1132,14 @@ async fn target_binary_sha256(pool: &DbPool, target: &UpgradeTargetRecord) -> Ap
     )
 }
 
-/// 新事件使用进程标记；旧事件必须早于当前主控入口时间才证明发生过重启。
-fn controller_restart_observed(
-    metadata: &serde_json::Value,
-    submitted_at: &str,
-    process_started_at: DateTime<Utc>,
-) -> ApiResult<bool> {
-    if let Some(value) = metadata.get("controllerProcessToken") {
-        let token = value
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                ApiError::Internal("controller restart process token is invalid".to_string())
-            })?;
-        return Ok(token != CONTROLLER_PROCESS_TOKEN.as_str());
-    }
-    let submitted_at = DateTime::parse_from_rfc3339(submitted_at).map_err(|err| {
-        ApiError::Internal(format!("invalid controller restart event time: {err}"))
-    })?;
-    Ok(process_started_at > submitted_at)
+/// 进程标识必须存在，避免仅凭事件时间误判重启完成。
+fn controller_restart_observed(metadata: &serde_json::Value) -> ApiResult<bool> {
+    let token = metadata
+        .get("controllerProcessToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::Internal("controller restart process token is invalid".into()))?;
+    Ok(token != CONTROLLER_PROCESS_TOKEN.as_str())
 }
 
 /// 只有其他主控进程实例运行目标版本时，才确认本次重启完成。
@@ -1666,6 +1526,16 @@ async fn reconcile_agent_target(pool: &DbPool, target: &UpgradeTargetRecord) -> 
         return Ok(());
     }
     let target_triple = node_target_triple(pool, node_id).await?;
+    let plan = get_plan(pool, &target.plan_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let scope: serde_json::Value =
+        serde_json::from_str(&plan.scope).map_err(|e| ApiError::Internal(e.to_string()))?;
+    if scope["platforms"][node_id].as_str() != Some(&target_triple) {
+        return Err(ApiError::BadRequest(format!(
+            "节点 {node_id} 注册平台已改变"
+        )));
+    }
     let artifact =
         ensure_artifact_cached(pool, &target.target_version, "agent", &target_triple).await?;
     let now = Utc::now().to_rfc3339();
@@ -1724,8 +1594,8 @@ async fn reconcile_agent_target(pool: &DbPool, target: &UpgradeTargetRecord) -> 
                 target_id: target.target_id.clone(),
                 target_version: target.target_version.clone(),
                 asset_url: asset_url.clone(),
-                sha256: Some(artifact.sha256),
-                signature: Some(artifact.signature),
+                sha256: artifact.sha256,
+                target_triple: target_triple.clone(),
             },
         )
         .await
@@ -2180,6 +2050,28 @@ pub async fn validate_artifact_download_token(
             "artifact download token scope mismatch".to_string(),
         ));
     }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+        SELECT 1 FROM upgrade_targets t
+        JOIN upgrade_plans p ON p.plan_id=t.plan_id
+        JOIN nodes n ON n.node_id=t.node_id
+        WHERE p.plan_id=? AND t.target_id=? AND t.node_id=?
+          AND p.status='running' AND t.status='running'
+          AND t.target_type=? AND t.target_version=? AND n.upgrade_platform=?)",
+    )
+    .bind(token.plan_id)
+    .bind(token.target_id)
+    .bind(token.node_id)
+    .bind(component)
+    .bind(version)
+    .bind(target_triple)
+    .fetch_one(pool)
+    .await?;
+    if !active {
+        return Err(ApiError::BadRequest(
+            "inactive upgrade download scope".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -2201,18 +2093,35 @@ pub async fn ensure_artifact_cached(
     let release = get_release_by_version(pool, &version)
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("release {version} is not synced")))?;
-    let assets = serde_json::from_str::<Vec<UpgradeAsset>>(&release.assets)
-        .map_err(|err| ApiError::Internal(format!("failed to parse release assets: {err}")))?;
-
-    if !component_artifact_path(&version, component, &target_triple).is_file()
-        && release.source == "github"
-    {
-        cache_github_release_package(&version, &target_triple, &assets).await?;
+    match read_component(&release, component, &target_triple).await {
+        Err(_) if release.source == "github" => {
+            let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+            let release = prepare_platform(pool, &version, &target_triple).await?;
+            read_component(&release, component, &target_triple).await
+        }
+        result => result,
     }
+}
 
-    let names = component_artifact_names(component, &target_triple)
+/// 只接受与对应平台已验证组件摘要一致的缓存。
+async fn read_component(
+    release: &UpgradeReleaseRecord,
+    component: &str,
+    platform: &str,
+) -> ApiResult<CachedUpgradeArtifact> {
+    let version = &release.version;
+    let names = component_artifact_names(component, platform)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let path = component_artifact_path(&version, component, &target_triple);
+    let asset = packages::assets(release)?
+        .into_iter()
+        .find(|a| {
+            a.component.as_deref() == Some(component)
+                && a.target_triple.as_deref() == Some(platform)
+                && a.name == names.artifact
+                && a.signature_status.as_deref() == Some("verified")
+        })
+        .ok_or_else(|| ApiError::BadRequest(format!("缺少已验证的 {platform} {component} 制品")))?;
+    let path = component_artifact_path(version, component, platform);
     let checksum_path = path.with_file_name(&names.checksum);
     let signature_path = path.with_file_name(&names.signature);
     let bytes = tokio::fs::read(&path).await.map_err(ApiError::Io)?;
@@ -2223,11 +2132,19 @@ pub async fn ensure_artifact_cached(
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let sha256 =
         verify_sha256(&bytes, &expected).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    if asset.sha256.as_deref() != Some(&sha256) {
+        return Err(ApiError::BadRequest(
+            "cached component differs from registered digest".into(),
+        ));
+    }
     let signature = tokio::fs::read_to_string(&signature_path)
         .await
         .map_err(ApiError::Io)?;
     verify_release_signature(&bytes, &signature)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    if asset.signature_sha256.as_deref() != Some(&compute_sha256_hex(signature.as_bytes())) {
+        return Err(ApiError::BadRequest("cached signature changed".into()));
+    }
     let component_name = component.to_string();
     let binary_sha256 =
         tokio::task::spawn_blocking(move || artifact_binary_sha256(&bytes, &component_name))
@@ -2241,8 +2158,6 @@ pub async fn ensure_artifact_cached(
         sha256,
         binary_sha256,
         signature,
-        signature_path,
-        target_triple,
     })
 }
 
@@ -2292,257 +2207,15 @@ fn validate_supported_suite_contract_versions(versions: &[u32]) -> ApiResult<()>
     Ok(())
 }
 
-fn parse_release_metadata(package_path: &std::path::Path) -> ApiResult<ReleaseMetadata> {
-    let file = std::fs::File::open(package_path)
-        .map_err(|err| ApiError::BadRequest(format!("Failed to open package file: {err}")))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|err| {
-        ApiError::BadRequest(format!(
-            "Failed to unpack tar archive (invalid gzip or corrupted format): {err}"
-        ))
-    })?;
-    let mut metadata_content = None;
-    let mut metadata_signature = None;
-    for entry in entries {
-        let mut entry = entry
-            .map_err(|err| ApiError::BadRequest(format!("Failed to read archive entry: {err}")))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|err| ApiError::BadRequest(format!("Failed to read entry path: {err}")))?;
-        let file_name = path.file_name().and_then(|value| value.to_str());
-        if file_name == Some("release.json") {
-            let mut content = Vec::new();
-            std::io::Read::read_to_end(&mut entry, &mut content).map_err(|err| {
-                ApiError::BadRequest(format!("Failed to read release.json content: {err}"))
-            })?;
-            metadata_content = Some(content);
-        } else if file_name == Some("release.json.sig") {
-            let mut signature = String::new();
-            std::io::Read::read_to_string(&mut entry, &mut signature).map_err(|err| {
-                ApiError::BadRequest(format!("Failed to read release.json signature: {err}"))
-            })?;
-            metadata_signature = Some(signature);
-        }
-    }
-    let content = metadata_content
-        .ok_or_else(|| ApiError::BadRequest("release.json not found in package".to_string()))?;
-    let signature = metadata_signature.ok_or_else(|| {
-        ApiError::BadRequest("release.json signature not found in package".to_string())
-    })?;
-    verify_release_signature(&content, &signature)
-        .map_err(|err| ApiError::BadRequest(format!("release.json signature is invalid: {err}")))?;
-    let metadata: ReleaseMetadata = serde_json::from_slice(&content).map_err(|err| {
-        ApiError::BadRequest(format!(
-            "Invalid release.json metadata (JSON format error): {err}"
-        ))
-    })?;
-    validate_supported_suite_contract_versions(
-        &metadata.compatibility.supported_suite_contract_versions,
-    )?;
-    Ok(metadata)
-}
-
-/// 上传完整版本包并写入发布版本记录。
+/// 上传完整包，先在暂存目录验证所有组件。
 pub async fn upload_release_package(
     pool: &DbPool,
     multipart: &mut Multipart,
 ) -> ApiResult<UpgradeReleaseRecord> {
-    let temp_path = std::env::temp_dir().join(format!("veydeck-upload-{}.tar.gz", new_uuid_v7()));
-    let mut has_file = false;
-
-    while let Some(mut field) = multipart.next_field().await.map_err(ApiError::from)? {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "file" {
-            let file_name = field.file_name().unwrap_or_default().to_lowercase();
-            if !file_name.ends_with(".tar.gz") && !file_name.ends_with(".tgz") {
-                return Err(ApiError::BadRequest(
-                    "Invalid package format. Only .tar.gz or .tgz files are supported.".to_string(),
-                )
-                .with_message_key("api.upgrades.invalidFormat"));
-            }
-            has_file = true;
-            let mut output = tokio::fs::File::create(&temp_path)
-                .await
-                .map_err(ApiError::Io)?;
-            while let Some(chunk) = field.chunk().await.map_err(ApiError::from)? {
-                output.write_all(&chunk).await.map_err(ApiError::Io)?;
-            }
-            output.flush().await.map_err(ApiError::Io)?;
-        }
-    }
-
-    if !has_file {
-        return Err(ApiError::BadRequest("upload file is required".to_string()));
-    }
-
-    // 从大包内部解析出 release.json 元数据
-    let metadata = parse_release_metadata(&temp_path).map_err(|err| {
-        tracing::warn!(error = %err, "Failed to parse release metadata");
-        ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed")
-    })?;
-    let version = normalize_semver_version(&metadata.version).map_err(|err| {
-        tracing::warn!(error = %err, "Invalid release version");
-        ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed")
-    })?;
-
-    let target_semver = Version::parse(&version).map_err(|err| {
-        let _ = std::fs::remove_file(&temp_path);
-        tracing::warn!(error = %err, "Invalid target version");
-        ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed")
-    })?;
-    let current_version_str = env!("CARGO_PKG_VERSION");
-    let current_semver = Version::parse(current_version_str).map_err(|err| {
-        let _ = std::fs::remove_file(&temp_path);
-        tracing::warn!(error = %err, "Invalid installed version");
-        ApiError::Internal(format!(
-            "Invalid current control service version format: {err}"
-        ))
-    })?;
-
-    // 允许上传与当前主控同版本（等于）的升级包，以便补充缺失的同版本包供其他节点对齐升级；仅禁止上传低于当前主控的版本（降级）
-    if target_semver < current_semver {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(ApiError::BadRequest(
-            "target version must be greater than or equal to current running version".to_string(),
-        )
-        .with_message_key("api.upgrades.downgradeForbidden"));
-    }
-
-    let channel = metadata.channel.trim().to_lowercase();
-    if !matches!(channel.as_str(), "stable" | "prerelease") {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        tracing::warn!("Invalid release channel");
-        return Err(ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed"));
-    }
-    let target_triple = normalize_target_triple(&metadata.target_triple).map_err(|err| {
-        tracing::warn!(error = %err, "Invalid release platform");
-        ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed")
-    })?;
-    let package_names = release_package_names(&version, &target_triple).map_err(|err| {
-        tracing::warn!(error = %err, "Failed to determine package names");
-        ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed")
-    })?;
-
-    let bytes = tokio::fs::read(&temp_path).await.map_err(ApiError::Io)?;
-    let sha256 = compute_sha256_hex(&bytes);
-
-    let _artifact_guard = RELEASE_ARTIFACT_LOCK.lock().await;
-    if let Err(err) = ensure_release_not_running(pool, &version).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(err);
-    }
-
-    // 解包并在内部依次校验其子组件包的签名
-    if let Err(err) = unpack_and_cache_release_package(&version, &target_triple, &temp_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        tracing::warn!(error = %err, "Failed to unpack or verify release");
-        return Err(ApiError::BadRequest(
-            "Upgrade package verification failed. Please upload a valid official upgrade package."
-                .to_string(),
-        )
-        .with_message_key("api.upgrades.verificationFailed"));
-    }
-    let _ = tokio::fs::remove_file(&temp_path).await;
-
-    let mut assets = if let Some(existing) = get_release_by_version(pool, &version).await? {
-        if existing.source == "github" {
-            return Err(ApiError::BadRequest(
-                "uploaded release conflicts with GitHub release source".to_string(),
-            ));
-        }
-        let existing_supported = serde_json::from_str::<Vec<u32>>(
-            &existing.supported_suite_contract_versions,
-        )
-        .map_err(|err| {
-            ApiError::Internal(format!(
-                "failed to parse existing release compatibility: {err}"
-            ))
-        })?;
-        if existing_supported != metadata.compatibility.supported_suite_contract_versions
-            || existing.suite_entry_https != metadata.compatibility.suite_entry_https
-        {
-            return Err(ApiError::BadRequest(
-                "packages for the same release must declare identical suite contract versions"
-                    .to_string(),
-            ));
-        }
-        serde_json::from_str::<Vec<UpgradeAsset>>(&existing.assets).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    assets.retain(|asset| asset.target_triple.as_deref() != Some(&target_triple));
-    assets.push(UpgradeAsset {
-        name: package_names.package.clone(),
-        download_url: format!(
-            "upload://{version}/{target_triple}/{}",
-            package_names.package
-        ),
-        size: Some(bytes.len() as i64),
-        content_type: Some("application/gzip".to_string()),
-        component: None,
-        target_triple: Some(target_triple.clone()),
-        sha256: Some(sha256),
-        signature_name: None, // 大包没有外部 signature 文件
-        signature_status: Some("verified".to_string()),
-    });
-
-    let now = Utc::now().to_rfc3339();
-    let record = UpgradeReleaseRecord {
-        release_id: new_uuid_v7(),
-        version: version.clone(),
-        tag_name: version.clone(),
-        channel,
-        source: "upload".to_string(),
-        release_url: format!("upload://{}", new_uuid_v7()),
-        assets: serde_json::to_string(&assets).unwrap_or_else(|_| "[]".to_string()),
-        checksum_status: "verified".to_string(),
-        signature_status: "verified".to_string(),
-        suite_entry_https: metadata.compatibility.suite_entry_https,
-        supported_suite_contract_versions: serde_json::to_string(
-            &metadata.compatibility.supported_suite_contract_versions,
-        )
-        .map_err(|err| {
-            ApiError::Internal(format!("failed to serialize release compatibility: {err}"))
-        })?,
-        synced_at: now.clone(),
-        published_at: metadata.published_at.clone().or_else(|| Some(now.clone())),
-        created_at: now.clone(),
-        updated_at: now,
-    };
-    upsert_release(pool, &record).await?;
-    get_release_by_version(pool, &version)
-        .await?
-        .ok_or_else(|| ApiError::Internal("uploaded release was not persisted".to_string()))
+    packages::upload(pool, multipart).await
 }
 
+/// 目录只用于发现三件套，不代表实际校验结果。
 fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Vec<UpgradeAsset> {
     let mut by_name = assets
         .into_iter()
@@ -2563,11 +2236,12 @@ fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Ve
                 content_type: package.content_type,
                 component: None,
                 target_triple: Some(target_triple.to_string()),
-                sha256: checksum_exists.then(|| names.checksum.clone()),
+                sha256: None,
+                signature_sha256: None,
                 signature_name: signature_exists.then(|| names.signature.clone()),
                 signature_status: Some(
-                    if signature_exists {
-                        "verified"
+                    if signature_exists && checksum_exists {
+                        "unknown"
                     } else {
                         "missing"
                     }
@@ -2583,6 +2257,7 @@ fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Ve
                     component: None,
                     target_triple: None,
                     sha256: None,
+                    signature_sha256: None,
                     signature_name: None,
                     signature_status: None,
                 });
@@ -2596,6 +2271,7 @@ fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Ve
                     component: None,
                     target_triple: None,
                     sha256: None,
+                    signature_sha256: None,
                     signature_name: None,
                     signature_status: None,
                 });
@@ -2605,183 +2281,24 @@ fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Ve
     collected
 }
 
-fn aggregate_status(has_assets: bool, all_verified: bool) -> &'static str {
-    if !has_assets {
-        "missing"
-    } else if all_verified {
-        "verified"
-    } else {
-        "missing"
-    }
-}
-
-async fn cache_github_release_package(
+/// 在发布锁内按架构复核缓存，GitHub 可重新获取同一份三件套。
+async fn prepare_platform(
+    pool: &DbPool,
     version: &str,
-    target_triple: &str,
-    assets: &[UpgradeAsset],
-) -> ApiResult<()> {
-    let package = select_release_package_asset(assets, target_triple)?;
-    let names = release_package_names(version, target_triple)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let package_bytes = download_bytes(&package.download_url).await?;
-    let checksum_text = download_text(&signature_or_checksum_url(assets, &names.checksum)?).await?;
-    let expected = parse_checksum_text(&checksum_text, &names.package)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    verify_sha256(&package_bytes, &expected)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let signature = download_text(&signature_or_checksum_url(assets, &names.signature)?).await?;
-    verify_release_signature(&package_bytes, &signature)
-        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let package_path =
-        std::env::temp_dir().join(format!("veydeck-github-{}.tar.gz", new_uuid_v7()));
-    tokio::fs::write(&package_path, &package_bytes)
-        .await
-        .map_err(ApiError::Io)?;
-    unpack_and_cache_release_package(version, target_triple, &package_path).await?;
-    let _ = tokio::fs::remove_file(&package_path).await;
-    Ok(())
-}
-
-async fn unpack_and_cache_release_package(
-    version: &str,
-    target_triple: &str,
-    package_path: &Path,
-) -> ApiResult<()> {
-    let version = version.to_string();
-    let target_triple = target_triple.to_string();
-    let package_path = package_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        unpack_and_cache_release_package_blocking(&version, &target_triple, &package_path)
-    })
-    .await
-    .map_err(|err| ApiError::Internal(format!("failed to join unpack task: {err}")))?
-}
-
-fn unpack_and_cache_release_package_blocking(
-    version: &str,
-    target_triple: &str,
-    package_path: &Path,
-) -> ApiResult<()> {
-    let file = std::fs::File::open(package_path)
-        .map_err(|err| ApiError::BadRequest(format!("Failed to open package cache file: {err}")))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|err| {
-        ApiError::BadRequest(format!("Failed to parse release archive content: {err}"))
-    })?;
-    let mut files = HashMap::<String, Vec<u8>>::new();
-    for entry in entries {
-        let mut entry = entry.map_err(|err| {
-            ApiError::BadRequest(format!("Failed to read release archive file entry: {err}"))
-        })?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|err| ApiError::BadRequest(format!("Failed to read entry path: {err}")))?;
-        let Some(name) = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|err| {
-            ApiError::BadRequest(format!("Failed to extract file {name} from archive: {err}"))
-        })?;
-        files.insert(name, bytes);
-    }
+    platform: &str,
+) -> ApiResult<UpgradeReleaseRecord> {
+    let release = get_release_by_version(pool, version)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest(format!("release {version} is not synced")))?;
     for component in [COMPONENT_CONTROLLER, COMPONENT_AGENT] {
-        let names = component_artifact_names(component, target_triple)
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-        let artifact = files.get(&names.artifact).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "Invalid upgrade package: missing core component file ({})",
-                names.artifact
-            ))
-        })?;
-        let checksum_text = std::str::from_utf8(files.get(&names.checksum).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "Invalid upgrade package: missing checksum descriptor ({})",
-                names.checksum
-            ))
-        })?)
-        .map_err(|err| ApiError::BadRequest(format!("Invalid UTF-8 checksum: {err}")))?;
-        let expected = parse_checksum_text(checksum_text, &names.artifact)
-            .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-        verify_sha256(artifact, &expected).map_err(|err| {
-            ApiError::BadRequest(format!(
-                "Component checksum mismatch for {}: {err}",
-                names.artifact
-            ))
-        })?;
-        let signature = std::str::from_utf8(files.get(&names.signature).ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "Invalid upgrade package: missing signature descriptor ({})",
-                names.signature
-            ))
-        })?)
-        .map_err(|err| ApiError::BadRequest(format!("Invalid UTF-8 signature: {err}")))?;
-        verify_release_signature(artifact, signature).map_err(|err| {
-            ApiError::BadRequest(format!(
-                "Component signature verification failed for {}: {err}",
-                names.artifact
-            ))
-        })?;
-        let dir = artifact_cache_dir(version, component, target_triple);
-        std::fs::create_dir_all(&dir).map_err(ApiError::Io)?;
-        std::fs::write(dir.join(&names.artifact), artifact).map_err(ApiError::Io)?;
-        std::fs::write(dir.join(&names.checksum), checksum_text).map_err(ApiError::Io)?;
-        std::fs::write(dir.join(&names.signature), signature).map_err(ApiError::Io)?;
+        if let Err(err) = read_component(&release, component, platform).await {
+            if release.source == "github" {
+                return packages::fetch(pool, release, platform).await;
+            }
+            return Err(err);
+        }
     }
-    Ok(())
-}
-
-fn select_release_package_asset<'a>(
-    assets: &'a [UpgradeAsset],
-    target_triple: &str,
-) -> ApiResult<&'a UpgradeAsset> {
-    assets
-        .iter()
-        .find(|asset| asset.target_triple.as_deref() == Some(target_triple))
-        .ok_or_else(|| {
-            ApiError::BadRequest(format!(
-                "release package for targetTriple {target_triple} was not found"
-            ))
-        })
-}
-
-fn signature_or_checksum_url(assets: &[UpgradeAsset], name: &str) -> ApiResult<String> {
-    assets
-        .iter()
-        .find(|asset| asset.name == name)
-        .map(|asset| asset.download_url.clone())
-        .ok_or_else(|| ApiError::BadRequest(format!("release asset {name} was not found")))
-}
-
-async fn download_bytes(url: &str) -> ApiResult<Vec<u8>> {
-    let bytes = reqwest::get(url)
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to download asset: {err}")))?
-        .error_for_status()
-        .map_err(|err| ApiError::BadRequest(format!("asset download failed: {err}")))?
-        .bytes()
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to read asset: {err}")))?;
-    Ok(bytes.to_vec())
-}
-
-async fn download_text(url: &str) -> ApiResult<String> {
-    reqwest::get(url)
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to download asset: {err}")))?
-        .error_for_status()
-        .map_err(|err| ApiError::BadRequest(format!("asset download failed: {err}")))?
-        .text()
-        .await
-        .map_err(|err| ApiError::Internal(format!("failed to read asset: {err}")))
+    Ok(release)
 }
 
 fn component_artifact_path(version: &str, component: &str, target_triple: &str) -> PathBuf {
@@ -2938,6 +2455,8 @@ async fn ensure_release_not_running(pool: &DbPool, version: &str) -> ApiResult<(
 /// 删除版本包及其在主控本地的二进制文件缓存目录。
 pub async fn delete_release(pool: &DbPool, version: &str) -> ApiResult<()> {
     let _artifact_guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    let normalized = normalize_version(version)?;
+    let version = normalized.as_str();
     ensure_release_not_running(pool, version).await?;
     crate::models::upgrades::delete_release_by_version(pool, version)
         .await
@@ -2958,6 +2477,33 @@ mod tests {
         get_plan, insert_plan, insert_target, list_events_by_plan, list_targets_by_plan,
     };
 
+    /// 调度用例只模拟本地制品存储，实际的阶段切换、平台和套件检查仍使用生产实现。
+    async fn fixture_platform(
+        pool: &DbPool,
+        version: &str,
+        platform: &str,
+    ) -> ApiResult<UpgradeReleaseRecord> {
+        assert_eq!(platform, current_target_triple());
+        get_release_by_version(pool, version)
+            .await?
+            .ok_or(ApiError::NotFound)
+    }
+
+    async fn create_plan(
+        pool: &DbPool,
+        payload: UpgradePlanCreatePayload,
+        audit: &UpgradeAuditContext,
+    ) -> ApiResult<UpgradePlanDetail> {
+        create_with(pool, payload, audit, fixture_platform).await
+    }
+    async fn start_plan(
+        pool: &DbPool,
+        id: &str,
+        audit: &UpgradeAuditContext,
+    ) -> ApiResult<UpgradePlanDetail> {
+        start_with(pool, id, audit, fixture_platform).await
+    }
+
     /// 构造含本地节点、一个节点和当前版本包的升级数据库。
     async fn upgrade_fixture() -> (DbPool, UpgradeAuditContext) {
         let pool = crate::test_support::setup_test_db().await;
@@ -2968,7 +2514,7 @@ mod tests {
         crate::services::node_runtime::ensure_local_runtime_identity(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO nodes (node_id,name,normalized_name,group_name,status,metadata) VALUES ('node-1','node-1','node-1','default','registered','{}')")
+        sqlx::query("INSERT INTO nodes (node_id,name,normalized_name,group_name,status,metadata,upgrade_platform) VALUES ('node-1','node-1','node-1','default','registered','{}',?)").bind(current_target_triple())
             .execute(&pool).await.unwrap();
         let now = Utc::now().to_rfc3339();
         upsert_release(
@@ -3009,6 +2555,86 @@ mod tests {
         )
     }
 
+    /// 使用同一批 GitHub 元数据检查实际入库结果，防止仅在列表隐藏不应同步的记录。
+    #[tokio::test]
+    async fn github_sync_filters_prereleases_and_excludes_drafts() {
+        let pool = crate::test_support::setup_test_db().await;
+        system_config::initialize_upgrade_channel(&pool, false)
+            .await
+            .unwrap();
+        let batch = || {
+            [
+                ("1.0.0", false, false),
+                ("1.1.0-rc.1", true, false),
+                ("2.0.0", false, true),
+            ]
+            .into_iter()
+            .map(|(tag, prerelease, draft)| GithubRelease {
+                tag_name: tag.into(),
+                html_url: format!("https://github.com/veydeck/veydeck/releases/tag/{tag}"),
+                draft,
+                prerelease,
+                published_at: None,
+                assets: vec![],
+            })
+            .collect()
+        };
+        let stable = merge_github_releases(&pool, batch()).await.unwrap();
+        assert_eq!(stable.releases.len(), 1);
+        assert_eq!(stable.releases[0].release.version, "1.0.0");
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 1);
+        update_release_channel(&pool, true).await.unwrap();
+        let all = merge_github_releases(&pool, batch()).await.unwrap();
+        assert_eq!(all.releases.len(), 2);
+        assert!(all.releases.iter().any(
+            |item| item.release.version == "1.1.0-rc.1" && item.release.channel == "prerelease"
+        ));
+        assert!(
+            get_release_by_version(&pool, "2.0.0")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// 初始通道只写入一次，切换可见性不删除已缓存的版本。
+    #[tokio::test]
+    async fn release_channel_persists_without_deleting_hidden_packages() {
+        let (pool, _) = upgrade_fixture().await;
+        system_config::initialize_upgrade_channel(&pool, true)
+            .await
+            .unwrap();
+        let mut stable = list_releases(&pool).await.unwrap().pop().unwrap();
+        stable.release_id = new_uuid_v7();
+        stable.version = "32.0.0".to_owned();
+        stable.tag_name = stable.version.clone();
+        stable.channel = "stable".to_owned();
+        upsert_release(&pool, &stable).await.unwrap();
+        assert_eq!(list_synced_releases(&pool).await.unwrap().releases.len(), 2);
+        let hidden = update_release_channel(&pool, false).await.unwrap();
+        assert!(!hidden.include_prerelease);
+        assert_eq!(hidden.releases.len(), 1);
+        assert_eq!(hidden.releases[0].release.version, stable.version);
+        system_config::initialize_upgrade_channel(&pool, true)
+            .await
+            .unwrap();
+        assert!(
+            !list_synced_releases(&pool)
+                .await
+                .unwrap()
+                .include_prerelease
+        );
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 2);
+        assert_eq!(
+            update_release_channel(&pool, true)
+                .await
+                .unwrap()
+                .releases
+                .len(),
+            2
+        );
+    }
+
     /// 默认系统升级可用于补升本地 Agent，无需强制重装同版本主控。
     fn current_upgrade_payload(node_ids: Option<Vec<String>>) -> UpgradePlanCreatePayload {
         UpgradePlanCreatePayload {
@@ -3024,6 +2650,101 @@ mod tests {
             max_concurrency: None,
             failure_threshold_percent: None,
         }
+    }
+
+    /// 远端没有有效平台时不得借用本机架构，也不得继续执行已有草稿。
+    #[tokio::test]
+    async fn missing_registration_platform_blocks_draft_and_start() {
+        let (pool, audit) = upgrade_fixture().await;
+        let plan = create_plan(&pool, current_upgrade_payload(None), &audit)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET upgrade_platform=NULL WHERE node_id='node-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let report = preflight_plan(&pool, &current_upgrade_payload(None))
+            .await
+            .unwrap();
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|reason| reason.contains("node-1"))
+        );
+        assert!(start_plan(&pool, &plan.plan.plan_id, &audit).await.is_err());
+        assert!(
+            create_plan(&pool, current_upgrade_payload(None), &audit)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            get_plan(&pool, &plan.plan.plan_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "draft"
+        );
+    }
+
+    /// 即便数据库里曾标记已验证，也必须检查对应架构的两个实际组件。
+    #[tokio::test]
+    async fn incomplete_cache_rejected_before_creating_plan() {
+        let (pool, audit) = upgrade_fixture().await;
+        let result = super::create_plan(&pool, current_upgrade_payload(None), &audit).await;
+        assert!(result.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM upgrade_plans")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    /// 短期授权只在对应计划和目标均在执行时有效。
+    #[tokio::test]
+    async fn cancelled_plan_invalidates_download_scope() {
+        let (pool, audit) = upgrade_fixture().await;
+        let detail = create_plan(
+            &pool,
+            current_upgrade_payload(Some(vec!["node-1".into()])),
+            &audit,
+        )
+        .await
+        .unwrap();
+        let plan = &detail.plan.plan_id;
+        let target = &detail.targets[0].target_id;
+        let version = &detail.plan.target_version;
+        let platform = current_target_triple();
+        start_plan(&pool, plan, &audit).await.unwrap();
+        update_target_status(&pool, target, "running", None, None, None, None)
+            .await
+            .unwrap();
+        let token = issue_artifact_download_token(
+            &pool,
+            plan,
+            target,
+            Some("node-1"),
+            version,
+            "agent",
+            platform,
+        )
+        .await
+        .unwrap();
+        validate_artifact_download_token(&pool, &token, version, "agent", platform)
+            .await
+            .unwrap();
+        assert!(
+            validate_artifact_download_token(&pool, &token, version, "controller", platform)
+                .await
+                .is_err()
+        );
+        cancel_plan(&pool, plan, &audit).await.unwrap();
+        assert!(
+            validate_artifact_download_token(&pool, &token, version, "agent", platform)
+                .await
+                .is_err()
+        );
     }
 
     /// 验证主控同版本跳过后仍须等待本地 Agent，并阻止失败后的节点升级。
@@ -3204,15 +2925,11 @@ mod tests {
             &plan.target_version,
         );
         insert_target(&pool, &controller).await.unwrap();
-        create_agent_targets(
-            &pool,
-            &plan.plan_id,
-            &plan.target_version,
-            Some(vec!["local".to_string()]),
-            true,
-        )
-        .await
-        .unwrap();
+        let mut local = controller.clone();
+        local.target_id = "local-late".into();
+        local.target_type = "agent".into();
+        local.node_id = Some("local".into());
+        insert_target(&pool, &local).await.unwrap();
         let scheduled = list_schedulable_targets(&pool).await.unwrap();
         assert_eq!(scheduled.len(), 50);
         assert_eq!(scheduled[0].target_type, "controller");
@@ -3875,9 +3592,16 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                enforce_suite_compatibility(&pool, "9.0.0", Some(&nodes))
-                    .await
-                    .is_ok(),
+                check_suite_compatibility(
+                    &pool,
+                    "9.0.0",
+                    SuiteCompatibilityCheckPayload {
+                        node_ids: Some(nodes.clone())
+                    }
+                )
+                .await
+                .unwrap()
+                .compatible,
                 migrated
             );
         }
@@ -3886,9 +3610,16 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            enforce_suite_compatibility(&pool, "9.0.0", Some(&nodes))
-                .await
-                .is_err()
+            !check_suite_compatibility(
+                &pool,
+                "9.0.0",
+                SuiteCompatibilityCheckPayload {
+                    node_ids: Some(nodes)
+                }
+            )
+            .await
+            .unwrap()
+            .compatible
         );
     }
 
@@ -3969,111 +3700,79 @@ mod tests {
 
     #[tokio::test]
     async fn running_controller_target_recovers_after_restart() {
-        for legacy in [false, true] {
-            let pool = crate::test_support::setup_test_db().await;
-            sqlx::query(
-                "INSERT INTO users (id, username, password_hash) VALUES (1, 'tester', 'hash')",
-            )
+        let pool = crate::test_support::setup_test_db().await;
+        sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (1, 'tester', 'hash')")
             .execute(&pool)
             .await
             .unwrap();
-            let plan_id = "plan-controller-restart";
-            let target_id = "target-controller-restart";
-            let target_version = env!("CARGO_PKG_VERSION");
-            let plan = upgrade_plan(plan_id, target_version);
-            let target = controller_target(
-                plan_id,
-                target_id,
-                "running",
-                Some("restarting"),
-                target_version,
-            );
+        let plan_id = "plan-controller-restart";
+        let target_id = "target-controller-restart";
+        let target_version = env!("CARGO_PKG_VERSION");
+        let plan = upgrade_plan(plan_id, target_version);
+        let target = controller_target(
+            plan_id,
+            target_id,
+            "running",
+            Some("restarting"),
+            target_version,
+        );
 
-            insert_plan(&pool, &plan).await.unwrap();
-            insert_target(&pool, &target).await.unwrap();
+        insert_plan(&pool, &plan).await.unwrap();
+        insert_target(&pool, &target).await.unwrap();
 
-            record_event(
-                &pool,
-                plan_id,
-                Some(target_id),
-                "target_apply_submitted",
-                "restart submitted",
-                if legacy {
-                    json!({"artifact": "veydeck.tar.gz"})
-                } else {
-                    json!({"controllerProcessToken": "previous-process"})
-                },
-            )
-            .await
-            .unwrap();
+        record_event(
+            &pool,
+            plan_id,
+            Some(target_id),
+            "target_apply_submitted",
+            "restart submitted",
+            json!({"controllerProcessToken": "previous-process"}),
+        )
+        .await
+        .unwrap();
 
-            if legacy {
-                let submitted_at =
-                    (*CONTROLLER_PROCESS_STARTED_AT - chrono::Duration::seconds(1)).to_rfc3339();
-                sqlx::query("UPDATE upgrade_events SET created_at = ? WHERE plan_id = ? AND event_type = 'target_apply_submitted'")
-                .bind(submitted_at).bind(plan_id).execute(&pool).await.unwrap();
-            }
+        reconcile_running_controller_with_hash(
+            &pool,
+            &target,
+            &running_executable_sha256().unwrap(),
+        )
+        .await
+        .unwrap();
 
-            reconcile_running_controller_with_hash(
-                &pool,
-                &target,
-                &running_executable_sha256().unwrap(),
-            )
-            .await
-            .unwrap();
+        let targets = list_targets_by_plan(&pool, plan_id).await.unwrap();
+        let recovered = targets
+            .iter()
+            .find(|item| item.target_id == target_id)
+            .expect("controller target should exist");
+        assert_eq!(recovered.status, "succeeded");
+        assert!(recovered.sub_status.is_none());
+        assert!(recovered.finished_at.is_some());
 
-            let targets = list_targets_by_plan(&pool, plan_id).await.unwrap();
-            let recovered = targets
+        let updated_plan = get_plan(&pool, plan_id).await.unwrap().unwrap();
+        assert_eq!(updated_plan.status, "succeeded");
+        assert!(updated_plan.finished_at.is_some());
+
+        let events = list_events_by_plan(&pool, plan_id).await.unwrap();
+        assert!(
+            events
                 .iter()
-                .find(|item| item.target_id == target_id)
-                .expect("controller target should exist");
-            assert_eq!(recovered.status, "succeeded");
-            assert!(recovered.sub_status.is_none());
-            assert!(recovered.finished_at.is_some());
-
-            let updated_plan = get_plan(&pool, plan_id).await.unwrap().unwrap();
-            assert_eq!(updated_plan.status, "succeeded");
-            assert!(updated_plan.finished_at.is_some());
-
-            let events = list_events_by_plan(&pool, plan_id).await.unwrap();
-            assert!(
-                events
-                    .iter()
-                    .any(|event| event.event_type == "target_succeeded")
-            );
-        }
+                .any(|event| event.event_type == "target_succeeded")
+        );
     }
 
-    /// 旧事件仅在当前进程确实晚于提交时恢复，已有标记不能退化成时间判断。
+    /// 无有效进程标识的事件不能证明发生过重启。
     #[test]
-    fn controller_restart_identity_supports_legacy_events_without_false_completion() {
-        let started = Utc::now();
-        let before = (started - chrono::Duration::seconds(1)).to_rfc3339();
-        let after = (started + chrono::Duration::seconds(1)).to_rfc3339();
-        let legacy = json!({"artifact": "veydeck.tar.gz"});
-        assert!(controller_restart_observed(&legacy, &before, started).unwrap());
-        assert!(!controller_restart_observed(&legacy, &after, started).unwrap());
-        assert!(!controller_restart_observed(&legacy, &started.to_rfc3339(), started).unwrap());
-        assert!(controller_restart_observed(&legacy, "invalid", started).is_err());
+    fn restart_requires_distinct_process_identity() {
+        assert!(controller_restart_observed(&json!({})).is_err());
+        assert!(controller_restart_observed(&json!({"controllerProcessToken":""})).is_err());
         assert!(
             !controller_restart_observed(
-                &json!({"controllerProcessToken": CONTROLLER_PROCESS_TOKEN.as_str()}),
-                &before,
-                started
+                &json!({"controllerProcessToken":CONTROLLER_PROCESS_TOKEN.as_str()})
             )
             .unwrap()
         );
         assert!(
-            controller_restart_observed(
-                &json!({"controllerProcessToken": "previous-process"}),
-                &after,
-                started
-            )
-            .unwrap()
-        );
-        assert!(
-            controller_restart_observed(&json!({"controllerProcessToken": ""}), &before, started)
-                .is_err()
+            controller_restart_observed(&json!({"controllerProcessToken":"previous"})).unwrap()
         );
     }
 

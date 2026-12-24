@@ -224,8 +224,13 @@ pub async fn extended_socket(
 }
 
 /// 注册签名与本次命令凭据、节点标识和持久化序列号绑定，重放旧请求不能接管新会话。
-pub fn registration_statement(agent: &str, sequence: i64, credential: &str) -> Vec<u8> {
-    format!("veydeck-register-v1\n{agent}\n{sequence}\n{credential}").into_bytes()
+pub fn registration_statement(
+    agent: &str,
+    sequence: i64,
+    credential: &str,
+    platform: &str,
+) -> Vec<u8> {
+    format!("veydeck-register-v2\n{agent}\n{sequence}\n{credential}\n{platform}").into_bytes()
 }
 
 #[cfg(test)]
