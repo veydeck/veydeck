@@ -378,10 +378,6 @@ const nodeDiagnosticItems = computed(() => {
       label: t('app.nodes.detail.runtimeStatus'),
       value: detailValueLabel('runtime', node?.runtimeStatus),
     },
-    {
-      label: t('app.nodes.detail.healthStatus'),
-      value: statusLabel(node?.healthStatus as NodeStatus),
-    },
   ]
   if (session)
     items.push(
@@ -602,6 +598,7 @@ const setDeleting = (id: string, active: boolean) => {
   deletingIds.value = next
 }
 
+/** 手动检测只展示本次诊断结果，卡片状态仍由会话刷新维护。 */
 const checkNode = async (node: NodeSummary) => {
   if (!node.id || node.id === 'local') return
   if (isChecking(node.id)) return
@@ -620,7 +617,6 @@ const checkNode = async (node: NodeSummary) => {
     checkDetail.value = payload
     checkDetailTarget.value = node
     isCheckDrawerVisible.value = true
-    await fetchNodes()
   } catch {
     toastStore.error(t('app.nodes.check.failed'))
   } finally {

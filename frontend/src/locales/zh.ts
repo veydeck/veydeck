@@ -2905,7 +2905,6 @@ const zh: typeof en = {
         conflict: '节点处于冲突状态，请优先处理会话冲突或重复注册问题',
         lifecycleStatus: '生命周期状态',
         runtimeStatus: '运行时会话状态',
-        healthStatus: '健康状态',
         lastSeenAt: '最近可见',
         group: '分组',
         deployMethod: '部署方式',

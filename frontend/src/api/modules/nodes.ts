@@ -28,7 +28,6 @@ export interface NodeSummaryResponse {
   status: string
   lifecycleStatus?: string
   runtimeStatus?: string
-  healthStatus?: string
   tags: string[]
   metadata?: NodeMetadata
   lastSeenAt?: string

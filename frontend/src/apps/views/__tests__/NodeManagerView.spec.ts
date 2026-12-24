@@ -374,8 +374,11 @@ describe('NodeManagerView', () => {
     editCancel?.click()
     await flushPromises()
 
+    nodeStore.refreshNodes.mockClear()
     await invokeAction('检测')
     await flushPromises()
+    expect(nodesApi.check).toHaveBeenCalledWith('node-2')
+    expect(nodeStore.refreshNodes).not.toHaveBeenCalled()
     const checkDialog = document.querySelector('[data-ui="node-check-dialog"]')!
     expect(windowContent.contains(checkDialog)).toBe(true)
     expect(document.body.querySelector(':scope > .application-dialog-overlay')).toBeNull()
@@ -735,7 +738,10 @@ describe('NodeManagerView', () => {
     expect(deployment.textContent).toContain('[2001:db8::1]:22')
     expect(deployment.textContent).not.toContain('prepared')
     expect(diagnostics.textContent).toContain('已连接')
-    expect(diagnostics.textContent).toContain('未知')
+    expect(diagnostics.textContent).toContain('生命周期状态')
+    expect(diagnostics.textContent).toContain('运行时会话状态')
+    expect(diagnostics.textContent).not.toContain('健康状态')
+    expect(nodesApi.check).not.toHaveBeenCalled()
     expect(diagnostics.textContent).toContain('full-session-identifier')
     expect(diagnostics.querySelector('.vl-tag')).toBeNull()
     deployment.open = true

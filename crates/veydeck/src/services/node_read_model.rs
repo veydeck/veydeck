@@ -1,19 +1,16 @@
 //! 节点读模型服务：聚合库存、部署、会话与观测视图。
 
 use crate::models::node_observations::{
-    NodeObservationRecord, get_latest_node_observation_by_node_id,
-    list_node_observations_by_node_id,
+    get_latest_node_observation_by_node_id, list_node_observations_by_node_id,
 };
 use crate::models::node_provisioning::get_node_provisioning_by_node_id;
 use crate::models::node_sessions::{
     NodeSessionRecord, get_latest_session_by_node_id, list_sessions_by_node_id,
 };
 use crate::state::DbPool;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::Row;
-
-const HEALTH_FRESHNESS_SECONDS: i64 = 30;
 
 /// 节点列表与详情共用摘要视图。
 #[derive(Debug, Clone, Serialize)]
@@ -27,7 +24,6 @@ pub struct NodeSummaryView {
     pub status: String,
     pub lifecycle_status: String,
     pub runtime_status: Option<String>,
-    pub health_status: Option<String>,
     pub tags: Vec<String>,
     pub metadata: Option<serde_json::Value>,
     pub last_seen_at: Option<String>,
@@ -91,28 +87,23 @@ fn parse_json_value(raw: Option<String>) -> Option<serde_json::Value> {
     raw.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
 }
 
+/// 仅从会话读取运行状态，手动检测记录只供诊断。
 #[derive(Debug, Default)]
 struct RuntimeFacts {
     session_id: Option<String>,
     session_status: Option<String>,
     lease_expires_at: Option<String>,
     session_last_seen_at: Option<String>,
-    probe_result: Option<String>,
-    observed_at: Option<String>,
 }
 
 impl RuntimeFacts {
-    fn from_records(
-        session: Option<&NodeSessionRecord>,
-        observation: Option<&NodeObservationRecord>,
-    ) -> Self {
+    /// 将详情查询的会话记录转换为列表共用的运行时信息。
+    fn from_session(session: Option<&NodeSessionRecord>) -> Self {
         Self {
             session_id: session.map(|s| s.session_id.clone()),
             session_status: session.map(|item| item.status.clone()),
             lease_expires_at: session.map(|item| item.lease_expires_at.clone()),
             session_last_seen_at: session.and_then(|item| item.last_seen_at.clone()),
-            probe_result: observation.and_then(|item| item.probe_result.clone()),
-            observed_at: observation.map(|item| item.observed_at.clone()),
         }
     }
 
@@ -122,8 +113,6 @@ impl RuntimeFacts {
             session_status: row.try_get("latest_session_status")?,
             lease_expires_at: row.try_get("latest_lease_expires_at")?,
             session_last_seen_at: row.try_get("latest_session_last_seen_at")?,
-            probe_result: row.try_get("latest_probe_result")?,
-            observed_at: row.try_get("latest_observed_at")?,
         })
     }
 
@@ -142,34 +131,13 @@ impl RuntimeFacts {
             _ => self.session_status.clone(),
         }
     }
-
-    fn fresh_health_status(&self, now: DateTime<Utc>) -> Option<String> {
-        let observed_at = self
-            .observed_at
-            .as_deref()
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())?
-            .with_timezone(&Utc);
-        if now.signed_duration_since(observed_at) > Duration::seconds(HEALTH_FRESHNESS_SECONDS)
-            || observed_at > now + Duration::seconds(HEALTH_FRESHNESS_SECONDS)
-        {
-            return None;
-        }
-        let probe = parse_json_value(self.probe_result.clone())?;
-        probe
-            .get("status")
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_lowercase())
-    }
 }
 
-fn parse_health_status_from_facts(facts: &RuntimeFacts, now: DateTime<Utc>) -> Option<String> {
-    facts.fresh_health_status(now)
-}
-
+/// 生命周期优先。租约有效但本次会话的控制通道不可用时显示降级。
 fn compute_display_status(
     lifecycle_status: &str,
-    facts: &RuntimeFacts,
-    now: DateTime<Utc>,
+    runtime_status: Option<&str>,
+    control_connected: bool,
 ) -> String {
     if matches!(
         lifecycle_status,
@@ -178,18 +146,13 @@ fn compute_display_status(
         return lifecycle_status.to_string();
     }
 
-    if facts.has_live_session(now) {
-        if facts
-            .session_id
-            .as_deref()
-            .is_some_and(|id| crate::services::node_connection::lookup(id).is_none())
-        {
-            return "degraded".into();
+    if runtime_status == Some("active") {
+        return if control_connected {
+            "online"
+        } else {
+            "degraded"
         }
-        return match parse_health_status_from_facts(facts, now).as_deref() {
-            Some("offline" | "degraded" | "unreachable") => "degraded".to_string(),
-            _ => "online".to_string(),
-        };
+        .into();
     }
 
     if lifecycle_status == "draft" {
@@ -207,11 +170,17 @@ fn map_node_summary_row(
     let tags = serde_json::from_str::<Vec<String>>(&labels_raw).unwrap_or_default();
     let address: Option<String> = row.try_get("ssh_addr")?;
     let lifecycle_status: String = row.try_get("status")?;
-    let now = Utc::now();
-    let runtime_status = facts.runtime_status(now);
-    let health_status = parse_health_status_from_facts(facts, now);
-
-    let status = compute_display_status(&lifecycle_status, facts, now);
+    let runtime_status = facts.runtime_status(Utc::now());
+    let control_connected = runtime_status.as_deref() == Some("active")
+        && facts
+            .session_id
+            .as_deref()
+            .is_some_and(|id| crate::services::node_connection::lookup(id).is_some());
+    let status = compute_display_status(
+        &lifecycle_status,
+        runtime_status.as_deref(),
+        control_connected,
+    );
     let mut metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw).ok();
 
     if status != "online"
@@ -231,7 +200,6 @@ fn map_node_summary_row(
         status,
         lifecycle_status,
         runtime_status,
-        health_status,
         tags,
         metadata,
         last_seen_at: facts
@@ -244,11 +212,7 @@ fn map_node_summary_row(
 async fn fetch_summary_components(
     pool: &DbPool,
     node_id: &str,
-) -> sqlx::Result<(
-    Option<NodeSummaryView>,
-    Option<NodeSessionRecord>,
-    Option<NodeObservationRecord>,
-)> {
+) -> sqlx::Result<(Option<NodeSummaryView>, Option<NodeSessionRecord>)> {
     let row = sqlx::query(
         r#"
         SELECT
@@ -272,15 +236,14 @@ async fn fetch_summary_components(
     .fetch_optional(pool)
     .await?;
     let session = get_latest_session_by_node_id(pool, node_id).await?;
-    let observation = get_latest_node_observation_by_node_id(pool, node_id).await?;
     let summary = match row {
         Some(row) => {
-            let facts = RuntimeFacts::from_records(session.as_ref(), observation.as_ref());
+            let facts = RuntimeFacts::from_session(session.as_ref());
             Some(map_node_summary_row(&row, &facts)?)
         }
         None => None,
     };
-    Ok((summary, session, observation))
+    Ok((summary, session))
 }
 
 /// 读取节点列表聚合视图。
@@ -297,16 +260,6 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummaryV
                     PARTITION BY node_id ORDER BY registered_at DESC, created_at DESC
                 ) AS row_number
             FROM node_sessions
-        ),
-        latest_observations AS (
-            SELECT
-                node_id,
-                probe_result,
-                observed_at,
-                ROW_NUMBER() OVER (
-                    PARTITION BY node_id ORDER BY observed_at DESC, created_at DESC
-                ) AS row_number
-            FROM node_observations
         )
         SELECT
             n.node_id,
@@ -322,16 +275,12 @@ pub async fn list_node_summaries(pool: &DbPool) -> sqlx::Result<Vec<NodeSummaryV
             s.session_id AS latest_session_id,
             s.status AS latest_session_status,
             s.lease_expires_at AS latest_lease_expires_at,
-            s.last_seen_at AS latest_session_last_seen_at,
-            o.probe_result AS latest_probe_result,
-            o.observed_at AS latest_observed_at
+            s.last_seen_at AS latest_session_last_seen_at
         FROM nodes n
         LEFT JOIN node_provisioning p
           ON p.node_id = n.node_id
         LEFT JOIN latest_sessions s
           ON s.node_id = n.node_id AND s.row_number = 1
-        LEFT JOIN latest_observations o
-          ON o.node_id = n.node_id AND o.row_number = 1
         ORDER BY n.created_at DESC
         "#,
     )
@@ -367,9 +316,8 @@ pub async fn get_node_summary(
             description: Some("Local Controller".to_string()),
             address: Some("127.0.0.1".to_string()),
             status: local_status.clone(),
-            lifecycle_status: local_status.clone(),
+            lifecycle_status: local_status,
             runtime_status: session.as_ref().map(|value| value.status.clone()),
-            health_status: Some(local_status.clone()),
             tags: vec!["local".to_string()],
             metadata: None,
             last_seen_at: session.and_then(|value| value.last_seen_at),
@@ -380,8 +328,7 @@ pub async fn get_node_summary(
 
 /// 聚合单个节点详情视图。
 pub async fn get_node_detail(pool: &DbPool, node_id: &str) -> sqlx::Result<Option<NodeDetailView>> {
-    let (node, session_record, observation_record) =
-        fetch_summary_components(pool, node_id).await?;
+    let (node, session_record) = fetch_summary_components(pool, node_id).await?;
     let Some(node) = node else {
         return Ok(None);
     };
@@ -416,14 +363,16 @@ pub async fn get_node_detail(pool: &DbPool, node_id: &str) -> sqlx::Result<Optio
 
     let is_active = node.status == "online" || node.status == "degraded";
     let latest_observation = if is_active {
-        observation_record.map(|record| NodeObservationView {
-            observation_id: record.observation_id,
-            source: record.source,
-            system_snapshot: parse_json_value(record.system_snapshot),
-            docker_snapshot: parse_json_value(record.docker_snapshot),
-            probe_result: parse_json_value(record.probe_result),
-            observed_at: record.observed_at,
-        })
+        get_latest_node_observation_by_node_id(pool, node_id)
+            .await?
+            .map(|record| NodeObservationView {
+                observation_id: record.observation_id,
+                source: record.source,
+                system_snapshot: parse_json_value(record.system_snapshot),
+                docker_snapshot: parse_json_value(record.docker_snapshot),
+                probe_result: parse_json_value(record.probe_result),
+                observed_at: record.observed_at,
+            })
     } else {
         None
     };
@@ -617,34 +566,41 @@ mod tests {
         node_id.to_string()
     }
 
+    /// 仅当前会话的有效租约和控制通道共同决定运行中的节点是否在线。
     #[test]
-    fn lifecycle_and_freshness_control_display_state() {
+    fn lifecycle_lease_and_control_channel_determine_display_status() {
         let now = Utc::now();
-        let live = RuntimeFacts {
-            session_id: None,
+        let mut session = RuntimeFacts {
             session_status: Some("active".to_string()),
             lease_expires_at: Some((now + Duration::minutes(1)).to_rfc3339()),
-            session_last_seen_at: Some(now.to_rfc3339()),
-            probe_result: Some(r#"{"status":"degraded"}"#.to_string()),
-            observed_at: Some(now.to_rfc3339()),
+            ..Default::default()
         };
-        assert_eq!(compute_display_status("retired", &live, now), "retired");
-        assert_eq!(compute_display_status("conflict", &live, now), "conflict");
-        assert_eq!(compute_display_status("online", &live, now), "degraded");
+        let live = session.runtime_status(now);
+        assert_eq!(
+            compute_display_status("retired", live.as_deref(), true),
+            "retired"
+        );
+        assert_eq!(
+            compute_display_status("conflict", live.as_deref(), true),
+            "conflict"
+        );
+        assert_eq!(
+            compute_display_status("online", live.as_deref(), true),
+            "online"
+        );
+        assert_eq!(
+            compute_display_status("online", live.as_deref(), false),
+            "degraded"
+        );
 
-        let stale = RuntimeFacts {
-            observed_at: Some((now - Duration::seconds(31)).to_rfc3339()),
-            ..live
-        };
-        assert_eq!(stale.fresh_health_status(now), None);
-        assert_eq!(compute_display_status("online", &stale, now), "online");
-
-        let expired = RuntimeFacts {
-            lease_expires_at: Some((now - Duration::seconds(1)).to_rfc3339()),
-            ..stale
-        };
-        assert_eq!(expired.runtime_status(now).as_deref(), Some("expired"));
-        assert_eq!(compute_display_status("online", &expired, now), "offline");
+        session.lease_expires_at = Some(now.to_rfc3339());
+        let expired = session.runtime_status(now);
+        assert_eq!(expired.as_deref(), Some("expired"));
+        assert_eq!(
+            compute_display_status("online", expired.as_deref(), true),
+            "offline"
+        );
+        assert_eq!(compute_display_status("online", None, false), "offline");
     }
 
     #[tokio::test]
@@ -800,7 +756,12 @@ mod tests {
         assert_eq!(detail.node.node_id, node_id);
         assert_eq!(detail.node.status, "degraded");
         assert_eq!(detail.node.lifecycle_status, "online");
-        assert_eq!(detail.node.health_status.as_deref(), Some("online"));
+        assert!(
+            serde_json::to_value(&detail.node)
+                .unwrap()
+                .get("healthStatus")
+                .is_none()
+        );
         assert_eq!(
             detail.node.tags,
             vec!["prod".to_string(), "gpu".to_string()]

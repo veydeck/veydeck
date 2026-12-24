@@ -25,7 +25,6 @@ export interface NodeSummary {
   status: NodeStatus
   lifecycleStatus?: string
   runtimeStatus?: string
-  healthStatus?: string
   tags: string[]
   metadata?: Record<string, unknown>
   lastSeenAt?: string
@@ -109,7 +108,6 @@ export const useNodeStore = defineStore('node', () => {
     status: (node.status as NodeStatus) || 'unknown',
     lifecycleStatus: node.lifecycleStatus,
     runtimeStatus: node.runtimeStatus,
-    healthStatus: node.healthStatus,
     tags: node.tags || [],
     metadata: node.metadata,
     lastSeenAt: node.lastSeenAt,

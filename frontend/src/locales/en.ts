@@ -2970,7 +2970,6 @@ const en = {
         conflict: 'Node is in conflict. Please resolve session conflict first.',
         lifecycleStatus: 'Lifecycle Status',
         runtimeStatus: 'Runtime Status',
-        healthStatus: 'Health Status',
         lastSeenAt: 'Last Seen',
         group: 'Group',
         deployMethod: 'Deploy Method',
