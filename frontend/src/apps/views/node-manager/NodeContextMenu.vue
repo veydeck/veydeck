@@ -142,6 +142,9 @@ button {
 button:hover:not(:disabled),
 button:focus-visible {
   background: var(--vdl-bg-muted);
+}
+
+button:focus-visible {
   outline: 2px solid var(--vdl-border-brand);
   outline-offset: -2px;
 }
@@ -151,12 +154,22 @@ button:disabled {
   cursor: default;
 }
 
-button:first-child,
-button:has(+ .btn-stop) {
-  border-bottom: 1px solid var(--vdl-border-subtle);
-  border-radius: 0;
-  margin-bottom: var(--vdl-space-1);
+/* 在分组间隙绘制分隔线，避免改变菜单项的圆角和焦点框。 */
+button:is(:first-child:not(:last-child), :has(+ .btn-stop)) {
+  position: relative;
+  margin-bottom: var(--vdl-space-2);
 }
+
+button:is(:first-child:not(:last-child), :has(+ .btn-stop))::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(-1 * var(--vdl-space-1));
+  height: 1px;
+  background: var(--vdl-border-subtle);
+  pointer-events: none;
+}
+
 .btn-delete,
 .btn-stop {
   color: var(--vdl-danger);
