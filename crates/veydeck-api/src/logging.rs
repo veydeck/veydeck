@@ -134,6 +134,10 @@ fn reason(error: &str) -> Option<&'static str> {
         "No such file or directory",
         "Address already in use",
         "Certificate expired",
+        "Migration checksum mismatch",
+        "Removed migration version",
+        "Incomplete migration version",
+        "Database migration failed",
         "Database is locked",
         "Pool timed out",
         "Timed out",
@@ -360,6 +364,19 @@ mod tests {
                 "WARN  [database] Database unavailable: Permission denied",
                 "DEBUG [agent] Connection closed"
             ]
+        );
+    }
+
+    /// 保留可操作的迁移错误类别，去掉数据库路径等上下文。
+    #[test]
+    fn migration_failure_is_classified_without_private_details() {
+        assert_eq!(
+            reason("Database '/private/db': migration checksum mismatch: migration version 1"),
+            Some("Migration checksum mismatch")
+        );
+        assert_eq!(
+            reason("Database '/private/db': removed migration version 1"),
+            Some("Removed migration version")
         );
     }
 

@@ -62,6 +62,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// 在临时数据库副本上检查配置及迁移，避免影响现有服务。
+    Preflight,
     /// 启动 Agent 服务
     Start,
 }
@@ -72,11 +74,27 @@ async fn main() -> std::process::ExitCode {
         eprintln!("{err}");
         return std::process::ExitCode::FAILURE;
     }
-    let _args = Cli::parse();
+    if matches!(Cli::parse().command, Commands::Preflight) {
+        if let Err(err) = config::load_config() {
+            eprintln!("{err}");
+            return std::process::ExitCode::FAILURE;
+        }
+        let path = veydeck_contracts::paths::db_dir().join(veydeck_contracts::paths::AGENT_DB);
+        if let Err(err) =
+            veydeck_api::preflight::check_database(&path, &sqlx::migrate!("./migrations")).await
+        {
+            eprintln!("{err}");
+            return std::process::ExitCode::FAILURE;
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
 
     load_env();
     let _log_guard = veydeck_api::logging::init("agent");
-    config::init();
+    if let Err(err) = config::init() {
+        eprintln!("{err}");
+        return std::process::ExitCode::FAILURE;
+    }
     if default_provider().install_default().is_err() {
         tracing::error!("Failed to install TLS provider");
         return std::process::ExitCode::FAILURE;

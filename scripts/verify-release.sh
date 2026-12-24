@@ -26,6 +26,9 @@ cd "$(dirname "$package")"
 verify_archive "$(basename "$package")"
 tar -xzf "$package" -C "$work"
 cd "$work/veydeck-$version"
+minisign -Vq -p "$work/key.pub" -m install.sha256 -x install.sha256.sig
+sha256sum --check --strict --quiet install.sha256
+grep -qx 'UNSIGNED_DEVELOPMENT=false' install.sh
 minisign -Vq -p "$work/key.pub" -m release.json -x release.json.sig
 channel=stable
 if [[ "$version" == *-* ]]; then channel=prerelease; fi

@@ -74,6 +74,19 @@ fn config_path() -> PathBuf {
     }
 }
 
+/// 预检仅校验已有监听配置，不生成或覆盖文件。
+pub fn validate_existing() -> Result<()> {
+    let path = config_path();
+    if !path.try_exists()? && !path.is_symlink() {
+        return Ok(());
+    }
+    let valid = load().is_ok_and(|cfg| !cfg.host.trim().is_empty() && cfg.port != 0);
+    if !valid {
+        bail!("Invalid listener configuration at {}", path.display());
+    }
+    Ok(())
+}
+
 pub fn load_or_default() -> ListenConfig {
     match load() {
         Ok(cfg) => cfg,

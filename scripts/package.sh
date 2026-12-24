@@ -44,7 +44,14 @@ trap cleanup EXIT
 
 mkdir -p "$STAGING_DIR/$BUNDLE_DIR_NAME/templates"
 
-cp "$ROOT_DIR/deploy/install.sh" "$STAGING_DIR/$BUNDLE_DIR_NAME/"
+bundle="$STAGING_DIR/$BUNDLE_DIR_NAME"
+cp "$ROOT_DIR/deploy/"{install,install-guard}.sh "$bundle/"
+public_key="$(sed -n 's/^pub const VEYDECK_RELEASE_PUBLIC_KEY: .* = "\(.*\)";/\1/p' "$ROOT_DIR/crates/veydeck-upgrade/src/signing_key.rs")"
+[[ -n "$public_key" ]] || fail "missing release verification key"
+sed -i "s|__RELEASE_PUBLIC_KEY__|$public_key|" "$bundle/install.sh"
+if [[ "$BUILD_PROFILE" == fast-release && -z "${VEYDECK_SIGNING_PRIVATE_KEY:-}" ]]; then
+  sed -i 's/^UNSIGNED_DEVELOPMENT=false$/UNSIGNED_DEVELOPMENT=true/' "$bundle/install.sh"
+fi
 
 cp "$BIN_DIR/veydeckctl" "$STAGING_DIR/$BUNDLE_DIR_NAME/veydeckctl"
 
@@ -143,6 +150,14 @@ cat <<EOF > "$STAGING_DIR/$BUNDLE_DIR_NAME/release.json"
 }
 EOF
 sign_file "$STAGING_DIR/$BUNDLE_DIR_NAME/release.json"
+
+# 安装前一次验签覆盖脚本依赖、模板、工具和两个组件，防止混用不同构建。
+(
+  cd "$bundle"
+  sha256sum install-guard.sh templates/{veydeck.service,veydeck-agent.service,veydeck.toml} \
+    veydeckctl release.json veydeck{,-agent}-"$TARGET_TRIPLE".tar.gz{,.sha256} >install.sha256
+)
+sign_file "$bundle/install.sha256"
 
 OUT_FILE="$(dirname "$OUT_FILE")/veydeck-${VEYDECK_VERSION}-${TARGET_TRIPLE}.tar.gz"
 tar \

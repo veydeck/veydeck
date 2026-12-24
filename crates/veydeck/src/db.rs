@@ -2,10 +2,12 @@
 
 use crate::state::DbPool;
 use anyhow::{Context, Result};
+#[cfg(test)]
 use sqlx::migrate::MigrateError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::path::Path;
 use std::str::FromStr;
+use veydeck_api::preflight::migration_failure_message;
 use veydeck_contracts::paths;
 
 /// 初始化 `veydeck` 服务的单一数据库连接池。
@@ -60,22 +62,6 @@ async fn create_pool(path: &str) -> Result<DbPool> {
     tracing::info!("Database migrations completed");
 
     Ok(pool)
-}
-
-/// 将迁移错误转换为可操作的启动提示。
-fn migration_failure_message(path: &Path, error: &MigrateError) -> String {
-    let database = path.display();
-    match error {
-        MigrateError::VersionMissing(version) => format!(
-            "Veydeck database migration history is incompatible with this build: database '{database}' contains removed migration version {version}. Back up the database, remove it, and restart Veydeck to create a clean database."
-        ),
-        MigrateError::VersionMismatch(version) => format!(
-            "Veydeck database migration history is incompatible with this build: migration version {version} in database '{database}' differs from the current migration file. Back up the database, remove it, and restart Veydeck to create a clean database."
-        ),
-        _ => format!(
-            "Failed to migrate Veydeck database '{database}': {error}. Check database permissions, available disk space, and migration files, then restart Veydeck."
-        ),
-    }
 }
 
 /// 为 SQLite 连接提供一组优化的默认选项。

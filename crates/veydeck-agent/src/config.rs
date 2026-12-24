@@ -83,9 +83,10 @@ fn default_min_supported_controller_version() -> String {
 static CONFIG: OnceLock<AgentConfig> = OnceLock::new();
 
 /// 读取配置并初始化全局缓存。
-pub fn init() {
-    let config = load_config().unwrap_or_default();
-    let _ = CONFIG.set(config);
+pub fn init() -> anyhow::Result<()> {
+    CONFIG
+        .set(load_config()?)
+        .map_err(|_| anyhow::anyhow!("Agent configuration already initialized"))
 }
 
 /// 返回全局配置实例，必要时使用默认值。
@@ -93,9 +94,25 @@ pub fn get() -> &'static AgentConfig {
     CONFIG.get_or_init(AgentConfig::default)
 }
 
-fn load_config() -> Option<AgentConfig> {
-    let raw = fs::read_to_string(config_path()).ok()?;
-    toml::from_str(&raw).ok()
+/// 配置缺失时允许首次安装，解析错误不得回显注册令牌或悄悄使用默认身份。
+pub fn load_config() -> anyhow::Result<AgentConfig> {
+    let path = config_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(AgentConfig::default());
+        }
+        Err(err) => anyhow::bail!(
+            "Cannot read Agent configuration at {}: {err}",
+            path.display()
+        ),
+    };
+    toml::from_str(&raw).map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid Agent configuration at {}: check TOML and field types",
+            path.display()
+        )
+    })
 }
 
 fn production_home() -> PathBuf {

@@ -1179,47 +1179,52 @@ async fn replace_local_binary(
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     verify_sha256(&binary, expected_hash)
         .map_err(|err| ApiError::BadRequest(format!("staged executable {err}")))?;
-    let backup_dir =
-        PathBuf::from(&crate::config::get().upgrade.download_cache_dir).join("controller-backup");
-    tokio::fs::create_dir_all(&backup_dir)
+    let staged = current.with_file_name(format!(".{name}.{}", new_uuid_v7()));
+    let mut staged_file = tokio::fs::File::create_new(&staged)
         .await
         .map_err(ApiError::Io)?;
-    let backup = backup_dir.join(format!("{name}.prev"));
-    if backup.is_file() {
-        tokio::fs::remove_file(&backup)
+    let result = async {
+        staged_file.write_all(&binary).await.map_err(ApiError::Io)?;
+        staged_file.sync_all().await.map_err(ApiError::Io)?;
+        drop(staged_file);
+
+        let mut permissions = tokio::fs::metadata(&staged)
+            .await
+            .map_err(ApiError::Io)?
+            .permissions();
+        permissions.set_mode(0o755);
+        tokio::fs::set_permissions(&staged, permissions)
             .await
             .map_err(ApiError::Io)?;
-    }
-    tokio::fs::copy(&current, &backup)
-        .await
-        .map_err(ApiError::Io)?;
-
-    let staged = current.with_file_name(format!("{name}.next"));
-    if staged.is_file() {
-        tokio::fs::remove_file(&staged)
+        veydeck_api::preflight::check_staged_binary(&staged)
             .await
             .map_err(ApiError::Io)?;
+        let backup_dir = PathBuf::from(&crate::config::get().upgrade.download_cache_dir)
+            .join("controller-backup");
+        tokio::fs::create_dir_all(&backup_dir)
+            .await
+            .map_err(ApiError::Io)?;
+        let backup = backup_dir.join(format!("{name}.prev"));
+        if backup.is_file() {
+            tokio::fs::remove_file(&backup)
+                .await
+                .map_err(ApiError::Io)?;
+        }
+        tokio::fs::copy(&current, &backup)
+            .await
+            .map_err(ApiError::Io)?;
+
+        tokio::fs::rename(&staged, &current)
+            .await
+            .map_err(ApiError::Io)?;
+
+        Ok(())
     }
-    let mut staged_file = tokio::fs::File::create(&staged)
-        .await
-        .map_err(ApiError::Io)?;
-    staged_file.write_all(&binary).await.map_err(ApiError::Io)?;
-    staged_file.sync_all().await.map_err(ApiError::Io)?;
-    drop(staged_file);
-
-    let mut permissions = tokio::fs::metadata(&staged)
-        .await
-        .map_err(ApiError::Io)?
-        .permissions();
-    permissions.set_mode(0o755);
-    tokio::fs::set_permissions(&staged, permissions)
-        .await
-        .map_err(ApiError::Io)?;
-    tokio::fs::rename(&staged, &current)
-        .await
-        .map_err(ApiError::Io)?;
-
-    Ok(())
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&staged).await;
+    }
+    result
 }
 
 fn should_restart_controller(current: &Path) -> bool {

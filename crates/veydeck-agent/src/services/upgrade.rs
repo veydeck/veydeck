@@ -390,9 +390,14 @@ pub async fn apply(payload: UpgradeApplyRequest) -> ApiResult<AgentUpgradeState>
     tokio::fs::copy(&current, &backup)
         .await
         .map_err(AgentError::from)?;
-    replace_executable(&staged, &current, state.target_binary_sha256.as_deref())
-        .await
-        .map_err(AgentError::from)?;
+    replace_executable(
+        &staged,
+        &current,
+        state.target_binary_sha256.as_deref(),
+        true,
+    )
+    .await
+    .map_err(AgentError::from)?;
     let _ = tokio::fs::remove_file(&staged).await;
 
     state.status = if should_restart_after_replace(&current) {
@@ -423,9 +428,14 @@ pub async fn rollback(payload: UpgradeRollbackRequest) -> ApiResult<AgentUpgrade
     }
     let current = std::env::current_exe()
         .map_err(|err| AgentError::Internal(format!("failed to resolve current binary: {err}")))?;
-    replace_executable(&backup, &current, state.backup_binary_sha256.as_deref())
-        .await
-        .map_err(AgentError::from)?;
+    replace_executable(
+        &backup,
+        &current,
+        state.backup_binary_sha256.as_deref(),
+        false,
+    )
+    .await
+    .map_err(AgentError::from)?;
 
     state.status = if should_restart_after_replace(&current) {
         schedule_agent_restart();
@@ -444,6 +454,7 @@ async fn replace_executable(
     source: &Path,
     current: &Path,
     expected: Option<&str>,
+    preflight: bool,
 ) -> std::io::Result<()> {
     let next = current.with_file_name(format!(".veydeck-agent-{}", uuid::Uuid::new_v4()));
     let mut input = tokio::fs::File::open(source).await?;
@@ -463,6 +474,9 @@ async fn replace_executable(
                 std::io::ErrorKind::InvalidData,
                 "Agent replacement digest mismatch",
             ));
+        }
+        if preflight {
+            veydeck_api::preflight::check_staged_binary(&next).await?;
         }
         tokio::fs::rename(&next, current).await
     }
@@ -627,7 +641,7 @@ mod tests {
             .unwrap();
         let hash = veydeck_upgrade::compute_file_sha256(&backup).unwrap();
         assert!(
-            replace_executable(&backup, &current, Some("wrong"))
+            replace_executable(&backup, &current, Some("wrong"), false)
                 .await
                 .is_err()
         );
@@ -635,7 +649,7 @@ mod tests {
             std::fs::read(&current).unwrap(),
             std::fs::read("/bin/sleep").unwrap()
         );
-        replace_executable(&backup, &current, Some(&hash))
+        replace_executable(&backup, &current, Some(&hash), false)
             .await
             .unwrap();
         assert!(child.try_wait().unwrap().is_none());

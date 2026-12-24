@@ -51,6 +51,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// 在临时数据库副本上检查配置及迁移，避免影响现有服务。
+    Preflight,
     /// 启动控制台服务
     Start {
         #[arg(short = 'p', long = "port")]
@@ -79,11 +81,14 @@ async fn main() -> std::process::ExitCode {
         eprintln!("{err}");
         return std::process::ExitCode::FAILURE;
     }
-    load_env();
-    let _log_guard = veydeck_api::logging::init("master");
     let args = Cli::parse();
+    if !matches!(args.command, Commands::Preflight) {
+        load_env();
+    }
+    let _log_guard = (!matches!(args.command, Commands::Preflight))
+        .then(|| veydeck_api::logging::init("master"));
     if let Err(err) = config::init() {
-        tracing::error!("{err}");
+        eprintln!("{err}");
         return std::process::ExitCode::FAILURE;
     }
     if default_provider().install_default().is_err() {
@@ -92,6 +97,20 @@ async fn main() -> std::process::ExitCode {
     }
 
     let (listen_host, listen_port, runtime_listen) = match args.command {
+        Commands::Preflight => {
+            if let Err(err) = runtime_config::validate_existing() {
+                eprintln!("{err}");
+                return std::process::ExitCode::FAILURE;
+            }
+            let path = veydeck_contracts::paths::db_dir().join(veydeck_contracts::paths::MASTER_DB);
+            if let Err(err) =
+                veydeck_api::preflight::check_database(&path, &sqlx::migrate!("./migrations")).await
+            {
+                eprintln!("{err}");
+                return std::process::ExitCode::FAILURE;
+            }
+            return std::process::ExitCode::SUCCESS;
+        }
         Commands::InitRuntimeConfig {
             host,
             http_port,

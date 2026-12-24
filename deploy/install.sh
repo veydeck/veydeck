@@ -56,29 +56,6 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
-wait_for_agent_socket() {
-  local socket_path="$1"
-  for _ in {1..30}; do
-    if $PREFIX systemctl is-active --quiet veydeck-agent && $PREFIX test -S "$socket_path"; then
-      return 0
-    fi
-    sleep 1
-  done
-  fail "veydeck-agent did not create a ready Unix socket within 30 seconds: $socket_path"
-}
-
-wait_for_veydeck_listener() {
-  local port="$1"
-  for _ in {1..30}; do
-    if $PREFIX systemctl is-active --quiet veydeck \
-      && (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  fail "veydeck did not create a ready HTTPS listener within 30 seconds: 127.0.0.1:${port}"
-}
-
 random_chars() {
   local length="$1"
   local charset="$2"
@@ -256,6 +233,7 @@ normalize_abs_path() {
   while [[ "$path" != "/" && "$path" == */ ]]; do
     path="${path%/}"
   done
+  [[ "$path" != / && "$path" == "$(realpath -m -- "$path")" ]] || fail "use a dedicated, canonical installation directory"
   echo "$path"
 }
 
@@ -272,7 +250,7 @@ detect_existing_veydeck_home() {
     fi
   done
   if [[ -f /opt/veydeck/config/agent.install_dir ]]; then
-    $PREFIX cat /opt/veydeck/config/agent.install_dir | head -n 1
+    cat /opt/veydeck/config/agent.install_dir | head -n 1
     return 0
   fi
   return 1
@@ -286,7 +264,7 @@ load_existing_runtime_config() {
   local existing_port
   local existing_public_host
   [[ -f "$path" ]] || fail "existing runtime config not found: $path"
-  content="$($PREFIX cat "$path")" || fail "failed to read existing runtime config: $path"
+  content="$(cat "$path")" || fail "failed to read existing runtime config: $path"
   existing_host="$(printf '%s\n' "$content" | sed -nE 's/.*"host"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1)"
   existing_port="$(printf '%s\n' "$content" | sed -nE 's/.*"port"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' | head -n 1)"
   existing_public_host="$(printf '%s\n' "$content" | sed -nE 's/.*"publicHost"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' | head -n 1)"
@@ -298,6 +276,7 @@ load_existing_runtime_config() {
   if [[ -n "$existing_public_host" ]]; then
     validate_callback_host "$existing_public_host"
   fi
+  original_port="$existing_port"
   if [[ "$VEYDECK_HOST_FROM_ARG" != "true" ]]; then
     VEYDECK_HOST="$existing_host"
   fi
@@ -395,17 +374,13 @@ port_in_use() {
   return 1
 }
 
-sudo_prefix() {
-  if [[ "$(id -u)" -eq 0 ]]; then
-    echo ""
-    return
-  fi
-  if command -v sudo >/dev/null 2>&1; then
-    echo "sudo"
-    return
-  fi
-  fail "root privileges or sudo are required"
-}
+# 一次提权覆盖整个维护窗口，避免回滚过程中 sudo 缓存过期。
+if ((EUID != 0)); then
+  require_cmd sudo
+  exec sudo -- bash "$SCRIPT_DIR/install.sh" "$@"
+fi
+RELEASE_PUBLIC_KEY="__RELEASE_PUBLIC_KEY__"
+UNSIGNED_DEVELOPMENT=false
 
 VEYDECK_HOST="::"
 VEYDECK_HOST_FROM_ARG="false"
@@ -414,7 +389,7 @@ VEYDECK_PORT_FROM_ARG="false"
 VEYDECK_PUBLIC_HOST=""
 VEYDECK_PUBLIC_HOST_FROM_ARG="false"
 VEYDECK_HOME="/opt/veydeck"
-PREFIX="$(sudo_prefix)"
+
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -544,16 +519,6 @@ if [[ "$PRESERVE_EXISTING_SECURITY" != "true" ]]; then
   validate_safe_entry "$SAFE_ENTRY" || fail "Safe entry must be 8-32 ASCII letters or digits and must not use a reserved path prefix"
 fi
 
-if [[ "$installed" == "true" ]]; then
-  log "Stopping existing Veydeck services for overwrite..."
-  $PREFIX systemctl stop veydeck-agent >/dev/null 2>&1 || true
-  $PREFIX systemctl stop veydeck >/dev/null 2>&1 || true
-fi
-
-if port_in_use "$VEYDECK_PORT"; then
-  fail "Veydeck port is already in use: $VEYDECK_PORT"
-fi
-
 log_section "== Veydeck install started"
 log "system: $(uname -s) $(uname -m)"
 if [[ -f /etc/os-release ]]; then
@@ -580,43 +545,75 @@ else
   fi
 fi
 
-log "checking systemd..."
-require_cmd systemctl
-log "checking tar..."
-require_cmd tar
-# PREFIX was initialized above
-log "checking firewall status..."
-maybe_open_firewall_port "$PREFIX" "$VEYDECK_PORT"
-
-install_from_tarball() {
-  local component="$1"  # "controller" or "agent"
-  local name="$2"       # "veydeck" or "veydeck-agent"
-  local tarball
-  if [[ "$component" == "agent" ]]; then
-    tarball="$(find "$SCRIPT_DIR" -maxdepth 1 -type f -name "veydeck-agent-*.tar.gz" | sort | head -n 1)"
-  else
-    tarball="$(
-      find "$SCRIPT_DIR" -maxdepth 1 -type f \
-        -name "veydeck-*.tar.gz" \
-        ! -name "veydeck-agent-*.tar.gz" \
-        ! -name "veydeck-[0-9]*.tar.gz" \
-        | sort \
-        | head -n 1
-    )"
+for tool in curl flock sha256sum tar systemctl df du install mountpoint stat; do require_cmd "$tool"; done
+exec 9>/run/veydeck-install.lock
+flock -n 9 || fail "another Veydeck installation is running"
+platform="linux-$(uname -m)"
+case "$platform" in linux-x86_64|linux-aarch64) ;; *) fail "unsupported architecture: $platform" ;; esac
+stage="$(mktemp -d)"
+trap 'rm -r -- "$stage"' EXIT
+# 将本次使用的文件固定到私有目录，避免校验后又从原目录读取不同的文件。
+mkdir "$stage/templates"
+for item in install-guard.sh templates/{veydeck.service,veydeck-agent.service,veydeck.toml} \
+            veydeckctl release.json veydeck{,-agent}-"$platform".tar.gz{,.sha256} install.sha256; do
+  [[ -s "$SCRIPT_DIR/$item" && -f "$SCRIPT_DIR/$item" ]] || fail "missing installation file for $platform: $item"
+  cp -- "$SCRIPT_DIR/$item" "$stage/$item"
+done
+# 正式构建强制验证安装清单，只有打包时明确标记的无签名开发包可跳过验签。
+if [[ "$UNSIGNED_DEVELOPMENT" == true ]]; then
+  warn "Unsigned fast-release development build. Only use a trusted local build."
+else
+  require_cmd minisign
+  printf '%s' "$RELEASE_PUBLIC_KEY" | base64 -d >"$stage/key.pub"
+  minisign -Vq -p "$stage/key.pub" -m "$stage/install.sha256" -x "$SCRIPT_DIR/install.sha256.sig" ||
+    fail "installation manifest signature verification failed"
+fi
+(
+  cd "$stage"
+  sha256sum --check --strict --quiet install.sha256 || fail "installation files do not match the signed manifest"
+  for name in veydeck veydeck-agent; do
+    archive="$name-$platform.tar.gz"
+    [[ "$(sha256sum "$archive")" == "$(cat "$archive.sha256")" ]] || fail "checksum mismatch: $archive"
+    [[ "$(tar -tzf "$archive")" == "$name" ]] || fail "unexpected archive contents: $archive"
+    tar -xzf "$archive" --no-same-owner -- "$name"
+    [[ -f "$name" && ! -L "$name" && -x "$name" ]] || fail "invalid executable: $name"
+  done
+  [[ -x veydeckctl ]] || fail "invalid executable: veydeckctl"
+)
+SCRIPT_DIR="$stage"
+MASTER_CONFIG_TEMPLATE="$stage/templates/veydeck.toml"
+# shellcheck source=install-guard.sh
+source "$stage/install-guard.sh"
+trap finish_install EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+log_section "== Pre-installation checks ($platform)"
+check_storage
+for name in veydeck veydeck-agent; do
+  log "check $name configuration and database migrations"
+  env -i PATH="$PATH" VEYDECK_HOME="$VEYDECK_HOME" VEYDECK_CONFIG_DIR="$VEYDECK_CONFIG_DIR" \
+    VEYDECK_DB_DIR="$VEYDECK_DB_DIR" TMPDIR="$stage" "$stage/$name" preflight ||
+    fail "$name preflight failed. Resolve the error above before retrying."
+done
+if [[ "$installed" != true && ( -s "$VEYDECK_DB_DIR/master.db" || -s "$VEYDECK_DB_DIR/agent.db" ) ]]; then
+  fail "existing database found without installation markers. Verify the installation directory and restore the service units before overwriting."
+fi
+if [[ "$installed" == true ]]; then
+  if [[ "$original_port" != "$VEYDECK_PORT" ]] && port_in_use "$VEYDECK_PORT"; then
+    fail "Veydeck port is already in use: $VEYDECK_PORT"
   fi
-  [[ -n "$tarball" && -f "$tarball" ]] || fail "missing component package for $component"
+  log "Preflight passed. Preparing cold backup..."
+  begin_overwrite
+fi
+if port_in_use "$VEYDECK_PORT"; then
+  fail "Veydeck port is already in use: $VEYDECK_PORT"
+fi
 
-  local temp_bin_dir
-  temp_bin_dir="$(mktemp -d)"
-  tar -xzf "$tarball" -C "$temp_bin_dir"
-
-  local source="$temp_bin_dir/$name"
-  local target="/usr/local/bin/$name"
-  local link="/usr/bin/$name"
-  [[ -x "$source" ]] || { rm -rf "$temp_bin_dir"; fail "missing binary in package: $name"; }
-  $PREFIX install -m 0755 "$source" "$target"
-  $PREFIX ln -sf "$target" "$link"
-  rm -rf "$temp_bin_dir"
+# 只安装已在预检目录验证过的二进制文件。
+install_binary() {
+  install -m 0755 "$stage/$1" "/usr/local/bin/$1"
+  ln -sf "/usr/local/bin/$1" "/usr/bin/$1"
 }
 
 write_file_if_missing() {
@@ -625,7 +622,7 @@ write_file_if_missing() {
   if [[ -f "$path" ]]; then
     return
   fi
-  printf '%b' "$content" | $PREFIX tee "$path" >/dev/null
+  printf '%b' "$content" | tee "$path" >/dev/null
 }
 
 write_service() {
@@ -636,33 +633,20 @@ write_service() {
   local content
   content="$(<"$template")"
   content="${content//__VEYDECK_HOME__/${VEYDECK_HOME}}"
-  printf '%s\n' "$content" | $PREFIX tee "$target" >/dev/null
-  $PREFIX chmod 0644 "$target"
+  printf '%s\n' "$content" | tee "$target" >/dev/null
+  chmod 0644 "$target"
 }
 
+# 与预检、服务单元使用相同的配置目录。
 run_veydeck_init_runtime_config() {
-  if [[ -n "$PREFIX" ]]; then
-    $PREFIX env \
-      VEYDECK_HOME="$VEYDECK_HOME" \
-      VEYDECK_CONFIG_DIR="$VEYDECK_CONFIG_DIR" \
-      VEYDECK_DB_DIR="$VEYDECK_DB_DIR" \
-      VEYDECK_LOG_DIR="$VEYDECK_LOG_DIR" \
-      VEYDECK_AGENT_SOCKET="$VEYDECK_AGENT_SOCKET" \
-      RUST_LOG=error \
-      /usr/local/bin/veydeck init-runtime-config --host "$VEYDECK_HOST" --port "$VEYDECK_PORT" --public-host "$VEYDECK_PUBLIC_HOST" >/dev/null
-  else
-    VEYDECK_HOME="$VEYDECK_HOME" \
-      VEYDECK_CONFIG_DIR="$VEYDECK_CONFIG_DIR" \
-      VEYDECK_DB_DIR="$VEYDECK_DB_DIR" \
-      VEYDECK_LOG_DIR="$VEYDECK_LOG_DIR" \
-      VEYDECK_AGENT_SOCKET="$VEYDECK_AGENT_SOCKET" \
-      RUST_LOG=error \
-      /usr/local/bin/veydeck init-runtime-config --host "$VEYDECK_HOST" --port "$VEYDECK_PORT" --public-host "$VEYDECK_PUBLIC_HOST" >/dev/null
-  fi
+  env -i PATH="$PATH" VEYDECK_HOME="$VEYDECK_HOME" VEYDECK_CONFIG_DIR="$VEYDECK_CONFIG_DIR" \
+    VEYDECK_DB_DIR="$VEYDECK_DB_DIR" VEYDECK_LOG_DIR="$VEYDECK_LOG_DIR" \
+    VEYDECK_AGENT_SOCKET="$VEYDECK_AGENT_SOCKET" RUST_LOG=error \
+    /usr/local/bin/veydeck init-runtime-config --host "$VEYDECK_HOST" --port "$VEYDECK_PORT" --public-host "$VEYDECK_PUBLIC_HOST" >/dev/null
 }
 
 log "prepare directories under ${VEYDECK_HOME}"
-$PREFIX mkdir -p "$VEYDECK_CONFIG_DIR" "$VEYDECK_DB_DIR" "$VEYDECK_LOG_DIR" "$VEYDECK_RUN_DIR"
+mkdir -p "$VEYDECK_CONFIG_DIR" "$VEYDECK_DB_DIR" "$VEYDECK_LOG_DIR" "$VEYDECK_RUN_DIR"
 
 if [[ "$PRESERVE_EXISTING_SECURITY" != "true" ]]; then
   log "write bootstrap security file: ${VEYDECK_CONFIG_DIR}/bootstrap-security.json"
@@ -672,22 +656,22 @@ if [[ "$PRESERVE_EXISTING_SECURITY" != "true" ]]; then
       "$(json_escape "$ADMIN_PASSWORD")" \
       "$(json_escape "$SAFE_ENTRY")"
   )"
-  printf '%s' "$BOOTSTRAP_SECURITY_JSON" | $PREFIX tee "$VEYDECK_CONFIG_DIR/bootstrap-security.json" >/dev/null
-  $PREFIX chmod 0600 "$VEYDECK_CONFIG_DIR/bootstrap-security.json"
+  printf '%s' "$BOOTSTRAP_SECURITY_JSON" | tee "$VEYDECK_CONFIG_DIR/bootstrap-security.json" >/dev/null
+  chmod 0600 "$VEYDECK_CONFIG_DIR/bootstrap-security.json"
 else
   log "preserve existing administrator and security settings"
 fi
 
 log_section "== install agent"
 log "install binary: /usr/local/bin/veydeck-agent"
-install_from_tarball "agent" "veydeck-agent"
+install_binary veydeck-agent
 
 log "write config: ${VEYDECK_CONFIG_DIR}/agent.toml"
 write_file_if_missing "$VEYDECK_CONFIG_DIR/agent.toml" "# veydeck agent config\n"
 log "write install dir marker: ${VEYDECK_CONFIG_DIR}/agent.install_dir"
 write_file_if_missing "$VEYDECK_CONFIG_DIR/agent.install_dir" "$VEYDECK_HOME"
 log "write node role: ${VEYDECK_CONFIG_DIR}/node.role"
-printf '%s\n' "all" | $PREFIX tee "$VEYDECK_CONFIG_DIR/node.role" >/dev/null
+printf '%s\n' "all" | tee "$VEYDECK_CONFIG_DIR/node.role" >/dev/null
 
 log "write service: /etc/systemd/system/veydeck-agent.service"
 write_service "veydeck-agent"
@@ -695,16 +679,13 @@ log "agent service prepared; it will start after Veydeck is ready"
 
 log_section "== install veydeck"
 log "install binary: /usr/local/bin/veydeck"
-install_from_tarball "controller" "veydeck"
-if [[ -x "$SCRIPT_DIR/veydeckctl" ]]; then
-  log "install tool: /usr/local/bin/veydeckctl"
-  $PREFIX install -m 0755 "$SCRIPT_DIR/veydeckctl" /usr/local/bin/veydeckctl
-  $PREFIX ln -sf /usr/local/bin/veydeckctl /usr/bin/veydeckctl
-fi
+install_binary veydeck
+log "install tool: /usr/local/bin/veydeckctl"
+install_binary veydeckctl
 
-if ! $PREFIX test -e "$VEYDECK_CONFIG_DIR/veydeck.toml"; then
+if ! test -e "$VEYDECK_CONFIG_DIR/veydeck.toml"; then
   log "write config: ${VEYDECK_CONFIG_DIR}/veydeck.toml"
-  $PREFIX install -m 0600 "$MASTER_CONFIG_TEMPLATE" "$VEYDECK_CONFIG_DIR/veydeck.toml"
+  install -m 0600 "$MASTER_CONFIG_TEMPLATE" "$VEYDECK_CONFIG_DIR/veydeck.toml"
 fi
 if [[ "$installed" != "true" || "$VEYDECK_HOST_FROM_ARG" == "true" || "$VEYDECK_PORT_FROM_ARG" == "true" || "$VEYDECK_PUBLIC_HOST_FROM_ARG" == "true" ]]; then
   log "init Veydeck listen config: ${VEYDECK_HOST}:${VEYDECK_PORT}"
@@ -719,14 +700,17 @@ fi
 log "write service: /etc/systemd/system/veydeck.service"
 write_service "veydeck"
 log "start service: veydeck"
-$PREFIX systemctl daemon-reload
-$PREFIX systemctl enable --now veydeck >/dev/null 2>&1
-wait_for_veydeck_listener "$VEYDECK_PORT"
+systemctl daemon-reload
+systemctl enable veydeck
+start_checked veydeck "$VEYDECK_PORT" || fail "Master startup failed"
 log "veydeck service started"
 
 log "start service: veydeck-agent"
-$PREFIX systemctl enable --now veydeck-agent >/dev/null 2>&1
-wait_for_agent_socket "$VEYDECK_AGENT_SOCKET"
+systemctl enable veydeck-agent
+start_checked veydeck-agent "$VEYDECK_PORT" || fail "Agent startup failed"
+wait_ready veydeck "$VEYDECK_PORT" || fail "Master stopped during Agent startup"
+restore_state=false
+maybe_open_firewall_port "" "$VEYDECK_PORT"
 log "agent service started"
 
 log_section "== install completed"
