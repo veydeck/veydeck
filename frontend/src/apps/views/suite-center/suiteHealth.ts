@@ -18,9 +18,15 @@ export function suiteRuntimeStatus(instance: SuiteInstanceSummary, snapshot?: Su
   )
     return 'abnormal'
   if (
-    containers.some((c) => !['running', 'restarting'].includes(c.state) || c.health === 'unhealthy')
+    containers.some(
+      (c) =>
+        !['running', 'restarting'].includes(c.state) ||
+        (c.state === 'running' && c.health === 'unhealthy'),
+    )
   )
     return 'abnormal'
-  if (containers.some((c) => c.state === 'restarting' || c.health === 'starting')) return 'starting'
+  // 容器已运行而探针尚无结论时只确认启用成功，不能提前判定健康。
+  if (containers.some((c) => c.state === 'restarting')) return 'restarting'
+  if (containers.some((c) => c.health === 'starting')) return 'enabled'
   return containers.every((c) => c.health === 'healthy') ? 'healthy' : 'active'
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { localizeErrorSummary } from '@/api/error'
 import type {
   SuiteCatalogItem,
   SuiteInstanceSummary,
@@ -88,7 +89,10 @@ defineEmits<{
         {{ t('app.suiteCenter.sourceConflict') }}
       </div>
       <div v-if="failure && !library" class="suite-card__error" role="status">
-        {{ failure.error || t('app.suiteCenter.messages.installFailed') }}
+        {{
+          localizeErrorSummary(failure.errorCode, failure.error) ||
+          t('app.suiteCenter.messages.installFailed')
+        }}
       </div>
       <div v-else-if="instance?.lastError && !library" class="suite-card__error" role="status">
         {{ instance.lastError }}

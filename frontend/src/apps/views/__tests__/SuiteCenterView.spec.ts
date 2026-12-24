@@ -8,9 +8,11 @@ import type {
   SuiteInstallTaskResponse,
   SuiteInstanceSummary,
 } from '@/api/interface/suites'
+import { useToastStore } from '@/stores/toast'
 import en from '@/locales/en'
 import zh from '@/locales/zh'
 import SuiteCenterView from '@/apps/views/SuiteCenterView.vue'
+import SuiteDetailDialog from '@/apps/views/suite-center/SuiteDetailDialog.vue'
 
 const state = vi.hoisted(() => ({
   value: {} as Record<string, unknown>,
@@ -145,6 +147,46 @@ describe('SuiteCenterView', () => {
   beforeEach(() => {
     localStorage.clear()
     setupState()
+  })
+
+  it.each(['enabled', 'error'])('加载完成后定位通知对应的 %s 实例', async (status) => {
+    const phase = ref('loading')
+    state.value.phase = phase
+    state.value.instances = ref([{ ...installed, status }])
+    const wrapper = mountView()
+    await wrapper.setProps({ payload: { subjectId: installed.instanceId, nodeId: 'local' } })
+    expect(wrapper.find('[data-slot=suite-detail-content]').exists()).toBe(false)
+    phase.value = 'ready'
+    await flushPromises()
+    expect(wrapper.getComponent(SuiteDetailDialog).props('suite')?.suiteId).toBe('protocol')
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['安装失败或已卸载', [], 'local', false],
+    ['重新安装', [{ ...installed, instanceId: 'new-instance' }], 'local', false],
+    ['不同节点', [installed], 'other', false],
+    ['套件库', [installed], 'local', true],
+  ] as const)('%s 时打开通知不弹警告或误选实例', async (_, instances, nodeId, library) => {
+    state.value.instances = ref(instances)
+    state.value.libraryMode = ref(library)
+    const wrapper = mountView()
+    await wrapper.setProps({ payload: { subjectId: installed.instanceId, nodeId } })
+    await flushPromises()
+    expect(wrapper.find('[data-slot=suite-detail-content]').exists()).toBe(false)
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('从通知打开套件中心时保留正在查看的其他详情', async () => {
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=suite-card][data-slot=scanner] button').trigger('click')
+    await wrapper.setProps({ payload: { subjectId: installed.instanceId, nodeId: 'local' } })
+    await flushPromises()
+    expect(wrapper.getComponent(SuiteDetailDialog).props('suite')?.suiteId).toBe('scanner')
+    expect(useToastStore().activeNotifications).toHaveLength(0)
+    wrapper.unmount()
   })
 
   it('一级导航使用图文，分类只显示名称和数量，刷新与导入各用一种形式', async () => {

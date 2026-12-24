@@ -243,7 +243,7 @@ const detailItems = computed(() => {
     },
     { label: t('app.notificationCenter.detail.traceId'), value: current.traceId, span: 2 },
     current.errorCode
-      ? { label: t('app.notificationCenter.detail.errorCode'), value: current.errorCode }
+      ? { label: t('app.notificationCenter.detail.errorCode'), value: current.errorCode, span: 2 }
       : null,
     current.errorSummary
       ? {
@@ -1125,6 +1125,10 @@ onBeforeUnmount(() => {
   font-size: var(--vdl-font-caption);
 }
 
+.detail-content {
+  container-type: inline-size;
+}
+
 .detail-content h3 {
   margin: 0 0 var(--vdl-space-4);
   color: var(--vdl-text-primary);
@@ -1134,6 +1138,14 @@ onBeforeUnmount(() => {
 .detail-content :deep(.vl-descriptions-content) {
   word-break: normal;
   overflow-wrap: anywhere;
+}
+
+/* 窄抽屉中两组固定宽度的标签会挤出内容，改为每行一项。 */
+@container (max-width: 440px) {
+  .detail-content :deep(.vl-descriptions-grid) {
+    display: flex;
+    flex-direction: column;
+  }
 }
 
 @container (max-width: 760px) {

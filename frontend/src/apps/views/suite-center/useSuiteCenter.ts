@@ -194,12 +194,12 @@ export function useSuiteCenter() {
       if (seq === healthSequence) {
         checkingHealth.value = false
         // 安装完成只表示启用成功，Docker 健康探针可能尚未完成第一次检查。
-        const starting = instances.value.some(
-          (instance) =>
-            instance.nodeId === node &&
-            suiteRuntimeStatus(instance, health.value[instance.instanceId]) === 'starting',
-        )
-        if (starting) healthTimer = setTimeout(refreshHealth, 3000)
+        const pending = instances.value.some((instance) => {
+          if (instance.nodeId !== node) return false
+          const status = suiteRuntimeStatus(instance, health.value[instance.instanceId])
+          return status === 'enabled' || status === 'restarting'
+        })
+        if (pending) healthTimer = setTimeout(refreshHealth, 3000)
       }
     }
   }

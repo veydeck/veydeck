@@ -6,6 +6,8 @@ import { VeySelect } from '@/components/ui'
 import type { SuiteCatalogItem, SuiteInstanceSummary } from '@/api/interface/suites'
 import zh from '@/locales/zh'
 import SuiteDetailDialog from '../SuiteDetailDialog.vue'
+import SuiteCard from '../SuiteCard.vue'
+import i18n from '@/i18n'
 
 /** 用直接插槽容器隔离浮层实现，只验证套件版本选择的领域行为。 */
 const Dialog = defineComponent({
@@ -66,6 +68,50 @@ function mountDetail(instance?: SuiteInstanceSummary) {
 }
 
 describe('SuiteDetailDialog', () => {
+  it('接管保留数据的失败提示在卡片和详情中随界面语言切换', async () => {
+    const failure = {
+      taskId: 'install',
+      instanceId: 'new',
+      nodeId: 'local',
+      suiteId: 'example',
+      autoEnable: true,
+      packageId: 'package-2.0.0',
+      version: '2.0.0',
+      checksum: 'v2',
+      progressPercent: 100,
+      status: 'failed',
+      currentStep: 'failed',
+      isFinished: true,
+      cancelRequested: false,
+      createdAt: '',
+      updatedAt: '',
+      errorCode: 'SUITE_RETAINED_DATA_REQUIRES_ADOPTION',
+      error: 'Raw adoption error',
+    } as const
+    const previous = i18n.global.locale.value
+    const detail = mountDetail()
+    const card = mount(SuiteCard, {
+      props: { suite: suite(), failure, statusLabel: '失败', statusType: 'danger' },
+      global: { plugins: [i18n], stubs: { AppIcon: true } },
+    })
+    try {
+      await detail.setProps({ failure })
+      for (const locale of ['zh', 'en'] as const) {
+        i18n.global.locale.value = locale
+        await flushPromises()
+        const message = i18n.global.t('api.errors.SUITE_RETAINED_DATA_REQUIRES_ADOPTION')
+        expect(message).toContain(locale === 'zh' ? '检测到此前保留' : 'Retained suite data')
+        expect(detail.get('[data-ui=suite-install-failure]').text()).toBe(message)
+        expect(card.get('[role=status]').text()).toBe(message)
+        expect(detail.find('[data-ui=suite-adopt-retained-data]').exists()).toBe(true)
+      }
+    } finally {
+      i18n.global.locale.value = previous
+      detail.unmount()
+      card.unmount()
+    }
+  })
+
   it('详情挂载在所属应用内容区，背景使用不透明主题表面', async () => {
     const host = document.createElement('div')
     host.className = 'window-content'

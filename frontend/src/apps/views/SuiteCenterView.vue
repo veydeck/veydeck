@@ -13,7 +13,6 @@ import type {
 } from '@/api/interface/suites'
 import { VeyButton, VeyEmpty, VeySidebar, VeyToolbar, VeyInput, VeySelect } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
-import { useToastStore } from '@/stores/toast'
 import { useNodeStore } from '@/stores/node'
 import ApplicationDialog from '@/components/layout/ApplicationDialog.vue'
 import SuiteStoragePanel from './suite-center/SuiteStoragePanel.vue'
@@ -222,7 +221,7 @@ function statusLabel(status: string) {
     'healthy',
     'abnormal',
     'active',
-    'starting',
+    'restarting',
     'unobserved',
     'stopped',
     'available',
@@ -249,7 +248,7 @@ function statusType(status: string) {
   if (['error', 'failed', 'abnormal'].includes(status)) return 'danger' as const
   if (['installed', 'disabled', 'canceled', 'unobserved', 'stopped'].includes(status))
     return 'default' as const
-  if (['canceling', 'uninstalling', 'disabling', 'enabling', 'starting'].includes(status))
+  if (['canceling', 'uninstalling', 'disabling', 'enabling', 'restarting'].includes(status))
     return 'warning' as const
   return 'primary' as const
 }
@@ -375,7 +374,14 @@ async function confirmUninstall(removeData: boolean) {
   }
 }
 
-// 套件通知引用的是部署实例，必须在相同节点的目录中定位，不能把实例 ID 当成套件 ID。
+// 历史通知只定位原实例。实例已删除或用户正在其他页面操作时，保留当前窗口状态。
+const canLocateInstance = computed(
+  () =>
+    viewMode.value === 'list' &&
+    !libraryMode.value &&
+    !selectedSuiteId.value &&
+    !settingsOpen.value,
+)
 const pendingInstance = ref<string>()
 watch(
   () => props.payload,
@@ -383,14 +389,8 @@ watch(
     const id = payload?.subjectId
     pendingInstance.value = undefined
     if (typeof id !== 'string' || !id) return
-    if (
-      (payload?.nodeId && payload.nodeId !== currentNodeId.value) ||
-      libraryMode.value ||
-      selectedSuiteId.value
-    ) {
-      useToastStore().warning(t('app.notificationCenter.targetUnavailable'))
+    if ((payload?.nodeId && payload.nodeId !== currentNodeId.value) || !canLocateInstance.value)
       return
-    }
     pendingInstance.value = id
   },
   { immediate: true },
@@ -401,9 +401,9 @@ watch(
     const id = pendingInstance.value
     if (!id || phase.value === 'loading') return
     pendingInstance.value = undefined
+    if (phase.value !== 'ready' || !canLocateInstance.value) return
     const card = suiteCards.value.find((item) => item.instance?.instanceId === id)
-    if (card && !selectedSuiteId.value) selectedSuiteId.value = card.suite.suiteId
-    else useToastStore().warning(t('app.notificationCenter.targetUnavailable'))
+    if (card) selectedSuiteId.value = card.suite.suiteId
   },
   { immediate: true },
 )

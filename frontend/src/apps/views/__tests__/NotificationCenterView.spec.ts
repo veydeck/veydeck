@@ -325,7 +325,7 @@ describe('NotificationCenterView', () => {
     wrapper.unmount()
   })
 
-  it('通知详情中的任务 ID 占用抽屉整行', async () => {
+  it('通知详情中的任务 ID 和错误码各占抽屉整行', async () => {
     vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(response('with-task'))
     vi.mocked(notificationsApi.detail).mockResolvedValue({
       success: true,
@@ -353,7 +353,7 @@ describe('NotificationCenterView', () => {
           canRestore: false,
           canOpenTarget: false,
         },
-        errorCode: null,
+        errorCode: 'SUITE_RETAINED_DATA_REQUIRES_ADOPTION',
         errorSummary: null,
         traceId: '019fa1b7-cab4-7910-8f64-7150af7c5dc6',
       },
@@ -373,6 +373,10 @@ describe('NotificationCenterView', () => {
         detailItems: Array<{ label: string; value: string; span?: number }>
       }
     ).detailItems
+    expect(detailItems.find((detailItem) => detailItem.label === '错误码')).toMatchObject({
+      value: 'SUITE_RETAINED_DATA_REQUIRES_ADOPTION',
+      span: 2,
+    })
     expect(detailItems.find((detailItem) => detailItem.label === '任务 ID')).toMatchObject({
       value: '019fa1b7-cab3-7083-9aea-581e8c05d6c4',
       span: 2,

@@ -2,6 +2,7 @@
 /** 套件详情：节点实例操作与中心不可变版本库。 */
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { localizeErrorSummary } from '@/api/error'
 import type {
   SuiteCatalogItem,
   SuiteHealth,
@@ -300,8 +301,12 @@ function install() {
         >
           {{ t('app.suiteCenter.enableFailed') }}
         </div>
-        <div v-else-if="failure?.error && !instance?.lastError" role="alert">
-          {{ failure.error }}
+        <div
+          v-else-if="(failure?.error || failure?.errorCode) && !instance?.lastError"
+          data-ui="suite-install-failure"
+          role="alert"
+        >
+          {{ localizeErrorSummary(failure.errorCode, failure.error) }}
         </div>
         <div v-if="mismatch" data-ui="suite-intent">{{ mismatch }}</div>
         <div data-ui="suite-version-summary">

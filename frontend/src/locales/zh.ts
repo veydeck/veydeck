@@ -550,7 +550,8 @@ const zh: typeof en = {
         healthy: '运行正常',
         active: '运行中',
         abnormal: '运行异常',
-        starting: '启动中',
+        starting: '健康检查中',
+        restarting: '重启中',
         unobserved: '运行状态未知',
         stopped: '已停止',
         available: '可用',
@@ -1697,7 +1698,6 @@ const zh: typeof en = {
     notificationCenter: {
       summaryFailed: '未读数量暂时无法更新，点击刷新可重试。',
       targetBusy: '请先完成当前操作，再从通知打开详情。',
-      targetUnavailable: '当前窗口无法定位该实例，可在通知中查看关联操作日志。',
       readAllPrompt:
         '将当前账号所有未归档的未读通知标为已读？目前共 {count} 条，包含筛选范围外和尚未加载的通知。已归档通知不受影响。',
       batchFailed: '有 {count} 条通知未能更新，已保留勾选，请重试。',

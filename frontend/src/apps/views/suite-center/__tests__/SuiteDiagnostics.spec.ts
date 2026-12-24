@@ -62,7 +62,7 @@ describe('套件运行诊断', () => {
     )
     for (const [health, status] of [
       ['unhealthy', 'abnormal'],
-      ['starting', 'starting'],
+      ['starting', 'enabled'],
       [null, 'active'],
     ] as const) {
       expect(
@@ -71,6 +71,17 @@ describe('套件运行诊断', () => {
           containers: [{ ...snapshot.containers[0]!, health }],
         }),
       ).toBe(status)
+    }
+    for (const [state, expected] of [
+      ['restarting', 'restarting'],
+      ['exited', 'abnormal'],
+    ] as const) {
+      expect(
+        suiteRuntimeStatus(instance, {
+          ...snapshot,
+          containers: [{ ...snapshot.containers[0]!, state, health: 'unhealthy' }],
+        }),
+      ).toBe(expected)
     }
     expect(suiteRuntimeStatus({ ...instance, status: 'disabled' }, snapshot)).toBe('abnormal')
     expect(
