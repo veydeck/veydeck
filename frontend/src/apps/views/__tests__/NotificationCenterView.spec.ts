@@ -325,6 +325,39 @@ describe('NotificationCenterView', () => {
     wrapper.unmount()
   })
 
+  it('通知详情重试成功后从抽屉顶部开始展示，不保留加载占位', async () => {
+    const page = response('retry-detail')
+    const item = page.data.items[0]!
+    const pending = deferred<Awaited<ReturnType<typeof notificationsApi.detail>>>()
+    vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(page)
+    vi.mocked(notificationsApi.detail)
+      .mockReset()
+      .mockRejectedValueOnce(new Error('network'))
+      .mockReturnValueOnce(pending.promise)
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('.content-button').trigger('click')
+    await flushPromises()
+    const drawer = document.querySelector('[data-ui="notification-detail-drawer"]')!
+    const retry = drawer.querySelector<HTMLButtonElement>('[data-ui="retry-detail"]')!
+    expect(drawer.querySelector('[data-slot="detail-loading"]')).toBeNull()
+    retry.click()
+    await flushPromises()
+    expect(drawer.querySelector('[data-slot="detail-loading"]')).not.toBeNull()
+    expect(drawer.contains(retry)).toBe(false)
+    pending.resolve({
+      success: true,
+      code: 200,
+      message: '',
+      data: { ...item, traceId: 'trace-detail', readAt: item.createdAt },
+    })
+    await flushPromises()
+    const detail = drawer.querySelector('[data-slot="notification-detail"]')!
+    expect(detail.previousElementSibling).toBeNull()
+    expect(drawer.querySelector('[data-slot="detail-loading"]')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('通知详情中的任务 ID 和错误码各占抽屉整行', async () => {
     vi.mocked(notificationsApi.query).mockReset().mockResolvedValue(response('with-task'))
     vi.mocked(notificationsApi.detail).mockResolvedValue({

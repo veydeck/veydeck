@@ -931,15 +931,17 @@ onBeforeUnmount(() => {
       width="min(560px, 92vw)"
       data-ui="notification-detail-drawer"
     >
-      <div v-if="detailError && retryItem" class="retry-detail">
-        <VeyButton data-ui="retry-detail" @click="openDetail(retryItem)">{{
-          t('common.retry')
-        }}</VeyButton>
-      </div>
-      <VeyLoading :loading="detailLoading" />
       <div v-if="detail" class="detail-content" data-slot="notification-detail">
         <h3>{{ notificationTitle(detail.code) }}</h3>
         <VeyDescriptions :items="detailItems" :column="2" border />
+      </div>
+      <div v-else-if="detailLoading" class="detail-state" data-slot="detail-loading">
+        <VeyLoading loading cover />
+      </div>
+      <div v-else-if="detailError && retryItem" class="detail-state">
+        <VeyButton data-ui="retry-detail" @click="openDetail(retryItem)">{{
+          t('common.retry')
+        }}</VeyButton>
       </div>
       <template #footer>
         <VeyButton
@@ -968,7 +970,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.retry-detail {
+.detail-state {
+  position: relative;
   height: 100%;
   display: grid;
   place-items: center;
