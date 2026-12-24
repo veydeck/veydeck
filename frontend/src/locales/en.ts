@@ -374,6 +374,7 @@ const en = {
     },
     upgrades: {
       systemIsUpgrading: 'The system is upgrading. Please try again later.',
+      newerVersionRequired: 'System upgrades require a version newer than the running controller',
       downgradeForbidden:
         'Target version must be greater than or equal to the current running version',
     },
@@ -2021,7 +2022,8 @@ const en = {
         stableChannel: 'Stable',
         includePrerelease: 'Include prereleases',
         channelFailed: 'Failed to save upgrade channel',
-        uploadHidden: 'Package uploaded. Enable “Include prereleases” to view it.',
+        uploadNodeSync: 'Current controller package uploaded. Sync nodes in Node Management.',
+        uploadHidden: 'Package uploaded. Enable “Include prereleases” to use it.',
         prereleaseChannel: 'Prerelease',
         verification: {
           verified: 'Passed',
@@ -2058,7 +2060,7 @@ const en = {
         selectFileButton: 'Select three files',
         uploadProgress: 'Uploading... {percent}%',
         upgradeProgress: 'Cluster Upgrade Progress',
-        noReleases: 'Sync GitHub releases or upload a release package to get started',
+        noReleases: 'No upgrades available',
         startUpgrade: 'Upgrade Now',
         checkCompatibility: 'Check Suites',
         compatibilityCheckFailed: 'Failed to check suite compatibility',

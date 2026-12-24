@@ -109,7 +109,7 @@ pub async fn upload_release(
         "/api/v1/upgrades/releases/upload",
     )
     .await?;
-    let release = upgrades::build_release_view(release_res?);
+    let release = upgrades::build_release_view(release_res?)?;
     Ok(ApiResponse::success_with_raw("Upgrade release uploaded", Some(release)).into_response())
 }
 

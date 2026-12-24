@@ -222,12 +222,18 @@ pub struct ReleaseCatalog {
 /// 查询可见版本，保留隐藏版本供已创建的计划继续执行。
 pub async fn list_synced_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
     let include_prerelease = system_config::include_prerelease(pool).await?;
-    let releases = list_releases(pool)
+    let mut candidates = list_releases(pool)
         .await?
         .into_iter()
         .filter(|release| include_prerelease || release.channel == "stable")
-        .map(build_release_view)
-        .collect();
+        .filter_map(|release| {
+            let version = Version::parse(&release.version).ok()?;
+            let view = release_view(release, &version);
+            (view.upgrade_eligible || view.node_sync_eligible).then_some((version, view))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|(a, _), (b, _)| b.cmp_precedence(a));
+    let releases = candidates.into_iter().map(|(_, view)| view).collect();
     Ok(ReleaseCatalog {
         include_prerelease,
         releases,
@@ -413,9 +419,19 @@ async fn merge_github_releases(
         if release.draft || (release.prerelease && !include_prerelease) {
             continue;
         }
-        let Ok(version) = normalize_version(&release.tag_name) else {
+        let tag = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name);
+        let Ok(target) = Version::parse(tag) else {
             continue;
         };
+        if release.prerelease == target.pre.is_empty()
+            || (!target.cmp_precedence(&CURRENT_VERSION).is_gt() && target != *CURRENT_VERSION)
+        {
+            continue;
+        }
+        let version = target.to_string();
         let channel = if release.prerelease {
             "prerelease"
         } else {
@@ -426,7 +442,12 @@ async fn merge_github_releases(
         let mut assets = collect_release_package_assets(&version, raw_assets);
         let mut suite_entry_https = false;
         let mut supported_suite_contract_versions = "[]".to_owned();
-        if let Some(existing) = get_release_by_version(pool, &version).await? {
+        let existing = get_release_by_version(pool, &version).await?;
+        // 不新增缺件版本。已有未验记录仍须刷新，避免远端撤下附件后旧记录继续可选。
+        if existing.is_none() && assets.is_empty() {
+            continue;
+        }
+        if let Some(existing) = existing {
             // 已验证版本锁定内容。同步可以补充新架构，不允许覆盖上传版或已验证平台。
             if existing.source == "upload" {
                 continue;
@@ -491,28 +512,79 @@ async fn merge_github_releases(
     list_synced_releases(pool).await
 }
 
-/// 为发布版本附加当前主控是否可升级到该版本的判断。
-pub fn build_release_view(release: UpgradeReleaseRecord) -> UpgradeReleaseView {
-    let current_version = Version::parse(env!("CARGO_PKG_VERSION"));
-    let target_version = Version::parse(&release.version);
-    let (upgrade_eligible, upgrade_block_reason) = match (target_version, current_version) {
-        // 项目初期放宽限制，允许用户选择等于主控版本的包，以供对齐外部节点升级
-        (Ok(target), Ok(current)) if target >= current => (true, None),
-        (Ok(_), Ok(_)) => (
-            false,
-            Some("targetVersionMustBeHigherThanCurrent".to_string()),
-        ),
-        (Err(_), _) => (false, Some("invalidTargetVersion".to_string())),
-        (_, Err(_)) => (false, Some("invalidCurrentVersion".to_string())),
-    };
+/// 主控运行版本是系统升级和节点同步的共同基准。
+static CURRENT_VERSION: LazyLock<Version> =
+    LazyLock::new(|| Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo SemVer"));
 
+/// 已验签的整包以缓存摘要为依据，未下载的 GitHub 包必须有同名的两个附件。
+fn available_platforms(release: &UpgradeReleaseRecord) -> Vec<String> {
+    let Ok(assets) = packages::assets(release) else {
+        return vec![];
+    };
+    assets
+        .iter()
+        .filter(|asset| asset.component.is_none())
+        .filter_map(|asset| {
+            let platform = asset.target_triple.as_deref()?;
+            let names = release_package_names(&release.version, platform).ok()?;
+            if asset.name != names.package {
+                return None;
+            }
+            let available = match asset.signature_status.as_deref() {
+                Some("verified") => asset.sha256.is_some() && asset.signature_sha256.is_some(),
+                Some("unknown") if release.source == "github" => {
+                    [&names.package, &names.checksum, &names.signature]
+                        .into_iter()
+                        .all(|name| {
+                            assets.iter().any(|a| {
+                                &a.name == name
+                                    && !a.download_url.trim().is_empty()
+                                    && a.size.is_none_or(|size| size > 0)
+                            })
+                        })
+                }
+                _ => false,
+            };
+            available.then_some(names.target_triple)
+        })
+        .collect()
+}
+
+/// 仅向设置页提供更高版本，当前版本只允许节点同步。具体目标架构在预检时复核。
+fn release_view(release: UpgradeReleaseRecord, target: &Version) -> UpgradeReleaseView {
+    let platforms = available_platforms(&release);
+    let valid_channel = release.channel
+        == if target.pre.is_empty() {
+            "stable"
+        } else {
+            "prerelease"
+        };
+    let node_sync_eligible = valid_channel && target == &*CURRENT_VERSION && !platforms.is_empty();
+    let upgrade_block_reason = if !valid_channel {
+        Some("invalidReleaseChannel")
+    } else if !target.cmp_precedence(&CURRENT_VERSION).is_gt() {
+        Some("targetVersionMustBeHigherThanCurrent")
+    } else if !platforms
+        .iter()
+        .any(|platform| platform == current_target_triple())
+    {
+        Some("missingControllerPackage")
+    } else {
+        None
+    };
     UpgradeReleaseView {
-        node_sync_eligible: release.version == env!("CARGO_PKG_VERSION")
-            && release.checksum_status != "missing",
-        upgrade_eligible,
-        upgrade_block_reason,
+        node_sync_eligible,
+        upgrade_eligible: upgrade_block_reason.is_none(),
+        upgrade_block_reason: upgrade_block_reason.map(str::to_owned),
         release,
     }
+}
+
+/// 上传入口也使用相同的资格判断。
+pub fn build_release_view(release: UpgradeReleaseRecord) -> ApiResult<UpgradeReleaseView> {
+    let version =
+        Version::parse(&release.version).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    Ok(release_view(release, &version))
 }
 
 /// 创建升级计划并展开目标。
@@ -635,9 +707,9 @@ fn validate_plan_scope(
 ) -> ApiResult<bool> {
     match component {
         "cluster" if node_ids.is_none() => {
-            if target_version < controller_version {
-                return Err(ApiError::BadRequest("system upgrade cannot downgrade the controller".to_string())
-                    .with_message_key("api.upgrades.downgradeForbidden"));
+            if !target_version.cmp_precedence(controller_version).is_gt() {
+                return Err(ApiError::BadRequest("system upgrade requires a newer version".to_string())
+                    .with_message_key("api.upgrades.newerVersionRequired"));
             }
             Ok(true)
         }
@@ -2224,63 +2296,37 @@ pub async fn upload_release_package(
 fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Vec<UpgradeAsset> {
     let mut by_name = assets
         .into_iter()
+        .filter(|asset| {
+            !asset.browser_download_url.trim().is_empty() && asset.size.is_none_or(|size| size > 0)
+        })
         .map(|asset| (asset.name.clone(), asset))
         .collect::<HashMap<_, _>>();
     let mut collected = Vec::new();
-    for target_triple in ["linux-x86_64", "linux-aarch64"] {
-        let Ok(names) = release_package_names(version, target_triple) else {
+    for platform in ["linux-x86_64", "linux-aarch64"] {
+        let Ok(names) = release_package_names(version, platform) else {
             continue;
         };
-        if let Some(package) = by_name.remove(&names.package) {
-            let checksum_exists = by_name.contains_key(&names.checksum);
-            let signature_exists = by_name.contains_key(&names.signature);
+        let (Some(package), Some(checksum), Some(signature)) = (
+            by_name.remove(&names.package),
+            by_name.remove(&names.checksum),
+            by_name.remove(&names.signature),
+        ) else {
+            continue;
+        };
+        for asset in [package, checksum, signature] {
+            let is_package = asset.name == names.package;
             collected.push(UpgradeAsset {
-                name: package.name,
-                download_url: package.browser_download_url,
-                size: package.size,
-                content_type: package.content_type,
+                name: asset.name,
+                download_url: asset.browser_download_url,
+                size: asset.size,
+                content_type: asset.content_type,
                 component: None,
-                target_triple: Some(target_triple.to_string()),
+                target_triple: is_package.then(|| platform.to_string()),
                 sha256: None,
                 signature_sha256: None,
-                signature_name: signature_exists.then(|| names.signature.clone()),
-                signature_status: Some(
-                    if signature_exists && checksum_exists {
-                        "unknown"
-                    } else {
-                        "missing"
-                    }
-                    .to_string(),
-                ),
+                signature_name: is_package.then(|| names.signature.clone()),
+                signature_status: is_package.then(|| "unknown".to_owned()),
             });
-            if let Some(checksum) = by_name.remove(&names.checksum) {
-                collected.push(UpgradeAsset {
-                    name: checksum.name,
-                    download_url: checksum.browser_download_url,
-                    size: checksum.size,
-                    content_type: checksum.content_type,
-                    component: None,
-                    target_triple: None,
-                    sha256: None,
-                    signature_sha256: None,
-                    signature_name: None,
-                    signature_status: None,
-                });
-            }
-            if let Some(signature) = by_name.remove(&names.signature) {
-                collected.push(UpgradeAsset {
-                    name: signature.name,
-                    download_url: signature.browser_download_url,
-                    size: signature.size,
-                    content_type: signature.content_type,
-                    component: None,
-                    target_triple: None,
-                    sha256: None,
-                    signature_sha256: None,
-                    signature_name: None,
-                    signature_status: None,
-                });
-            }
         }
     }
     collected
@@ -2509,7 +2555,9 @@ mod tests {
         start_with(pool, id, audit, fixture_platform).await
     }
 
-    /// 构造含本地节点、一个节点和当前版本包的升级数据库。
+    const NEXT_VERSION: &str = "99.0.0";
+
+    /// 构造含本地节点、一个节点、当前版本和待升级版本的测试数据库。
     async fn upgrade_fixture() -> (DbPool, UpgradeAuditContext) {
         let pool = crate::test_support::setup_test_db().await;
         sqlx::query("INSERT INTO users (id, username, password_hash) VALUES (1, 'tester', 'hash')")
@@ -2522,33 +2570,35 @@ mod tests {
         sqlx::query("INSERT INTO nodes (node_id,name,normalized_name,group_name,status,metadata,upgrade_platform) VALUES ('node-1','node-1','node-1','default','registered','{}',?)").bind(current_target_triple())
             .execute(&pool).await.unwrap();
         let now = Utc::now().to_rfc3339();
-        upsert_release(
-            &pool,
-            &UpgradeReleaseRecord {
-                release_id: "release-current".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                tag_name: format!("v{}", env!("CARGO_PKG_VERSION")),
-                channel: "prerelease".to_string(),
-                source: "upload".to_string(),
-                release_url: "upload://fixture".to_string(),
-                assets: json!([{
-                    "name": "fixture.tar.gz", "downloadUrl": "upload://fixture",
-                    "targetTriple": current_target_triple(), "sha256": "fixture",
-                    "signatureStatus": "verified"
-                }])
-                .to_string(),
-                checksum_status: "verified".to_string(),
-                signature_status: "verified".to_string(),
-                supported_suite_contract_versions: "[1]".to_string(),
-                suite_entry_https: true,
-                synced_at: now.clone(),
-                published_at: Some(now.clone()),
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        )
-        .await
-        .unwrap();
+        for version in [env!("CARGO_PKG_VERSION"), NEXT_VERSION] {
+            upsert_release(
+                &pool,
+                &UpgradeReleaseRecord {
+                    release_id: new_uuid_v7(),
+                    version: version.to_string(),
+                    tag_name: format!("v{version}"),
+                    channel: if version.contains('-') {"prerelease"} else {"stable"}.to_string(),
+                    source: "upload".to_string(),
+                    release_url: "upload://fixture".to_string(),
+                    assets: json!([{
+                        "name": release_package_names(version,current_target_triple()).unwrap().package, "downloadUrl": "upload://fixture",
+                        "targetTriple": current_target_triple(), "sha256": "fixture",
+                        "signatureStatus": "verified", "signatureSha256": "fixture"
+                    }])
+                    .to_string(),
+                    checksum_status: "verified".to_string(),
+                    signature_status: "verified".to_string(),
+                    supported_suite_contract_versions: "[1]".to_string(),
+                    suite_entry_https: true,
+                    synced_at: now.clone(),
+                    published_at: Some(now.clone()),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        }
         (
             pool,
             UpgradeAuditContext {
@@ -2558,6 +2608,20 @@ mod tests {
                 trace_id: "test-upgrade".to_string(),
             },
         )
+    }
+
+    /// 构造只有元数据的三件套，目录查询期间不得访问下载地址。
+    fn github_assets(version: &str) -> Vec<GithubAsset> {
+        let names = release_package_names(version, current_target_triple()).unwrap();
+        [names.package, names.checksum, names.signature]
+            .into_iter()
+            .map(|name| GithubAsset {
+                name,
+                browser_download_url: "https://example.invalid/file".into(),
+                size: Some(10),
+                content_type: None,
+            })
+            .collect()
     }
 
     /// 使用同一批 GitHub 元数据检查实际入库结果，防止仅在列表隐藏不应同步的记录。
@@ -2580,7 +2644,7 @@ mod tests {
                 draft,
                 prerelease,
                 published_at: None,
-                assets: vec![],
+                assets: github_assets(tag),
             })
             .collect()
         };
@@ -2602,24 +2666,108 @@ mod tests {
         );
     }
 
-    /// 初始通道只写入一次，切换可见性不删除已缓存的版本。
+    /// 构造符合发布工作流命名规则的 GitHub 记录。
+    fn github_release(tag: &str) -> GithubRelease {
+        let version = tag.strip_prefix('v').unwrap_or(tag);
+        GithubRelease {
+            tag_name: tag.into(),
+            html_url: format!("https://github.com/veydeck/veydeck/releases/tag/{tag}"),
+            draft: false,
+            prerelease: version.contains('-'),
+            published_at: None,
+            assets: github_assets(version),
+        }
+    }
+
+    /// 同步只登记有效三件套，版本排序遵循 SemVer，当前版本只用于节点同步。
     #[tokio::test]
-    async fn release_channel_persists_without_deleting_hidden_packages() {
-        let (pool, _) = upgrade_fixture().await;
+    async fn github_catalog_filters_invalid_old_and_incomplete_releases() {
+        let pool = crate::test_support::setup_test_db().await;
         system_config::initialize_upgrade_channel(&pool, true)
             .await
             .unwrap();
-        let mut stable = list_releases(&pool).await.unwrap().pop().unwrap();
-        stable.release_id = new_uuid_v7();
-        stable.version = "32.0.0".to_owned();
-        stable.tag_name = stable.version.clone();
-        stable.channel = "stable".to_owned();
-        upsert_release(&pool, &stable).await.unwrap();
-        assert_eq!(list_synced_releases(&pool).await.unwrap().releases.len(), 2);
+        let current = env!("CARGO_PKG_VERSION");
+        let mut batch = [
+            "0.0.1",
+            "v32.0.0",
+            "32.0.0-alpha.2",
+            "32.0.0-alpha.10",
+            current,
+        ]
+        .into_iter()
+        .map(github_release)
+        .collect::<Vec<_>>();
+        for tag in ["vv33.0.0", "invalid"] {
+            let mut release = github_release("33.0.0");
+            release.tag_name = tag.into();
+            batch.push(release);
+        }
+        for index in 0..3 {
+            let mut release = github_release(&format!("34.0.{index}"));
+            release.assets.remove(index);
+            batch.push(release);
+        }
+        let mut mismatch = github_release("35.0.0");
+        mismatch.prerelease = true;
+        batch.push(mismatch);
+        let catalog = merge_github_releases(&pool, batch).await.unwrap();
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 4);
+        assert_eq!(
+            catalog
+                .releases
+                .iter()
+                .map(|r| r.release.version.as_str())
+                .collect::<Vec<_>>(),
+            ["32.0.0", "32.0.0-alpha.10", "32.0.0-alpha.2", current]
+        );
+        assert!(catalog.releases[..3].iter().all(|r| r.upgrade_eligible
+            && !r.node_sync_eligible
+            && r.release.signature_status == "unknown"));
+        assert!(catalog.releases[3].node_sync_eligible && !catalog.releases[3].upgrade_eligible);
+        let mut withdrawn = github_release("32.0.0");
+        withdrawn.assets.clear();
+        let refreshed = merge_github_releases(&pool, vec![withdrawn]).await.unwrap();
+        assert_eq!(refreshed.releases.len(), 3);
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 4);
+    }
+
+    /// 历史记录在本地刷新时重新判断，缺件记录保留在数据库中。
+    #[tokio::test]
+    async fn catalog_hides_incomplete_existing_records_without_deleting_them() {
+        let (pool, _) = upgrade_fixture().await;
+        let catalog = update_release_channel(&pool, true).await.unwrap();
+        assert_eq!(catalog.releases.len(), 2);
+        assert!(catalog.releases[1].node_sync_eligible && !catalog.releases[1].upgrade_eligible);
+        sqlx::query("UPDATE upgrade_releases SET assets='[]',checksum_status='missing',signature_status='missing'")
+            .execute(&pool).await.unwrap();
+        assert!(
+            list_synced_releases(&pool)
+                .await
+                .unwrap()
+                .releases
+                .is_empty()
+        );
+        assert_eq!(list_releases(&pool).await.unwrap().len(), 2);
+    }
+
+    /// 初始通道只写入一次，切换可见性不删除已缓存的版本。
+    #[tokio::test]
+    async fn release_channel_persists_without_deleting_hidden_packages() {
+        let pool = crate::test_support::setup_test_db().await;
+        system_config::initialize_upgrade_channel(&pool, true)
+            .await
+            .unwrap();
+        let catalog = merge_github_releases(
+            &pool,
+            vec![github_release("32.0.0"), github_release("32.1.0-beta.1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.releases.len(), 2);
         let hidden = update_release_channel(&pool, false).await.unwrap();
         assert!(!hidden.include_prerelease);
         assert_eq!(hidden.releases.len(), 1);
-        assert_eq!(hidden.releases[0].release.version, stable.version);
+        assert_eq!(hidden.releases[0].release.version, "32.0.0");
         system_config::initialize_upgrade_channel(&pool, true)
             .await
             .unwrap();
@@ -2640,10 +2788,15 @@ mod tests {
         );
     }
 
-    /// 默认系统升级可用于补升本地 Agent，无需强制重装同版本主控。
-    fn current_upgrade_payload(node_ids: Option<Vec<String>>) -> UpgradePlanCreatePayload {
+    /// 集群升级使用新版本，节点同步使用主控当前版本。
+    fn upgrade_payload(node_ids: Option<Vec<String>>) -> UpgradePlanCreatePayload {
         UpgradePlanCreatePayload {
-            target_version: env!("CARGO_PKG_VERSION").to_string(),
+            target_version: if node_ids.is_some() {
+                env!("CARGO_PKG_VERSION")
+            } else {
+                NEXT_VERSION
+            }
+            .to_string(),
             component: if node_ids.is_some() {
                 "agent"
             } else {
@@ -2661,16 +2814,14 @@ mod tests {
     #[tokio::test]
     async fn missing_registration_platform_blocks_draft_and_start() {
         let (pool, audit) = upgrade_fixture().await;
-        let plan = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let plan = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         sqlx::query("UPDATE nodes SET upgrade_platform=NULL WHERE node_id='node-1'")
             .execute(&pool)
             .await
             .unwrap();
-        let report = preflight_plan(&pool, &current_upgrade_payload(None))
-            .await
-            .unwrap();
+        let report = preflight_plan(&pool, &upgrade_payload(None)).await.unwrap();
         assert!(
             report
                 .blockers
@@ -2679,7 +2830,7 @@ mod tests {
         );
         assert!(start_plan(&pool, &plan.plan.plan_id, &audit).await.is_err());
         assert!(
-            create_plan(&pool, current_upgrade_payload(None), &audit)
+            create_plan(&pool, upgrade_payload(None), &audit)
                 .await
                 .is_err()
         );
@@ -2697,7 +2848,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_cache_rejected_before_creating_plan() {
         let (pool, audit) = upgrade_fixture().await;
-        let result = super::create_plan(&pool, current_upgrade_payload(None), &audit).await;
+        let result = super::create_plan(&pool, upgrade_payload(None), &audit).await;
         assert!(result.is_err());
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM upgrade_plans")
             .fetch_one(&pool)
@@ -2710,13 +2861,9 @@ mod tests {
     #[tokio::test]
     async fn cancelled_plan_invalidates_download_scope() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(
-            &pool,
-            current_upgrade_payload(Some(vec!["node-1".into()])),
-            &audit,
-        )
-        .await
-        .unwrap();
+        let detail = create_plan(&pool, upgrade_payload(Some(vec!["node-1".into()])), &audit)
+            .await
+            .unwrap();
         let plan = &detail.plan.plan_id;
         let target = &detail.targets[0].target_id;
         let version = &detail.plan.target_version;
@@ -2752,11 +2899,11 @@ mod tests {
         );
     }
 
-    /// 验证主控同版本跳过后仍须等待本地 Agent，并阻止失败后的节点升级。
+    /// 验证主控升级成功后仍须等待本地 Agent，并阻止失败后的节点升级。
     #[tokio::test]
     async fn system_upgrade_includes_local_agent_and_waits_for_its_completion() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let detail = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         assert_eq!(detail.targets.len(), 3);
@@ -2831,14 +2978,14 @@ mod tests {
     async fn node_sync_preserves_scope_and_rejects_other_versions() {
         let (pool, audit) = upgrade_fixture().await;
         let ids = Some(vec!["node-1".to_string()]);
-        let detail = create_plan(&pool, current_upgrade_payload(ids.clone()), &audit)
+        let detail = create_plan(&pool, upgrade_payload(ids.clone()), &audit)
             .await
             .unwrap();
         assert_eq!(detail.plan.component, "agent");
         assert_eq!(detail.targets.len(), 1);
         assert_eq!(detail.targets[0].node_id.as_deref(), Some("node-1"));
         for version in ["9.0.0", "0.0.1"] {
-            let mut payload = current_upgrade_payload(ids.clone());
+            let mut payload = upgrade_payload(ids.clone());
             payload.target_version = version.to_string();
             assert!(create_plan(&pool, payload, &audit).await.is_err());
         }
@@ -2848,7 +2995,7 @@ mod tests {
             vec!["missing".to_string()],
         ] {
             assert!(
-                create_plan(&pool, current_upgrade_payload(Some(ids)), &audit)
+                create_plan(&pool, upgrade_payload(Some(ids)), &audit)
                     .await
                     .is_err()
             );
@@ -2864,12 +3011,12 @@ mod tests {
     #[tokio::test]
     async fn plans_start_exclusively_and_controller_failure_does_not_block_other_plans() {
         let (pool, audit) = upgrade_fixture().await;
-        let first = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let first = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         let second = create_plan(
             &pool,
-            current_upgrade_payload(Some(vec!["node-1".to_string()])),
+            upgrade_payload(Some(vec!["node-1".to_string()])),
             &audit,
         )
         .await
@@ -3098,7 +3245,7 @@ mod tests {
     #[tokio::test]
     async fn running_plan_prevents_replacing_or_removing_its_package() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let detail = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         assert!(
@@ -3141,7 +3288,7 @@ mod tests {
     #[tokio::test]
     async fn local_agent_status_failure_cannot_skip_upgrade() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let detail = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         let target = detail
@@ -3183,7 +3330,7 @@ mod tests {
                 let (pool, audit) = upgrade_fixture().await;
                 let detail = create_plan(
                     &pool,
-                    current_upgrade_payload(Some(vec!["node-1".to_string()])),
+                    upgrade_payload(Some(vec!["node-1".to_string()])),
                     &audit,
                 )
                 .await
@@ -3238,7 +3385,7 @@ mod tests {
     #[tokio::test]
     async fn failed_plan_cancels_unstarted_targets_and_invalidates_scheduler_snapshot() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let detail = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         start_plan(&pool, &detail.plan.plan_id, &audit)
@@ -3300,7 +3447,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_plan_keeps_polling_in_flight_work_and_blocks_new_upgrade() {
         let (pool, audit) = upgrade_fixture().await;
-        let first = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let first = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         start_plan(&pool, &first.plan.plan_id, &audit)
@@ -3348,7 +3495,7 @@ mod tests {
         );
         let second = create_plan(
             &pool,
-            current_upgrade_payload(Some(vec!["node-1".to_string()])),
+            upgrade_payload(Some(vec!["node-1".to_string()])),
             &audit,
         )
         .await
@@ -3384,7 +3531,7 @@ mod tests {
     #[tokio::test]
     async fn failed_plan_and_target_cancellation_are_atomic() {
         let (pool, audit) = upgrade_fixture().await;
-        let detail = create_plan(&pool, current_upgrade_payload(None), &audit)
+        let detail = create_plan(&pool, upgrade_payload(None), &audit)
             .await
             .unwrap();
         start_plan(&pool, &detail.plan.plan_id, &audit)
@@ -3423,6 +3570,18 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// 直接请求计划也不能绕过版本限制，构建元数据不提升版本优先级。
+    #[test]
+    fn cluster_requires_strictly_newer_semver() {
+        let current = Version::parse("1.0.0").unwrap();
+        for tag in ["0.9.9", "1.0.0-rc.1", "1.0.0", "1.0.0+other"] {
+            assert!(
+                validate_plan_scope("cluster", None, &Version::parse(tag).unwrap(), &current)
+                    .is_err()
+            );
+        }
     }
 
     /// 验证系统升级入口拒绝混入节点选择范围。
@@ -3628,11 +3787,11 @@ mod tests {
         );
     }
 
-    /// 同版本替换后，发起重启的主控进程不能自行完成升级目标。
+    /// 替换后，发起重启的主控进程不能自行完成升级目标。
     #[tokio::test]
     async fn same_controller_process_waits_for_restart_before_completing_target() {
         let (pool, audit) = upgrade_fixture().await;
-        let payload = current_upgrade_payload(None);
+        let payload = upgrade_payload(None);
         let detail = create_plan(&pool, payload, &audit).await.unwrap();
         start_plan(&pool, &detail.plan.plan_id, &audit)
             .await

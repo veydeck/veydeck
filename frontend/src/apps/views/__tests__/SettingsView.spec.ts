@@ -400,6 +400,23 @@ describe('SettingsView', () => {
     wrapper.unmount()
   })
 
+  it('当前版本只供节点同步，刷新和同步后升级页均显示空状态', async () => {
+    const current = { ...release('0.1.0-alpha.6'), upgradeEligible: false, nodeSyncEligible: true }
+    api.listReleases.mockResolvedValue(catalog([current]))
+    api.syncReleases.mockResolvedValue(catalog([current]))
+    const wrapper = await mountSettings({
+      VeyEmpty: { props: ['description'], template: '<div>{{ description }}</div>' },
+    })
+    await wrapper.get('[data-menu-key="upgrade"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-ui="upgrade-empty"]').text()).toBe('当前没有可用的升级版本')
+    await wrapper.get('[data-ui="upgrade-sync"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-ui="upgrade-release-item"]').exists()).toBe(false)
+    expect(wrapper.get('[data-ui="upgrade-empty"]').text()).toBe('当前没有可用的升级版本')
+    wrapper.unmount()
+  })
+
   it('切换通道后立即应用主控目录，保存失败保留原选择且不触发同步', async () => {
     api.listReleases.mockResolvedValue(catalog([release('1.0.0-beta.1')]))
     api.updateChannel

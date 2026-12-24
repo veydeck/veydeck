@@ -403,11 +403,11 @@ const savePassword = async () => {
 /** 切换通道后只保留仍可见的选择。 */
 function applyCatalog(catalog: UpgradeReleaseCatalog) {
   includePrerelease.value = catalog.includePrerelease
-  upgradeReleases.value = catalog.releases
+  upgradeReleases.value = catalog.releases.filter((release) => release.upgradeEligible)
   releasesLoaded.value = true
   releaseLoadFailed.value = false
-  if (!catalog.releases.some((release) => release.version === selectedUpgradeVersion.value)) {
-    selectedUpgradeVersion.value = catalog.releases[0]?.version || ''
+  if (!upgradeReleases.value.some((release) => release.version === selectedUpgradeVersion.value)) {
+    selectedUpgradeVersion.value = upgradeReleases.value[0]?.version || ''
   }
 }
 
@@ -547,11 +547,16 @@ const uploadUpgradeRelease = async () => {
     preflight.value = null
     await loadUpgradeReleases()
     const hidden = version.includes('-') && !includePrerelease.value
-    toastStore.success(
-      t(hidden ? 'app.settings.upgrade.uploadHidden' : 'app.settings.upgrade.uploadSuccess'),
-    )
-    if (!hidden && response.data?.version) {
-      selectedUpgradeVersion.value = response.data.version
+    const uploaded = response.data
+    if (hidden) {
+      toastStore.success(t('app.settings.upgrade.uploadHidden'))
+    } else if (uploaded?.nodeSyncEligible) {
+      toastStore.success(t('app.settings.upgrade.uploadNodeSync'))
+    } else {
+      toastStore.success(t('app.settings.upgrade.uploadSuccess'))
+    }
+    if (upgradeReleases.value.some((item) => item.version === version)) {
+      selectedUpgradeVersion.value = version
     }
     // 上传成功后清空选择的文件
     uploadSet.value = null
@@ -1249,6 +1254,7 @@ onBeforeUnmount(() => {
                 >
                 <VeyEmpty
                   v-else-if="!upgradeLoading && !upgradeReleases.length"
+                  data-ui="upgrade-empty"
                   class="releases-empty"
                   :description="t('app.settings.upgrade.noReleases')"
                 />
