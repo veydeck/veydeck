@@ -655,11 +655,12 @@ fn is_long_running_request(path: &str) -> bool {
         || path.ends_with("/agent/docker/suites/upgrade-https")
         || (path.contains("/agent/docker/suite/") && path.ends_with("/enable-https"))
         || path.contains("/agent/docker/daemon/settings")
-        || path.contains("/agent/docker/system/prune")
-        || path
-            .split('?')
-            .next()
-            .is_some_and(|value| value.ends_with("/agent/docker/containers/actions"))
+        || path.split('?').next().is_some_and(|value| {
+            value.ends_with("/agent/docker/containers/actions")
+                || value.ends_with("/agent/docker/images/prune")
+                || value.ends_with("/agent/docker/containers/prune")
+                || value.ends_with("/agent/docker/networks/prune")
+        })
         || is_suite_progress_stream(path)
 }
 
@@ -977,8 +978,18 @@ mod tests {
     }
 
     #[test]
-    fn docker_system_prune_uses_long_timeout() {
-        assert!(is_long_running_request("/api/v1/agent/docker/system/prune"));
+    fn docker_resource_prune_uses_long_timeout() {
+        for resource in ["images", "containers", "networks"] {
+            assert!(is_long_running_request(&format!(
+                "/api/v1/agent/docker/{resource}/prune"
+            )));
+            assert!(is_long_running_request(&format!(
+                "/api/v1/node/n1/agent/docker/{resource}/prune?source=web"
+            )));
+        }
+        assert!(!is_long_running_request(
+            "/api/v1/agent/docker/volumes/prune"
+        ));
     }
 
     #[test]

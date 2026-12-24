@@ -746,13 +746,7 @@ const en = {
           'Delete managed volume “{name}”? Its project or suite may become inconsistent and recreate it during a later deployment.',
         deleteVolumeSuccess: 'Volume deleted.',
         deleteVolumeFailed: 'Failed to delete volume: {message}',
-        pruneConfirm:
-          'Are you sure you want to clean up all stopped containers, unused networks, and dangling images? Unsaved data might be lost!',
-        pruneConfirmTitle: 'Confirm System Prune',
-        pruneAction: 'Prune',
-        pruneStarted: 'Cleanup started. You will be notified when it finishes.',
-        pruneSuccess: 'Docker system prune completed successfully.',
-        pruneFailed: 'Failed to prune system: {message}',
+        pruneFailed: '{action} failed on “{node}”. {message}',
       },
       overview: {
         status: 'Service Status',
@@ -807,8 +801,30 @@ const en = {
         },
         cleanup: {
           title: 'System Cleanup',
-          desc: 'Prune all stopped containers, unused networks, and dangling images to release space.',
-          action: 'Clean Up Now',
+          images: {
+            title: 'Unused images',
+            desc: 'Remove unreferenced images, including tagged images. Keep images used by stopped containers.',
+            action: 'Prune images',
+            confirm:
+              'Remove all images on “{node}” that no container references, including tagged images? This cannot be undone. Local images may be impossible to retrieve.',
+            success: 'Image cleanup on “{node}” reclaimed {size}.',
+          },
+          containers: {
+            title: 'Stopped containers',
+            desc: 'Remove stopped containers and their writable layers. Keep running containers and volumes.',
+            action: 'Prune containers',
+            confirm:
+              'Remove all stopped containers on “{node}”, including Compose and suite containers? Their writable layers will be permanently deleted. Volumes will be kept. This cannot be undone.',
+            success: 'Removed {count} containers on “{node}” and reclaimed {size}.',
+          },
+          networks: {
+            title: 'Unused networks',
+            desc: 'Remove custom networks with no connected containers. Keep active and built-in networks.',
+            action: 'Prune networks',
+            confirm:
+              'Remove all unused custom networks on “{node}”, including idle Compose and suite networks? Their configuration will be permanently deleted. This cannot be undone.',
+            success: 'Removed {count} networks on “{node}”.',
+          },
         },
       },
       containers: {
@@ -1615,6 +1631,9 @@ const en = {
         docker_engine_start: 'Start Docker service',
         docker_engine_install: 'Install Docker Engine',
         docker_daemon_settings_update: 'Update Docker daemon settings',
+        docker_image_prune: 'Prune unused images',
+        docker_container_prune: 'Prune stopped containers',
+        docker_network_prune: 'Prune unused networks',
         docker_system_prune: 'Prune unused Docker resources',
         docker_compose_project_configuration_update: 'Save Compose project configuration',
         docker_compose_project_create: 'Create Compose project',

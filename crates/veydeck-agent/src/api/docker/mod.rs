@@ -6,7 +6,7 @@ use crate::state::AppState;
 use crate::types::{ApiResponse, ApiResult};
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::State,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -352,7 +352,18 @@ pub fn docker_router() -> Router<Arc<AppState>> {
             axum::routing::any(suites::proxy_suite_entry),
         )
         .route("/system/df", get(system::system_df))
-        .route("/system/prune", post(system::system_prune))
+        .route(
+            "/images/prune",
+            post(system::prune).layer(Extension(system::PruneResource::Images)),
+        )
+        .route(
+            "/containers/prune",
+            post(system::prune).layer(Extension(system::PruneResource::Containers)),
+        )
+        .route(
+            "/networks/prune",
+            post(system::prune).layer(Extension(system::PruneResource::Networks)),
+        )
         .layer(axum::middleware::from_fn(context::operation_context_layer))
 }
 

@@ -723,13 +723,7 @@ const zh: typeof en = {
           '确认删除托管数据卷“{name}”吗？所属项目或套件状态可能不一致，后续部署可能重新创建。',
         deleteVolumeSuccess: '数据卷已删除。',
         deleteVolumeFailed: '删除数据卷失败: {message}',
-        pruneConfirm:
-          '确认要清理所有停止的容器、未使用的网络和挂起的镜像吗？未保存的数据可能会丢失！',
-        pruneConfirmTitle: '系统清理确认',
-        pruneAction: '清理',
-        pruneStarted: '清理任务已开始，完成后将通知结果。',
-        pruneSuccess: 'Docker 系统垃圾清理成功。',
-        pruneFailed: '清理系统垃圾失败: {message}',
+        pruneFailed: '节点“{node}”{action}失败：{message}',
       },
       overview: {
         status: '服务状态',
@@ -783,8 +777,30 @@ const zh: typeof en = {
         },
         cleanup: {
           title: '系统清理',
-          desc: '一键清理所有停止的容器、未使用的网络和挂起镜像以释放空间。',
-          action: '立即清理',
+          images: {
+            title: '未使用的镜像',
+            desc: '清理没有容器引用的镜像，包括带标签的镜像。保留已停止容器引用的镜像。',
+            action: '清理镜像',
+            confirm:
+              '确认清理节点“{node}”上所有未被容器引用的镜像吗？带标签的镜像也会被删除。此操作不可撤销，本地镜像可能无法重新获取。',
+            success: '节点“{node}”的镜像清理完成，释放了 {size}。',
+          },
+          containers: {
+            title: '已停止的容器',
+            desc: '清理所有已停止的容器及其可写层，保留运行中的容器和数据卷。',
+            action: '清理容器',
+            confirm:
+              '确认清理节点“{node}”上所有已停止的容器吗？这包括已停止的 Compose 和套件容器。容器及其可写层中的数据将永久删除，数据卷会保留。此操作不可撤销。',
+            success: '节点“{node}”已清理 {count} 个容器，释放了 {size}。',
+          },
+          networks: {
+            title: '未使用的网络',
+            desc: '清理没有容器连接的自定义网络，保留正在使用的网络和系统网络。',
+            action: '清理网络',
+            confirm:
+              '确认清理节点“{node}”上所有未使用的自定义网络吗？这包括闲置的 Compose 和套件网络。网络配置将永久删除，此操作不可撤销。',
+            success: '节点“{node}”已清理 {count} 个网络。',
+          },
         },
       },
       containers: {
@@ -1583,6 +1599,9 @@ const zh: typeof en = {
         docker_engine_start: '启动 Docker 服务',
         docker_engine_install: '安装 Docker Engine',
         docker_daemon_settings_update: '更新 Docker 守护进程设置',
+        docker_image_prune: '清理未使用的镜像',
+        docker_container_prune: '清理已停止的容器',
+        docker_network_prune: '清理未使用的网络',
         docker_system_prune: '清理 Docker 未使用资源',
         docker_compose_project_configuration_update: '保存 Compose 项目配置',
         docker_compose_project_create: '创建 Compose 项目',

@@ -5,14 +5,18 @@ use crate::models::docker::{DockerDiskUsageCategory, DockerDiskUsageSummary};
 use crate::state::AppState;
 use crate::types::{ApiError, ApiResponse, ApiResult};
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use bollard::Docker;
+use bollard::query_parameters::{
+    PruneContainersOptions, PruneImagesOptionsBuilder, PruneNetworksOptions,
+};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::process::Command;
+use std::time::Duration;
 
 /// Docker 29.0 从 API 1.52 开始提供聚合磁盘统计；Docker 28.x 的 API 1.48–1.51
 /// 仍返回旧版明细结构。提升最低 Docker 版本前必须保留对应兼容分支。
@@ -265,42 +269,81 @@ fn positive_bytes(value: i64) -> u64 {
     value.max(0) as u64
 }
 
-/// 执行一键清理（清理停止的容器、未使用的网络和挂起镜像）。
-pub async fn system_prune(
+/// 清理类别由静态路由指定，调用者不能传入额外的清理选项。
+#[derive(Clone, Copy)]
+pub(super) enum PruneResource {
+    Images,
+    Containers,
+    Networks,
+}
+
+impl PruneResource {
+    /// 不同类别独立登记高影响操作，便于追溯部分清理失败的情况。
+    fn event(self) -> &'static str {
+        match self {
+            Self::Images => "docker_image_prune",
+            Self::Containers => "docker_container_prune",
+            Self::Networks => "docker_network_prune",
+        }
+    }
+
+    /// 每次只向引擎发送一个清理请求。镜像删除结果包含标签及共享层，不能按条目数统计镜像。
+    async fn execute(self, docker: &Docker) -> ApiResult<serde_json::Value> {
+        let summary = match self {
+            Self::Images => {
+                // dangling=false 包含无容器引用的带标签镜像，已停止容器的引用由引擎保护。
+                let filters = HashMap::from([("dangling", vec!["false"])]);
+                let options = PruneImagesOptionsBuilder::default()
+                    .filters(&filters)
+                    .build();
+                let report = docker.prune_images(Some(options)).await?;
+                json!({"reclaimedBytes": positive_bytes(report.space_reclaimed.unwrap_or_default())})
+            }
+            Self::Containers => {
+                let report = docker
+                    .prune_containers(None::<PruneContainersOptions>)
+                    .await?;
+                json!({
+                    "deletedCount": report.containers_deleted.unwrap_or_default().len(),
+                    "reclaimedBytes": positive_bytes(report.space_reclaimed.unwrap_or_default()),
+                })
+            }
+            Self::Networks => {
+                let report = docker.prune_networks(None::<PruneNetworksOptions>).await?;
+                json!({"deletedCount": report.networks_deleted.unwrap_or_default().len()})
+            }
+        };
+        Ok(summary)
+    }
+}
+
+/// 清理成功和失败均写入操作日志，仅记录汇总值，不保存引擎返回的资源明细。
+pub(super) async fn prune(
     State(state): State<Arc<AppState>>,
     context: DockerOperationContext,
+    Extension(resource): Extension<PruneResource>,
 ) -> ApiResult<Response> {
-    let result: ApiResult<Response> = async {
-        let output = Command::new("docker")
-            .args(["system", "prune", "-f"])
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ApiError::Internal(format!(
-                "Docker system prune failed: {}",
-                stderr.trim()
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        Ok(
-            ApiResponse::success_with_raw("Docker system prune completed", Some(stdout))
-                .into_response(),
-        )
+    let result = async {
+        let client = state.docker_client().await?;
+        let docker = client
+            .as_ref()
+            .clone()
+            .with_timeout(Duration::from_secs(590));
+        resource.execute(&docker).await
     }
     .await;
-    context
+    let summary = result.as_ref().ok().cloned().unwrap_or_else(|| json!({}));
+    let data = context
         .finish(
             &state.metadata_db,
-            "docker_system_prune",
+            resource.event(),
             Some(("system", "docker")),
-            json!({}),
+            summary,
             true,
             result,
         )
-        .await
+        .await?;
+    Ok(ApiResponse::success_with_raw("Docker cleanup completed", Some(data)).into_response())
 }
 
 #[cfg(test)]
@@ -422,6 +465,128 @@ mod tests {
             shared: Some(shared),
             size: Some(size),
             ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::{Method, Uri},
+    };
+    use tokio::net::TcpListener;
+
+    /// 仅监听回环接口，测试结束时由 Tokio 运行时关闭服务。
+    async fn serve(router: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    }
+
+    /// 经过正式路由和身份中间件，捕获每次操作实际发送给引擎的唯一请求。
+    #[tokio::test]
+    async fn prune_routes_are_independent_and_audited() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let record =
+            move |method: Method, uri: Uri, Query(query): Query<HashMap<String, String>>| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((method, uri, query)).unwrap();
+                    Json(json!({
+                        "SpaceReclaimed": 128,
+                        "ImagesDeleted": [{"Untagged":"tag"}, {"Deleted":"layer"}],
+                        "ContainersDeleted": ["id"],
+                        "NetworksDeleted": ["a","b"]
+                    }))
+                }
+            };
+        let engine = serve(Router::new().fallback(record)).await;
+        let docker = Docker::connect_with_http(&engine, 5, bollard::API_DEFAULT_VERSION).unwrap();
+        let state = Arc::new(crate::test_support::setup_test_state().await);
+        *state.docker.write().await = Some(Arc::new(docker));
+        let app = serve(crate::api::docker::docker_router().with_state(state.clone())).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = |path: &str| {
+            client
+                .post(format!("{app}/{path}/prune"))
+                .header("x-veydeck-actor-name", "qa")
+                .header("x-veydeck-actor-kind", "system")
+        };
+        for (path, expected) in [
+            ("images", json!({"reclaimedBytes":128})),
+            ("containers", json!({"deletedCount":1,"reclaimedBytes":128})),
+            ("networks", json!({"deletedCount":2})),
+        ] {
+            let response = request(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap();
+            assert_eq!(response["data"], expected);
+            let (method, uri, query) = rx.try_recv().unwrap();
+            assert_eq!(method, Method::POST);
+            assert!(uri.path().ends_with(&format!("/{path}/prune")));
+            if path == "images" {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&query["filters"]).unwrap(),
+                    json!({"dangling":["false"]})
+                );
+            } else {
+                assert!(query.is_empty());
+            }
+        }
+        for path in ["system", "volumes", "builder"] {
+            assert!(!request(path).send().await.unwrap().status().is_success());
+        }
+        assert!(
+            !client
+                .post(format!("{app}/images/prune"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(rx.try_recv().is_err());
+        // 引擎失败也需要对应类别的审计记录，不能回退到全量清理。
+        let failed = serve(Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::CONFLICT,
+                Json(json!({"message": "prune in progress"})),
+            )
+        }))
+        .await;
+        let docker = Docker::connect_with_http(&failed, 5, bollard::API_DEFAULT_VERSION).unwrap();
+        *state.docker.write().await = Some(Arc::new(docker));
+        assert!(
+            !request("images")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let events = crate::services::operation_outbox::pending(&state.metadata_db, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().any(|e| e.event_code == "docker_image_prune"
+            && e.outcome == veydeck_contracts::logging::OperationOutcome::Failure));
+        for code in [
+            "docker_image_prune",
+            "docker_container_prune",
+            "docker_network_prune",
+        ] {
+            assert!(events.iter().any(|e| e.event_code == code
+                && e.impact == veydeck_contracts::logging::OperationImpact::Warning));
         }
     }
 }

@@ -8,6 +8,7 @@
 import { ref, computed } from 'vue'
 import { defineStore } from 'pinia'
 import { useI18n } from 'vue-i18n'
+import { formatDockerImageBytes } from '@/utils/docker-format'
 import { dockerApi } from '@/api/modules/docker'
 import type * as dockerType from '@/api/interface/docker'
 import { useToastStore } from '@/stores/toast'
@@ -182,7 +183,9 @@ export const useDockerStore = defineStore('docker', () => {
   const diskUsage = ref<dockerType.DockerDiskUsageSummary | null>(null)
   const diskUsageLoading = ref(false)
   const diskUsageError = ref<string | null>(null)
-  const pruneLoading = ref(false)
+  const pruning = ref<dockerType.DockerPruneResource | null>(null)
+  let prunePending = false
+  let diskUsageRequestSequence = 0
 
   // ─── 容器创建表单 ───
   const isContainerCreateActive = ref(false)
@@ -407,7 +410,7 @@ export const useDockerStore = defineStore('docker', () => {
     diskUsage.value = null
     diskUsageLoading.value = false
     diskUsageError.value = null
-    pruneLoading.value = false
+    diskUsageRequestSequence++
     isContainerCreateActive.value = false
     containerCreateLoading.value = false
     containerCreateError.value = null
@@ -1103,7 +1106,9 @@ export const useDockerStore = defineStore('docker', () => {
     if (!dockerAvailable.value) return
     diskUsageLoading.value = true
     diskUsageError.value = null
-    const current = captureRequest()
+    const sequence = ++diskUsageRequestSequence
+    const active = captureRequest()
+    const current = () => active() && sequence === diskUsageRequestSequence
     try {
       const res = await dockerClient.value.dfSystem()
       if (!current()) return
@@ -1112,6 +1117,9 @@ export const useDockerStore = defineStore('docker', () => {
       } else {
         diskUsageError.value = res.message || t('common.unknownError')
       }
+    } catch (error) {
+      if (current())
+        diskUsageError.value = error instanceof Error ? error.message : t('common.unknownError')
     } finally {
       if (current()) diskUsageLoading.value = false
     }
@@ -2184,45 +2192,62 @@ export const useDockerStore = defineStore('docker', () => {
     }
   }
 
-  /** 清理 Docker 系统垃圾 */
-  const handlePruneSystem = async () => {
-    if (pruneLoading.value) return
-    const confirmed = await modalStore.showConfirmation(
-      t('app.docker.messages.pruneConfirm'),
-      t('app.docker.messages.pruneConfirmTitle'),
-      t('app.docker.messages.pruneAction'),
-      t('confirmation.cancel'),
+  /** 确认前锁定类别和节点，窗口或节点变化时丢弃尚未提交的清理请求。 */
+  const handlePrune = async (resource: dockerType.DockerPruneResource) => {
+    if (
+      prunePending ||
+      modalStore.modalData.isVisible ||
+      !dockerAvailable.value ||
+      nodeStore.currentNodeUnavailable
     )
-    if (!confirmed) return
-    pruneLoading.value = true
-    toastStore.info(t('app.docker.messages.pruneStarted'))
+      return
+    const current = captureRequest()
+    const nodeId = nodeKey()
+    const node = nodeStore.nodes.find((item) => item.id === nodeId)?.name || nodeId
+    const client = dockerClient.value
+    const action = t(`app.docker.about.cleanup.${resource}.action`)
+    prunePending = true
     try {
-      const res = await dockerClient.value.pruneSystem()
-      if (res.success) {
-        toastStore.success(t('app.docker.messages.pruneSuccess'))
-        await Promise.all([
-          fetchContainers(),
-          fetchImagesList(),
-          fetchNetworks(),
-          fetchVolumes(),
-          fetchOverviewData(),
-          fetchDockerDiskUsage(),
-        ])
-      } else {
-        toastStore.error(
-          t('app.docker.messages.pruneFailed', {
-            message: res.message || t('common.unknownError'),
-          }),
-        )
-      }
-    } catch (error) {
-      toastStore.error(
-        t('app.docker.messages.pruneFailed', {
-          message: error instanceof Error ? error.message : t('common.unknownError'),
+      const confirmed = await modalStore.showConfirmation(
+        t(`app.docker.about.cleanup.${resource}.confirm`, { node }),
+        t(`app.docker.about.cleanup.${resource}.title`),
+        action,
+        t('confirmation.cancel'),
+        'danger',
+      )
+      if (!confirmed || !current() || nodeStore.currentNodeUnavailable || !dockerAvailable.value)
+        return
+      pruning.value = resource
+      const res = await client.prune(resource)
+      if (!current()) return
+      if (!res.success || !res.data) throw new Error(res.message || t('common.unknownError'))
+      toastStore.success(
+        t(`app.docker.about.cleanup.${resource}.success`, {
+          node,
+          count: res.data.deletedCount,
+          size: formatDockerImageBytes(res.data.reclaimedBytes),
         }),
       )
+
+      // 引擎已完成清理，后续查询失败不能误报为清理失败。
+      const refresh = {
+        images: fetchImagesList,
+        containers: fetchContainers,
+        networks: fetchNetworks,
+      }
+      await Promise.allSettled([fetchDockerDiskUsage(), refresh[resource](), fetchOverviewData()])
+    } catch (error) {
+      if (current())
+        toastStore.error(
+          t('app.docker.messages.pruneFailed', {
+            node,
+            action,
+            message: error instanceof Error ? error.message : t('common.unknownError'),
+          }),
+        )
     } finally {
-      pruneLoading.value = false
+      prunePending = false
+      pruning.value = null
     }
   }
 
@@ -2328,7 +2353,7 @@ export const useDockerStore = defineStore('docker', () => {
     diskUsage,
     diskUsageLoading,
     diskUsageError,
-    pruneLoading,
+    pruning,
 
     // 容器创建
     isContainerCreateActive,
@@ -2410,7 +2435,7 @@ export const useDockerStore = defineStore('docker', () => {
     stopProjectOperationPolling,
     createVolume,
     removeVolume,
-    handlePruneSystem,
+    handlePrune,
 
     // 工具
     resetAll,

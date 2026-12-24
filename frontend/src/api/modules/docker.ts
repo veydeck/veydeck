@@ -298,10 +298,15 @@ const createScopedDockerApi = (nodeId?: string) => ({
       buildDockerPath('/agent/docker/system/df', nodeId),
     )
   },
-  pruneSystem: () => {
-    return http.post(buildDockerPath('/agent/docker/system/prune', nodeId), undefined, {
-      timeout: 600000,
-    })
+  /** 独立路由保证旧 Agent 不会把分类清理当作全量清理执行。 */
+  prune: (resource: docker.DockerPruneResource) => {
+    return http.post<docker.DockerPruneResult>(
+      buildDockerPath(`/agent/docker/${resource}/prune`, nodeId),
+      undefined,
+      {
+        timeout: 600000,
+      },
+    )
   },
   /** 获取 Docker 网络摘要列表。 */
   listNetworks: () => {

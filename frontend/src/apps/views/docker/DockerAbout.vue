@@ -10,6 +10,7 @@ import { useI18n } from 'vue-i18n'
 
 const { t, locale } = useI18n()
 const store = useDockerStore()
+const cleanupResources = ['images', 'containers', 'networks'] as const
 
 const systemInfoItems = computed(() => [
   {
@@ -100,18 +101,27 @@ useErrorToast(() => store.diskUsageError)
     </div>
 
     <div class="cleanup-panel" data-ui="system-cleanup">
-      <div>
-        <h3>{{ t('app.docker.about.cleanup.title') }}</h3>
-        <p>{{ t('app.docker.about.cleanup.desc') }}</p>
-      </div>
-      <VeyButton
-        type="danger"
-        :aria-busy="store.pruneLoading"
-        :disabled="store.pruneLoading"
-        @click="store.handlePruneSystem"
+      <h3>{{ t('app.docker.about.cleanup.title') }}</h3>
+      <div
+        v-for="resource in cleanupResources"
+        :key="resource"
+        class="cleanup-row"
+        :data-slot="resource"
       >
-        {{ t('app.docker.about.cleanup.action') }}
-      </VeyButton>
+        <div>
+          <strong>{{ t(`app.docker.about.cleanup.${resource}.title`) }}</strong>
+          <p>{{ t(`app.docker.about.cleanup.${resource}.desc`) }}</p>
+        </div>
+        <VeyButton
+          type="danger"
+          :data-ui="`prune-${resource}`"
+          :aria-busy="store.pruning === resource"
+          :disabled="!!store.pruning || !store.dockerAvailable"
+          @click="store.handlePrune(resource)"
+        >
+          {{ t(`app.docker.about.cleanup.${resource}.action`) }}
+        </VeyButton>
+      </div>
     </div>
   </div>
 </template>
@@ -128,7 +138,7 @@ useErrorToast(() => store.diskUsageError)
   position: relative;
 }
 .panel-heading,
-.cleanup-panel {
+.cleanup-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -165,6 +175,15 @@ useErrorToast(() => store.diskUsageError)
   padding-top: var(--vdl-space-4);
   border-top: 1px solid var(--vdl-border-subtle);
 }
+.cleanup-row {
+  padding: var(--vdl-space-3) 0;
+}
+.cleanup-row + .cleanup-row {
+  border-top: 1px solid var(--vdl-border-subtle);
+}
+.cleanup-row > button {
+  flex-shrink: 0;
+}
 .cleanup-panel p {
   margin: var(--vdl-space-1) 0 0;
   color: var(--vdl-text-muted);
@@ -200,7 +219,8 @@ useErrorToast(() => store.diskUsageError)
   .disk-item:last-child {
     border-bottom: 0;
   }
-  .cleanup-panel {
+  .cleanup-row {
+    gap: var(--vdl-space-2);
     align-items: flex-start;
     flex-direction: column;
   }

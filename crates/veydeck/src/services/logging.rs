@@ -1567,6 +1567,9 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
         [
             "docker_daemon_settings_update",
             "docker_system_prune",
+            "docker_image_prune",
+            "docker_container_prune",
+            "docker_network_prune",
             "docker_compose_project_remove",
             "docker_container_kill",
             "docker_container_remove",
@@ -2249,6 +2252,14 @@ mod tests {
             OperationModule::Scripts
         );
         assert!(is_high_impact("node_remove"));
+        for code in [
+            "docker_image_prune",
+            "docker_container_prune",
+            "docker_network_prune",
+        ] {
+            assert_eq!(module_for_event(code), OperationModule::Docker);
+            assert!(is_high_impact(code));
+        }
         assert_eq!(module_for_event("node_offline"), OperationModule::Nodes);
         assert!(is_high_impact("node_offline"));
         assert_eq!(module_for_event("node_recovered"), OperationModule::Nodes);

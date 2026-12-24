@@ -816,6 +816,15 @@ export interface ContainerStatsHistoryQuery {
   hours?: number
 }
 
+/** 系统清理每次只允许一种资源，不接受卷或构建缓存。 */
+export type DockerPruneResource = 'images' | 'containers' | 'networks'
+
+/** 镜像返回回收字节，网络返回数量，容器同时返回两项。 */
+export interface DockerPruneResult {
+  reclaimedBytes?: number
+  deletedCount?: number
+}
+
 export interface DockerDiskUsageCategory {
   totalCount: number
   activeCount: number
