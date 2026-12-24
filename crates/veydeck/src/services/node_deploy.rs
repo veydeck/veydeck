@@ -1,6 +1,6 @@
 //! 节点部署服务：通过 SSH 下发二进制、配置与 systemd 服务。
 
-use crate::config;
+use super::node_deploy_files::{PreparedDeployment, prepare_deployment};
 use crate::crypto::decrypt_optional;
 use crate::models::node_provisioning::{get_node_provisioning_by_node_id, mark_precheck_validated};
 use crate::models::node_sessions::{close_active_sessions, get_active_session_by_node_id};
@@ -16,9 +16,7 @@ use crate::services::node_state_machine::{
     transition_to_awaiting_registration, transition_to_deploy_failed, transition_to_deploying,
     transition_to_retired,
 };
-use crate::services::node_target_guard::{
-    detect_veydeck_service, node_conflict_message, open_ssh_session,
-};
+use crate::services::node_target_guard::open_ssh_session;
 use crate::services::runtime_metrics;
 use crate::state::DbPool;
 use crate::types::{ApiError, ApiResult, new_uuid_v7};
@@ -36,17 +34,14 @@ const REGISTRATION_TIMEOUT: StdDuration = StdDuration::from_secs(90);
 #[derive(Debug, Clone)]
 pub enum DeployProgressEvent {
     Progress(u32),
+    Finished(Option<String>),
     Snapshot {
         logs: Vec<String>,
         progress_percent: Option<u32>,
-        is_finished: bool,
-        error: Option<String>,
     },
     Append {
         message: String,
         progress_percent: u32,
-        is_finished: bool,
-        error: Option<String>,
     },
 }
 
@@ -276,28 +271,33 @@ async fn operate_node(
     } else {
         Some(node_id.to_string())
     };
-    let precheck = precheck_node(
-        pool,
-        NodePrecheckInput {
-            addr: addr.clone(),
-            port: Some(ssh_port.clone()),
-            user: user.clone(),
-            auth_mode: Some(auth_mode.clone()),
-            password: password.clone(),
-            private_key: private_key.clone(),
-            private_key_passphrase: private_key_passphrase.clone(),
-            install_dir: Some(install_parent),
-            veydeck_url: Some(veydeck_url.clone()),
-            expected_node_id,
-        },
-    )
-    .await?;
+    let precheck_input = NodePrecheckInput {
+        addr: addr.clone(),
+        port: Some(ssh_port.clone()),
+        user: user.clone(),
+        auth_mode: Some(auth_mode.clone()),
+        password: password.clone(),
+        private_key: private_key.clone(),
+        private_key_passphrase: private_key_passphrase.clone(),
+        install_dir: Some(install_parent),
+        veydeck_url: Some(veydeck_url.clone()),
+        expected_node_id,
+    };
+    report_progress(&progress_sender, 1, "Checking target node and SSH access");
+    let precheck = precheck_node(pool, precheck_input.clone()).await?;
     if !precheck.passed {
         return Err(ApiError::conflict(
             veydeck_contracts::api::ErrorCode::NodePrecheckFailed,
             precheck.failure_message(),
         ));
     }
+    let prepared = prepare_deployment(
+        pool,
+        precheck_input,
+        precheck.target_triple,
+        &progress_sender,
+    )
+    .await?;
     let precheck_valid_until = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     if !mark_precheck_validated(pool, node_id, provisioning_revision, &precheck_valid_until).await?
     {
@@ -336,7 +336,7 @@ async fn operate_node(
     };
 
     let registration_started_at = Utc::now();
-    let deploy_result = match deploy_node_with(input, progress_sender.clone()).await {
+    let deploy_result = match deploy_node_with(input, prepared, progress_sender.clone()).await {
         Ok(result) => result,
         Err(err) => {
             runtime_metrics::record_deploy_result(false);
@@ -347,7 +347,7 @@ async fn operate_node(
                 node_id,
                 operation.deploy_method(),
                 "failed",
-                Some(format!("{:?}", err.error)),
+                Some(err.error.message.to_string()),
             )
             .await;
             return Err(err.error);
@@ -444,12 +444,10 @@ pub async fn wait_for_agent_registration(
     registered_after: chrono::DateTime<Utc>,
     progress_sender: Option<DeployProgressSender>,
 ) -> ApiResult<()> {
-    update_registration_progress(
+    report_progress(
         &progress_sender,
         98,
         "Waiting for Agent registration and valid lease",
-        false,
-        None,
     );
     let started = Instant::now();
     loop {
@@ -472,24 +470,15 @@ pub async fn wait_for_agent_registration(
                 now,
             )
         {
-            update_registration_progress(
+            report_progress(
                 &progress_sender,
-                100,
-                "Agent registration completed and lease is active",
-                true,
-                None,
+                99,
+                "Agent registration completed and control channel is ready",
             );
             return Ok(());
         }
         if started.elapsed() >= REGISTRATION_TIMEOUT {
             let message = "Agent registration timed out before a valid lease was established";
-            update_registration_progress(
-                &progress_sender,
-                98,
-                message,
-                true,
-                Some(message.to_string()),
-            );
             return Err(ApiError::conflict(
                 veydeck_contracts::api::ErrorCode::NodeDeployFailed,
                 message,
@@ -518,19 +507,16 @@ fn registration_is_complete(
         })
 }
 
-fn update_registration_progress(
+/// 中间阶段不能提前结束任务，注册和收尾全部完成后由任务入口提交终态。
+pub(super) fn report_progress(
     progress_sender: &Option<DeployProgressSender>,
     progress_percent: u32,
     message: &str,
-    is_finished: bool,
-    error: Option<String>,
 ) {
     if let Some(sender) = progress_sender {
         let _ = sender.send(DeployProgressEvent::Append {
             message: message.to_string(),
             progress_percent,
-            is_finished,
-            error,
         });
     }
 }
@@ -773,41 +759,23 @@ pub async fn uninstall_node(
 }
 
 /// 使用给定参数执行远程部署并返回部署日志。
-pub async fn deploy_node_with(
+pub(crate) async fn deploy_node_with(
     input: NodeDeployInput,
+    prepared: PreparedDeployment,
     progress_sender: Option<DeployProgressSender>,
 ) -> Result<NodeDeployResult, NodeDeployError> {
-    let agent_bin = config::get().agent_binary.clone();
-    if !Path::new(&agent_bin).exists() {
-        return Err(NodeDeployError {
-            error: ApiError::BadRequest(format!("Agent binary does not exist: {}", agent_bin)),
-            logs: Vec::new(),
-        });
-    }
-    let veydeckctl_path = config::get().veydeckctl_path.clone();
-    if !Path::new(&veydeckctl_path).exists() {
-        return Err(NodeDeployError {
-            error: ApiError::BadRequest(format!(
-                "veydeckctl script does not exist: {}",
-                veydeckctl_path
-            )),
-            logs: Vec::new(),
-        });
-    }
-
+    let PreparedDeployment {
+        session,
+        agent,
+        agent_size,
+        mut tool,
+    } = prepared;
     let addr_clone = input.addr.clone();
     let user_clone = input.user.clone();
     let install_dir_clone = input.install_dir.clone();
-    let agent_bin_clone = agent_bin.clone();
-    let veydeckctl_path_clone = veydeckctl_path.clone();
     let agent_id_clone = input.agent_id.clone();
-    let ssh_port_clone = input.port.clone();
     let veydeck_url_clone = input.veydeck_url.clone();
     let enrollment_token_clone = input.enrollment_token.clone();
-    let auth_mode = input.auth_mode.clone();
-    let password = input.password.clone();
-    let private_key = input.private_key.clone();
-    let private_key_passphrase = input.private_key_passphrase.clone();
     let allow_existing_agent = input.allow_existing_agent;
     let progress_sender_clone = progress_sender.clone();
 
@@ -820,40 +788,14 @@ pub async fn deploy_node_with(
                     let _ = sender.send(DeployProgressEvent::Snapshot {
                         logs: logs_ref.clone(),
                         progress_percent: Some(progress),
-                        is_finished: false,
-                        error: None,
                     });
                 }
             };
             log_line(
                 &mut logs,
-                &format!("Add node [{addr_clone}] task started [START]"),
+                &format!("Deploying Agent to [{addr_clone}]"),
             );
-            update_status(&logs, 0);
-            let session = match open_ssh_session(
-                &addr_clone,
-                Some(&ssh_port_clone),
-                &user_clone,
-                Some(&auth_mode),
-                password.as_deref(),
-                private_key.as_deref(),
-                private_key_passphrase.as_deref(),
-            ) {
-                Ok(session) => session,
-                Err(err) => {
-                    log_line(&mut logs, &format!("Task failed: {err:?}"));
-                    log_line(&mut logs, "[TASK-END]");
-                    if let Some(sender) = &progress_sender_clone {
-                        let _ = sender.send(DeployProgressEvent::Snapshot {
-                            logs: logs.clone(),
-                            progress_percent: None,
-                            is_finished: true,
-                            error: Some(format!("{err:?}")),
-                        });
-                    }
-                    return Err((err, logs));
-                }
-            };
+            update_status(&logs, 8);
             let mut remote_mutated = false;
             let result = (|| -> ApiResult<()> {
                 // 强前置 Sudo 免密检验防死锁 (Sudo Safe Guard)
@@ -873,16 +815,6 @@ pub async fn deploy_node_with(
                 log_line(&mut logs, "Passwordless sudo privilege check passed");
                 update_status(&logs, 10);
 
-                if detect_veydeck_service(&session)? {
-                    return Err(ApiError::BadRequest(node_conflict_message().to_string()));
-                }
-                let remote_agent = inspect_remote_agent(&session)?;
-                if remote_agent.present && !allow_existing_agent {
-                    return Err(ApiError::BadRequest(
-                        "Existing veydeck-agent detected; new node deployment is blocked"
-                            .to_string(),
-                    ));
-                }
                 if allow_existing_agent {
                     let artifact = format!("/tmp/veydeck-reprovision-{agent_id_clone}");
                     prepare_remote_reprovision_backup(
@@ -894,27 +826,6 @@ pub async fn deploy_node_with(
                     rollback_artifact = Some(artifact);
                 }
 
-                log_line(&mut logs, "Fetching node architecture information");
-                let remote_arch = run_remote_capture(&session, "uname -m")?;
-                let arch = remote_arch.trim();
-                log_line(
-                    &mut logs,
-                    &format!(
-                        "Detected controller architecture: {}; target node architecture: {}",
-                        std::env::consts::ARCH,
-                        arch
-                    ),
-                );
-
-                // 强架构限制拦截 (Arch Safe Guard)
-                if arch != "x86_64" {
-                    return Err(ApiError::BadRequest(format!(
-                        "Unsupported CPU architecture: {}. Only x86_64 is supported in the current phase.",
-                        arch
-                    )));
-                }
-
-                log_line(&mut logs, "Node architecture information fetched");
                 update_status(&logs, 15);
                 log_line(&mut logs, "Preparing node directories");
 
@@ -954,14 +865,12 @@ pub async fn deploy_node_with(
                 let mut remote_file = sftp
                     .create(Path::new("/tmp/veydeck-agent"))
                     .map_err(map_ssh_err)?;
-                let local_file = std::fs::File::open(&agent_bin_clone).map_err(ApiError::Io)?;
-                let total_size = local_file.metadata().map_err(ApiError::Io)?.len();
                 log_line(&mut logs, "Uploading node binary");
                 update_status(&logs, 20);
 
                 let sender_for_progress = progress_sender_clone.clone();
                 let mut last_percent = 20u32;
-                let mut progress_reader = ProgressReader::new(local_file, total_size, move |current, total| {
+                let mut progress_reader = ProgressReader::new(agent, agent_size, move |current, total| {
                     let percent = (current as f64 / total as f64 * 50.0) as u32;
                     let actual_percent = 20 + percent;
                     if actual_percent > last_percent {
@@ -1003,12 +912,9 @@ pub async fn deploy_node_with(
                 update_status(&logs, 75);
 
                 let mut veydeckctl_remote = sftp.create(Path::new("/tmp/veydeckctl")).map_err(map_ssh_err)?;
-                let mut veydeckctl_local =
-                    std::fs::File::open(&veydeckctl_path_clone).map_err(ApiError::Io)?;
-                std::io::copy(&mut veydeckctl_local, &mut veydeckctl_remote).map_err(ApiError::Io)?;
+                std::io::copy(&mut tool, &mut veydeckctl_remote).map_err(ApiError::Io)?;
                 veydeckctl_remote.flush().map_err(ApiError::Io)?;
                 drop(veydeckctl_remote);
-                drop(veydeckctl_local);
                 run_remote(
                     &session,
                     &format!("{}chmod +x /tmp/veydeckctl", sudo_prefix(use_sudo)),
@@ -1122,8 +1028,7 @@ pub async fn deploy_node_with(
                 )?;
                 log_line(&mut logs, "Service started");
                 update_status(&logs, 96);
-                log_line(&mut logs, &format!("Add node [{addr_clone}] task succeeded"));
-                log_line(&mut logs, "[TASK-END]");
+                log_line(&mut logs, &format!("Agent files installed on [{addr_clone}]"));
                 Ok(())
             })();
 
@@ -1133,8 +1038,6 @@ pub async fn deploy_node_with(
                         let _ = sender.send(DeployProgressEvent::Snapshot {
                             logs: logs.clone(),
                             progress_percent: Some(96),
-                            is_finished: false,
-                            error: None,
                         });
                     }
                     Ok((logs, rollback_artifact))
@@ -1174,8 +1077,6 @@ pub async fn deploy_node_with(
                         let _ = sender.send(DeployProgressEvent::Snapshot {
                             logs: logs.clone(),
                             progress_percent: None,
-                            is_finished: true,
-                            error: Some(format!("{err:?}")),
                         });
                     }
                     Err((err, logs))

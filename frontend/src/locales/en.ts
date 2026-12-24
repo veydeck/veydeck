@@ -1577,7 +1577,7 @@ const en = {
         node_update: 'Update node',
         node_remove: 'Remove node',
         node_deploy: 'Deploy node',
-        node_repair: 'Repair node',
+        node_repair: 'Redeploy Agent',
         node_retire: 'Retire node',
         node_uninstall: 'Uninstall node',
         runtime_enroll: 'Enroll node',
@@ -2041,7 +2041,8 @@ const en = {
         includePrerelease: 'Include prereleases',
         channelFailed: 'Failed to save upgrade channel',
         uploadNodeSync: 'Current controller package uploaded. Sync nodes in Node Management.',
-        uploadHidden: 'Package uploaded. Enable “Include prereleases” to use it.',
+        uploadHidden:
+          'Package uploaded. Enable “Include prereleases” to see it in the version list.',
         prereleaseChannel: 'Prerelease',
         verification: {
           verified: 'Passed',
@@ -2881,7 +2882,8 @@ const en = {
       messages: { empty: 'No nodes available' },
       browser: {
         existing: 'Open the existing node in the list instead of adding it again.',
-        repair: 'Check the node identity and version, then repair the existing node.',
+        repair:
+          'Check the node identity and version, then select Redeploy Agent on the existing node.',
         residual:
           'Verify ownership and data retention requirements before removing the previous installation.',
         conflict:
@@ -2938,7 +2940,9 @@ const en = {
       actions: {
         edit: 'Edit',
         delete: 'Delete',
-        repair: 'Repair',
+        redeploy: 'Redeploy Agent',
+        confirmRedeploy:
+          'This will replace the Agent binary, veydeckctl and service configuration on {name}, then restart the Agent. Connections will be interrupted briefly and active operations may fail. Redeploy now?',
         retire: 'Retire',
         uninstall: 'Uninstall',
         confirmTitle: 'Node Operation',
@@ -2962,7 +2966,7 @@ const en = {
         method: {
           ssh_push: 'SSH deployment',
           ssh_upgrade: 'SSH upgrade',
-          ssh_repair: 'SSH repair',
+          ssh_repair: 'Agent redeployment over SSH',
           inventory_create: 'Manually added',
           inventory_update: 'Configuration update',
         },
@@ -3009,6 +3013,13 @@ const en = {
         failed: 'Failed to delete node',
       },
       deploy: {
+        redeployTitle: 'Redeploy Agent · {name}',
+        redeploySuccess: 'Agent redeployed on {name}',
+        redeployRunning: 'Redeploying',
+        redeployComplete: 'Agent redeployed',
+        redeployFailed: 'Agent redeployment failed',
+        progressUnavailable: 'Deployment progress is unavailable. Retrying.',
+        notFound: 'Deployment task not found. Check the node details and operation log.',
         operationTitle: 'Node Deploy: {name}',
         operationBusy: 'Node deployment task is still running in the background. Please wait.',
         target: 'Target Node',
@@ -3043,7 +3054,7 @@ const en = {
           api: 'API',
         },
         messages: {
-          serviceMissingHint: 'Delete and redeploy this node',
+          serviceMissingHint: 'Select Redeploy Agent in the node menu.',
         },
       },
       precheck: {

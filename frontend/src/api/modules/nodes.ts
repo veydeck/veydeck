@@ -96,6 +96,7 @@ export interface NodeVersionCompatibility {
 }
 
 export interface NodePrecheckResponse {
+  targetTriple?: string | null
   passed: boolean
   agentStatus: NodeAgentStatus
   versionCompatibility: NodeVersionCompatibility
@@ -167,8 +168,10 @@ export interface NodeDetailResponse {
   latestObservation?: NodeObservationResponse
 }
 
-export interface NodeDeployCreateResult {
-  logs: string[]
+/** 创建节点与重新部署均以返回的持久任务 ID 跟踪结果。 */
+export interface NodeDeploymentResult {
+  taskId: string
+  logs?: string[]
   node?: NodeSummaryResponse
 }
 
@@ -186,21 +189,21 @@ export const nodesApi = {
     return http.post<NodePrecheckResponse>('/nodes/precheck', payload, { timeout: 180000 })
   },
   deployCreate: (payload: Record<string, unknown>) => {
-    return http.post<NodeDeployCreateResult>('/nodes/deploy', payload, { timeout: 300000 })
+    return http.post<NodeDeploymentResult>('/nodes/deploy', payload, { timeout: 300000 })
   },
   deploy: (nodeId: string, payload: NodeDeployPayload) => {
-    return http.post(`/node/${nodeId}/deploy`, payload, { timeout: 300000 })
+    return http.post<NodeDeploymentResult>(`/node/${nodeId}/deploy`, payload, { timeout: 300000 })
   },
-  getDeployProgress: (nodeId: string) => {
+  getDeployProgress: (nodeId: string, taskId: string) => {
     return http.get<{
       progressPercent: number
       logs: string[]
       isFinished: boolean
       error?: string
-    }>(`/node/${nodeId}/deploy-progress`)
+    }>(`/node/${nodeId}/deploy-progress`, { taskId })
   },
-  repair: (nodeId: string, payload: NodeDeployPayload = {}) => {
-    return http.post(`/node/${nodeId}/repair`, payload, { timeout: 300000 })
+  redeploy: (nodeId: string, payload: NodeDeployPayload = {}) => {
+    return http.post<NodeDeploymentResult>(`/node/${nodeId}/repair`, payload)
   },
   retire: (nodeId: string) => {
     return http.post(`/node/${nodeId}/retire`)

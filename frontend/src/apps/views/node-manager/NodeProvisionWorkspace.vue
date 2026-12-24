@@ -37,6 +37,7 @@ interface Props {
   form: NodeCreateFormModel
   precheckResult: NodePrecheckResponse | null
   precheckSubmitting: boolean
+  redeploying: boolean
   deployLaunching: boolean
   deployRunning: boolean
   deployFinished: boolean
@@ -79,7 +80,7 @@ const targetLabel = computed(() =>
     ...new Set(
       [
         props.deployedNode?.name || props.deployTargetName,
-        props.deployedNode?.address || props.form.addr,
+        props.deployedNode?.address || (props.redeploying ? '' : props.form.addr),
       ].filter(Boolean),
     ),
   ].join(' · '),
@@ -160,6 +161,7 @@ interface PrecheckItem {
 
 const title = computed(() => {
   if (props.phase === 'precheck') return t('app.nodes.precheck.title')
+  if (props.redeploying) return t('app.nodes.actions.redeploy')
   if (props.phase === 'deploy') return t('app.nodes.deploy.drawerTitle')
   return t('app.nodes.create.title')
 })
@@ -267,10 +269,19 @@ const deployStatusType = computed(() => {
 })
 
 const deployStatusText = computed(() => {
-  if (props.deployError) return t('app.nodes.deploy.statusFailed')
-  if (props.deployFinished) return t('app.nodes.deploy.statusSuccess')
+  if (props.deployError)
+    return props.redeploying
+      ? t('app.nodes.deploy.redeployFailed')
+      : t('app.nodes.deploy.statusFailed')
+  if (props.deployFinished)
+    return props.redeploying
+      ? t('app.nodes.deploy.redeployComplete')
+      : t('app.nodes.deploy.statusSuccess')
   const progress = props.deployProgressPercent > 0 ? ` (${props.deployProgressPercent}%)` : ''
-  return `${t('app.nodes.deploy.statusRunning')}${progress}`
+  const running = props.redeploying
+    ? t('app.nodes.deploy.redeployRunning')
+    : t('app.nodes.deploy.statusRunning')
+  return running + progress
 })
 
 function precheckStatusTagType(status: PrecheckItemStatus) {
@@ -299,7 +310,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
         {{ t('common.back') }}
       </VeyButton>
       <h2 ref="titleElement" tabindex="-1">{{ title }}</h2>
-      <ol class="steps" data-ui="node-deploy-steps">
+      <ol v-if="!redeploying" class="steps" data-ui="node-deploy-steps">
         <li
           v-for="(stage, index) in stages"
           :key="stage"
@@ -514,8 +525,8 @@ function precheckStatusText(status: PrecheckItemStatus) {
 
       <div v-else class="deploy-content">
         <progress
-          v-if="deployRunning"
-          :aria-label="t('app.nodes.browser.deploy')"
+          v-if="deployLaunching || deployRunning"
+          :aria-label="title"
           :value="deployProgressPercent || undefined"
           max="100"
         />
@@ -532,7 +543,13 @@ function precheckStatusText(status: PrecheckItemStatus) {
             <VeyTag :type="deployStatusType">{{ deployStatusText }}</VeyTag>
           </template>
         </VeyDescriptions>
-        <VeyAlert v-if="deployError" :title="deployError" type="error" show-icon />
+        <VeyAlert
+          v-if="deployError"
+          data-ui="node-deploy-error"
+          :title="deployError"
+          type="error"
+          show-icon
+        />
         <div
           v-if="deployLogs.length || !deployFinished"
           class="logs-container"
@@ -581,9 +598,13 @@ function precheckStatusText(status: PrecheckItemStatus) {
         </VeyButton>
       </template>
       <template v-else-if="deployFinished && !deployError">
-        <VeyButton type="secondary" data-ui="node-add-another" @click="emit('result', 'another')">{{
-          t('app.nodes.browser.another')
-        }}</VeyButton>
+        <VeyButton
+          v-if="!redeploying"
+          type="secondary"
+          data-ui="node-add-another"
+          @click="emit('result', 'another')"
+          >{{ t('app.nodes.browser.another') }}</VeyButton
+        >
         <VeyButton
           v-if="deployedNode"
           type="secondary"
@@ -592,7 +613,7 @@ function precheckStatusText(status: PrecheckItemStatus) {
           >{{ t('app.nodes.browser.detail') }}</VeyButton
         >
         <VeyButton
-          v-if="deployedNode?.status === 'online'"
+          v-if="!redeploying && deployedNode?.status === 'online'"
           type="primary"
           data-ui="node-switch-created"
           @click="emit('result', 'switch')"

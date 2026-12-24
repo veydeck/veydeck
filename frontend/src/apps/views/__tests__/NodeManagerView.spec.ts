@@ -58,7 +58,7 @@ vi.mock('@/api/modules/nodes', () => ({
     update: vi.fn(),
     remove: vi.fn(),
     check: vi.fn(),
-    repair: vi.fn(),
+    redeploy: vi.fn(),
     retire: vi.fn(),
     uninstall: vi.fn(),
   },
@@ -133,6 +133,7 @@ describe('NodeManagerView', () => {
     vi.mocked(nodesApi.precheck).mockResolvedValue(response(precheckResult(true)) as never)
     vi.mocked(nodesApi.deployCreate).mockResolvedValue(
       response({
+        taskId: 'create-task',
         logs: [],
         node: {
           nodeId: 'node-1',
@@ -327,7 +328,7 @@ describe('NodeManagerView', () => {
     )
     await vi.advanceTimersByTimeAsync(1500)
     await flushPromises()
-    expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('node-deploy:node-1')
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('node-deploy:create-task')
     expect(wrapper.find('[data-ui="node-deploy-finish"]').exists()).toBe(true)
     expect(wrapper.find('[data-ui="node-deploy-view"]').exists()).toBe(true)
 
@@ -428,6 +429,84 @@ describe('NodeManagerView', () => {
       document.querySelectorAll<HTMLButtonElement>('[data-ui="node-context-menu"] button'),
     ).find((button) => button.textContent === label)!
   }
+
+  /** 从确认框触发重新部署，便于覆盖受理、轮询与失败路径。 */
+  const confirmRedeploy = async (wrapper: ReturnType<typeof mountView>) => {
+    const action = await menuAction(wrapper, 'node-a', '重新部署 Agent')
+    action.click()
+    await flushPromises()
+    const dialog = document.querySelector('[data-ui="node-confirmation-dialog"]')!
+    expect(dialog.textContent).toContain('节点 A')
+    expect(dialog.textContent).toContain('覆盖 Agent 程序')
+    expect(dialog.textContent).toContain('连接将短暂中断')
+    const confirm = Array.from(dialog.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === '重新部署 Agent',
+    )!
+    confirm.click()
+    await flushPromises()
+  }
+
+  it('重新部署经确认后按任务跟踪，支持后台查看且不会把受理当作成功', async () => {
+    vi.useFakeTimers()
+    addNodes()
+    const wrapper = mountView()
+    vi.mocked(nodesApi.redeploy).mockResolvedValueOnce(
+      response({ taskId: 'redeploy-task' }) as never,
+    )
+    const action = await menuAction(wrapper, 'node-a', '重新部署 Agent')
+    action.click()
+    await flushPromises()
+    document
+      .querySelector<HTMLButtonElement>('[data-ui="application-confirmation-cancel"]')!
+      .click()
+    await flushPromises()
+    expect(nodesApi.redeploy).not.toHaveBeenCalled()
+    await confirmRedeploy(wrapper)
+    expect(nodesApi.redeploy).toHaveBeenCalledWith('node-a')
+    expect(nodesApi.deployCreate).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-ui=node-deploy-view]').text()).toContain('重新部署中')
+    expect(wrapper.find('[data-ui=node-deploy-steps]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(nodesApi.getDeployProgress).toHaveBeenCalledWith('node-a', 'redeploy-task')
+    expect(wrapper.get('[data-ui=node-deploy-logs]').text()).toContain('installing')
+    expect(toast.success).not.toHaveBeenCalled()
+    await wrapper.get('[data-ui=node-deploy-background]').trigger('click')
+    expect((await menuAction(wrapper, 'node-b', '重新部署 Agent')).disabled).toBe(true)
+    vi.mocked(nodesApi.getDeployProgress).mockResolvedValueOnce(
+      response({ progressPercent: 100, logs: ['done'], isFinished: true }) as never,
+    )
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('node-deploy:redeploy-task')
+    expect(toast.success).toHaveBeenCalledWith('“节点 A”的 Agent 重新部署成功')
+    await wrapper.get('[data-ui=node-deploy-resume]').trigger('click')
+    expect(wrapper.find('[data-ui=node-add-another]').exists()).toBe(false)
+    expect(wrapper.find('[data-ui=node-switch-created]').exists()).toBe(false)
+    expect(wrapper.get('[data-ui=node-deploy-view]').text()).toContain('重新部署成功')
+    wrapper.unmount()
+  })
+
+  it('部署文件准备失败后展示服务端指引并停止轮询', async () => {
+    vi.useFakeTimers()
+    addNodes()
+    const wrapper = mountView()
+    vi.mocked(nodesApi.redeploy).mockResolvedValueOnce(response({ taskId: 'failed-task' }) as never)
+    vi.mocked(nodesApi.getDeployProgress).mockResolvedValueOnce(
+      response({
+        progressPercent: 4,
+        logs: ['preparing'],
+        isFinished: true,
+        error: '请上传对应版本包',
+      }) as never,
+    )
+    await confirmRedeploy(wrapper)
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(nodesApi.getDeployProgress).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-ui=node-deploy-view]').text()).toContain('请上传对应版本包')
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('node-deploy:failed-task')
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('请上传对应版本包')
+    wrapper.unmount()
+  })
 
   it('按分组、状态与标签检索，只同步筛选范围内的在线节点', async () => {
     addNodes()

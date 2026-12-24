@@ -121,6 +121,7 @@ impl NodePrecheckDetail {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodePrecheckResponse {
+    pub target_triple: Option<String>,
     pub passed: bool,
     pub agent_status: AgentPrecheckStatus,
     pub version_compatibility: VersionCompatibility,
@@ -219,6 +220,7 @@ pub struct NodePrecheckInput {
 }
 
 struct RemotePrecheckCore {
+    target_triple: Option<String>,
     ssh: NodePrecheckDetail,
     os: NodePrecheckDetail,
     permission: NodePrecheckDetail,
@@ -293,6 +295,7 @@ pub async fn precheck_node(
             Err(err) => {
                 let message = ssh_precheck_error_message(&err);
                 return Ok(RemotePrecheckCore {
+                    target_triple: None,
                     ssh: NodePrecheckDetail::failed(message),
                     os: NodePrecheckDetail::skipped("Not executed"),
                     permission: NodePrecheckDetail::skipped("Not executed"),
@@ -312,8 +315,18 @@ pub async fn precheck_node(
             .unwrap_or_else(|err| {
                 failed_precheck_detail(&err, "Failed to inspect controller callback")
             });
-        let os_detail = check_os(&session)
+        let mut os_detail = check_os(&session)
             .unwrap_or_else(|err| failed_precheck_detail(&err, "Failed to inspect OS"));
+        let target_triple = match detect_platform(&session) {
+            Ok(platform) => {
+                os_detail.message.push_str(&format!(" · {platform}"));
+                Some(platform)
+            }
+            Err(err) => {
+                os_detail = failed_precheck_detail(&err, "无法识别目标节点架构");
+                None
+            }
+        };
         let permission_detail = check_user_permission(&session).unwrap_or_else(|err| {
             failed_precheck_detail(&err, "Failed to inspect user permission")
         });
@@ -339,6 +352,7 @@ pub async fn precheck_node(
         if let Some(err) = service_inspection_error {
             let service_detail = failed_precheck_detail(&err, "Failed to inspect existing service");
             return Ok(RemotePrecheckCore {
+                target_triple,
                 ssh: ssh_detail,
                 os: os_detail,
                 permission: permission_detail,
@@ -354,6 +368,7 @@ pub async fn precheck_node(
         if veydeck_conflict {
             let blocked_detail = NodePrecheckDetail::failed(node_conflict_message());
             return Ok(RemotePrecheckCore {
+                target_triple,
                 ssh: ssh_detail,
                 os: os_detail,
                 permission: permission_detail,
@@ -373,6 +388,7 @@ pub async fn precheck_node(
         };
 
         Ok(RemotePrecheckCore {
+            target_triple,
             ssh: ssh_detail,
             os: os_detail,
             permission: permission_detail,
@@ -413,6 +429,7 @@ pub async fn precheck_node(
         && (!agent_status.blocking || expected_existing_agent);
 
     Ok(NodePrecheckResponse {
+        target_triple: core.target_triple,
         passed,
         agent_status,
         version_compatibility,
@@ -451,6 +468,22 @@ fn warning_precheck_detail(err: &ApiError, fallback: &'static str) -> NodePreche
         NodePrecheckDetail::warning(fallback)
     } else {
         NodePrecheckDetail::warning(message)
+    }
+}
+
+/// 仅接受发布流程支持的 Linux 架构，部署时从传输会话再次读取。
+pub(crate) fn detect_platform(session: &Session) -> ApiResult<String> {
+    parse_platform(&run_remote_capture(session, "uname -sm")?)
+}
+
+/// 同时核对内核与机器架构，避免将其他系统的同架构机器当成 Linux 节点。
+fn parse_platform(uname: &str) -> ApiResult<String> {
+    match uname.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["Linux", "x86_64"] => Ok("linux-x86_64".into()),
+        ["Linux", "aarch64" | "arm64"] => Ok("linux-aarch64".into()),
+        _ => Err(ApiError::BadRequest(
+            "目标平台不受支持，仅支持 Linux x86_64 和 ARM64".into(),
+        )),
     }
 }
 
@@ -770,7 +803,8 @@ fn build_agent_status(
     }
 }
 
-fn normalize_controller_url(value: &str) -> String {
+/// 预检和正式传输采用相同的主控地址比较规则。
+pub(crate) fn normalize_controller_url(value: &str) -> String {
     value.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
@@ -904,6 +938,18 @@ mod tests {
     };
     use crate::config::AgentVersionCompatibilityConfig;
     use crate::types::ApiError;
+
+    /// 拒绝其他系统和不完整的 SSH 命令结果，不能退回主控平台。
+    #[test]
+    fn deployment_requires_a_supported_linux_platform() {
+        assert_eq!(
+            super::parse_platform("Linux x86_64\n").unwrap(),
+            "linux-x86_64"
+        );
+        for unsupported in ["FreeBSD x86_64", "Linux i686", "x86_64", ""] {
+            assert!(super::parse_platform(unsupported).is_err());
+        }
+    }
 
     #[test]
     fn parse_remote_agent_inspection_extracts_identity_fields() {

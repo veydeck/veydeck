@@ -93,23 +93,24 @@ pub(super) async fn upload(
     let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
     ensure_release_not_running(pool, &package.names.version).await?;
     let existing = get_release_by_version(pool, &package.names.version).await?;
-    if existing.as_ref().is_some_and(|r| r.source != "upload") {
+    // 当前主控版本允许从离线包补齐部署所需的架构，仍锁定已有制品摘要。
+    if version != *CURRENT_VERSION && existing.as_ref().is_some_and(|r| r.source != "upload") {
         return Err(invalid("release belongs to GitHub"));
     }
-    let record = existing.unwrap_or_else(|| new_upload(&package));
+    let record = existing.unwrap_or_else(|| new_upload(&package.names.version, &package.channel));
     import(pool, record, package).await
 }
 
 /// 为首次上传分配稳定标识，失败记录不提供任何可下载组件。
-fn new_upload(package: &Package) -> UpgradeReleaseRecord {
+fn new_upload(version: &str, channel: &str) -> UpgradeReleaseRecord {
     let id = new_uuid_v7();
     let now = Utc::now().to_rfc3339();
     UpgradeReleaseRecord {
         release_url: format!("upload://{id}"),
         release_id: id,
-        version: package.names.version.clone(),
-        tag_name: package.names.version.clone(),
-        channel: package.channel.clone(),
+        version: version.to_owned(),
+        tag_name: version.to_owned(),
+        channel: channel.to_owned(),
         source: "upload".into(),
         assets: "[]".into(),
         checksum_status: "unknown".into(),
@@ -154,6 +155,16 @@ pub(super) async fn fetch(
 ) -> ApiResult<UpgradeReleaseRecord> {
     let names = release_package_names(&record.version, platform).map_err(invalid)?;
     let assets = assets(&record)?;
+    fetch_assets(pool, record, names, &assets).await
+}
+
+/// 从一次 Release 查询中的同平台三件套下载并验证，不改变其他平台的来源。
+async fn fetch_assets(
+    pool: &DbPool,
+    record: UpgradeReleaseRecord,
+    names: ReleasePackageNames,
+    assets: &[UpgradeAsset],
+) -> ApiResult<UpgradeReleaseRecord> {
     let url = |name: &str| {
         assets
             .iter()
@@ -185,6 +196,123 @@ pub(super) async fn fetch(
         },
     )
     .await
+}
+
+/// 从当前版本的已签名整包读取部署工具，磁盘上的副本须与入库摘要一致。
+async fn read_deployment_tool(record: &UpgradeReleaseRecord, platform: &str) -> ApiResult<Vec<u8>> {
+    let expected = assets(record)?
+        .into_iter()
+        .find(|asset| {
+            asset.component.as_deref() == Some(COMPONENT_AGENT)
+                && asset.target_triple.as_deref() == Some(platform)
+                && asset.signature_status.as_deref() == Some("verified")
+        })
+        .and_then(|asset| asset.veydeckctl_sha256)
+        .ok_or_else(|| invalid("missing verified veydeckctl"))?;
+    let path = artifact_cache_dir(&record.version, COMPONENT_AGENT, platform).join("veydeckctl");
+    let tool = tokio::fs::read(path).await.map_err(ApiError::Io)?;
+    verify_sha256(&tool, &expected).map_err(invalid)?;
+    veydeck_upgrade::target_triple::validate_binary_platform(&tool, platform).map_err(invalid)?;
+    Ok(tool)
+}
+
+/// 在同一缓存快照内校验并取出两个文件，传输时不再按路径重新打开。
+async fn read_deployment_binaries(
+    record: &UpgradeReleaseRecord,
+    platform: &str,
+) -> ApiResult<(Vec<u8>, Vec<u8>)> {
+    let tool = read_deployment_tool(record, platform).await?;
+    let (archive, _, _) = verified_component_bytes(record, COMPONENT_AGENT, platform).await?;
+    let agent = tokio::task::spawn_blocking(move || {
+        extract_named_file_from_tar_gz(&archive, "veydeck-agent")
+    })
+    .await
+    .map_err(invalid)?
+    .map_err(invalid)?;
+    veydeck_upgrade::target_triple::validate_binary_platform(&agent, platform).map_err(invalid)?;
+    Ok((agent, tool))
+}
+
+/// 部署只按主控精确版本查找发布标签，不依赖升级通道开关或整份版本目录同步。
+async fn current_github_release() -> ApiResult<GithubRelease> {
+    let client = reqwest::Client::new();
+    for prefix in ["", "v"] {
+        let response =
+            github_release_request(&client, &format!("/tags/{prefix}{}", *CURRENT_VERSION))?
+                .send()
+                .await
+                .map_err(|e| invalid(e.without_url()))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        let release = response
+            .error_for_status()
+            .map_err(|e| invalid(e.without_url()))?
+            .json::<GithubRelease>()
+            .await
+            .map_err(|e| invalid(e.without_url()))?;
+        if release.draft
+            || release.tag_name != format!("{prefix}{}", *CURRENT_VERSION)
+            || release.prerelease == CURRENT_VERSION.pre.is_empty()
+        {
+            return Err(invalid("release does not match the running controller"));
+        }
+        return Ok(release);
+    }
+    Err(invalid("current controller release not found"))
+}
+
+/// 不为部署创建升级计划。缓存缺失时只拉取本次 SSH 部署需要的架构。
+pub(crate) async fn deployment_binaries(
+    pool: &DbPool,
+    platform: &str,
+) -> ApiResult<(Vec<u8>, Vec<u8>)> {
+    let version = env!("CARGO_PKG_VERSION");
+    let names = release_package_names(version, platform).map_err(invalid)?;
+    let _guard = RELEASE_ARTIFACT_LOCK.lock().await;
+    let existing = get_release_by_version(pool, version).await?;
+    if let Some(record) = existing.as_ref()
+        && let Ok(files) = read_deployment_binaries(record, platform).await
+    {
+        return Ok(files);
+    }
+    ensure_release_not_running(pool, version).await?;
+    // 已同步三件套时直接复用登记地址，避免额外访问 GitHub API。
+    if let Some(record) = existing.as_ref() {
+        let registered = assets(record)?;
+        if [&names.package, &names.checksum, &names.signature]
+            .into_iter()
+            .all(|name| {
+                registered
+                    .iter()
+                    .any(|a| a.name == *name && a.download_url.starts_with("https://"))
+            })
+        {
+            let checked = fetch_assets(pool, record.clone(), names, &registered).await?;
+            return read_deployment_binaries(&checked, platform).await;
+        }
+    }
+    let github = current_github_release().await?;
+    let remote = collect_release_package_assets(version, github.assets);
+    let record = match existing {
+        Some(record) => record,
+        None => {
+            let channel = if github.prerelease {
+                "prerelease"
+            } else {
+                "stable"
+            };
+            let mut record = new_upload(version, channel);
+            record.tag_name = github.tag_name;
+            record.release_url = github.html_url;
+            record.source = "github".into();
+            record.published_at = github.published_at;
+            record.assets = serde_json::to_string(&remote).map_err(invalid)?;
+            record
+        }
+    };
+    let checked = fetch_assets(pool, record, names, &remote).await?;
+    read_deployment_binaries(&checked, platform).await
 }
 
 /// 解析持久化摘要，损坏的记录不得视为空版本。
@@ -266,6 +394,7 @@ fn verify(package: Package, root: &Path) -> ApiResult<Verified> {
             size: Some(size as i64),
             content_type: Some("application/gzip".into()),
             sha256: Some(digest),
+            veydeckctl_sha256: None,
             signature_name: Some(format!("{name}.sig")),
             signature_status: Some("verified".into()),
             signature_sha256: Some(compute_sha256_hex(sig.as_bytes())),
@@ -291,13 +420,22 @@ fn verify(package: Package, root: &Path) -> ApiResult<Verified> {
         for filename in [&part.artifact, &part.checksum, &part.signature] {
             std::fs::write(dir.join(filename), read(filename)?).map_err(ApiError::Io)?;
         }
-        entries.push(entry(
+        let mut asset = entry(
             &part.artifact,
             data.len(),
             hash,
             sig,
             Some(component.into()),
-        ));
+        );
+        if component == COMPONENT_AGENT {
+            // 完整包签名覆盖顶层工具。工具与 Agent 一起暂存、切换和回滚。
+            let tool = read("veydeckctl")?;
+            veydeck_upgrade::target_triple::validate_binary_platform(tool, &names.target_triple)
+                .map_err(invalid)?;
+            std::fs::write(dir.join("veydeckctl"), tool).map_err(ApiError::Io)?;
+            asset.veydeckctl_sha256 = Some(compute_sha256_hex(tool));
+        }
+        entries.push(asset);
     }
     Ok(Verified {
         stage,
@@ -410,14 +548,14 @@ async fn import(
             ));
         }
         // 相同三件套再次上传不更新记录或替换有效文件；损坏的缓存仍可原样修复。
-        if record.source == "upload"
-            && old.sha256.is_some()
+        if old.sha256.is_some()
             && read_component(&record, COMPONENT_CONTROLLER, &platform)
                 .await
                 .is_ok()
             && read_component(&record, COMPONENT_AGENT, &platform)
                 .await
                 .is_ok()
+            && read_deployment_tool(&record, &platform).await.is_ok()
         {
             return Ok(record);
         }
@@ -513,7 +651,15 @@ mod tests {
         let pool = crate::test_support::setup_test_db().await;
         let mut corrupt = package();
         corrupt.checksum = "0".repeat(64);
-        assert!(import(&pool, new_upload(&corrupt), corrupt).await.is_err());
+        assert!(
+            import(
+                &pool,
+                new_upload(&corrupt.names.version, &corrupt.channel),
+                corrupt
+            )
+            .await
+            .is_err()
+        );
         let failed = get_release_by_version(&pool, &names.version)
             .await
             .unwrap()
@@ -527,6 +673,25 @@ mod tests {
         assert_eq!(second.release_id, record.release_id);
         assert_eq!(second.synced_at, record.synced_at);
         assert_eq!(assets(&second).unwrap().len(), 3);
+        let (binary, tool) = deployment_binaries(&pool, current_target_triple())
+            .await
+            .unwrap();
+        assert!(binary.starts_with(b"\x7fELF") && tool.starts_with(b"\x7fELF"));
+        let tool_path = artifact_cache_dir(&names.version, COMPONENT_AGENT, &names.target_triple)
+            .join("veydeckctl");
+        std::fs::write(&tool_path, b"damaged").unwrap();
+        assert!(
+            read_deployment_binaries(&record, current_target_triple())
+                .await
+                .is_err()
+        );
+        let record = import(&pool, record, package()).await.unwrap();
+        assert_eq!(
+            read_deployment_tool(&record, current_target_triple())
+                .await
+                .unwrap(),
+            tool
+        );
         let mut invalid = package();
         invalid.signature.clear();
         assert!(import(&pool, record.clone(), invalid).await.is_err());
@@ -536,11 +701,44 @@ mod tests {
         let agent = read_component(&checked, COMPONENT_AGENT, &names.target_triple)
             .await
             .unwrap();
-        std::fs::write(agent.path, b"damaged").unwrap();
+        std::fs::write(&agent.path, b"damaged").unwrap();
         assert!(
             prepare_platform(&pool, &names.version, &names.target_triple)
                 .await
                 .is_err()
         );
+
+        // 用回环 HTTP 服务提供本机签名三件套，不依赖外网或其他架构制品。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = axum::Router::new();
+        let mut urls = Vec::new();
+        for name in [&names.package, &names.checksum, &names.signature] {
+            let file = path.with_file_name(name);
+            app = app.route(
+                &format!("/{name}"),
+                axum::routing::get(move || {
+                    let file = file.clone();
+                    async move { tokio::fs::read(file).await.unwrap() }
+                }),
+            );
+            urls.push(GithubAsset {
+                name: name.clone(),
+                browser_download_url: format!("http://{address}/{name}"),
+                size: None,
+                content_type: None,
+            });
+        }
+        let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let remote = collect_release_package_assets(&names.version, urls);
+        let repaired = fetch_assets(&pool, checked, names.clone(), &remote)
+            .await
+            .unwrap();
+        service.abort();
+        let (new_binary, new_tool) = read_deployment_binaries(&repaired, current_target_triple())
+            .await
+            .unwrap();
+        assert_eq!(compute_sha256_hex(&binary), compute_sha256_hex(&new_binary));
+        assert_eq!(compute_sha256_hex(&tool), compute_sha256_hex(&new_tool));
     }
 }

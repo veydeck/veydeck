@@ -1545,7 +1545,7 @@ const zh: typeof en = {
         node_update: '更新节点',
         node_remove: '移除节点',
         node_deploy: '部署节点',
-        node_repair: '修复节点',
+        node_repair: '重新部署 Agent',
         node_retire: '下线节点',
         node_uninstall: '卸载节点',
         runtime_enroll: '节点加入',
@@ -2000,7 +2000,7 @@ const zh: typeof en = {
         includePrerelease: '包含预发布版本',
         channelFailed: '保存升级通道失败',
         uploadNodeSync: '已上传主控当前版本，可在节点管理中同步节点',
-        uploadHidden: '版本包已上传，开启“包含预发布版本”后可按版本用途使用',
+        uploadHidden: '版本包已上传，开启“包含预发布版本”后可在版本列表中查看',
         prereleaseChannel: '预发布',
         verification: { verified: '已通过', failed: '未通过', missing: '缺失', unknown: '未校验' },
         loading: '正在加载升级信息...',
@@ -2819,7 +2819,7 @@ const zh: typeof en = {
       messages: { empty: '暂无节点' },
       browser: {
         existing: '请在节点列表中打开已有节点，无需重复添加。',
-        repair: '请核对节点身份和版本，通过已有节点的修复操作处理。',
+        repair: '请核对节点身份和版本，在已有节点的菜单中选择“重新部署 Agent”。',
         residual: '请核对目标主机上的残留安装，确认归属和数据保留要求后再清理。',
         conflict: '请核对目标主机和所属主控，解决冲突后重新预检。',
         all: '全部节点',
@@ -2873,7 +2873,9 @@ const zh: typeof en = {
       actions: {
         edit: '编辑',
         delete: '删除',
-        repair: '修复',
+        redeploy: '重新部署 Agent',
+        confirmRedeploy:
+          '将在节点 {name} 上覆盖 Agent 程序、veydeckctl 和服务配置，并重启 Agent。当前连接将短暂中断，正在进行的操作可能失败。确认重新部署吗？',
         retire: '退役',
         uninstall: '卸载',
         confirmTitle: '节点运维确认',
@@ -2897,7 +2899,7 @@ const zh: typeof en = {
         method: {
           ssh_push: 'SSH 部署',
           ssh_upgrade: 'SSH 升级',
-          ssh_repair: 'SSH 修复',
+          ssh_repair: 'SSH 重新部署 Agent',
           inventory_create: '手动录入',
           inventory_update: '配置更新',
         },
@@ -2944,6 +2946,13 @@ const zh: typeof en = {
         failed: '删除节点失败',
       },
       deploy: {
+        redeployTitle: '重新部署 Agent · {name}',
+        redeploySuccess: '“{name}”的 Agent 重新部署成功',
+        redeployRunning: '重新部署中',
+        redeployComplete: '重新部署成功',
+        redeployFailed: '重新部署失败',
+        progressUnavailable: '暂时无法获取部署进度，正在重试。',
+        notFound: '找不到本次部署任务，请检查节点详情和操作日志。',
         operationTitle: '节点部署：{name}',
         operationBusy: '节点部署任务仍在后台执行，请等待完成。',
         target: '目标节点',
@@ -2978,7 +2987,7 @@ const zh: typeof en = {
           api: 'API',
         },
         messages: {
-          serviceMissingHint: '请在节点列表删除该节点后重新部署',
+          serviceMissingHint: '请在节点菜单中选择“重新部署 Agent”。',
         },
       },
       precheck: {

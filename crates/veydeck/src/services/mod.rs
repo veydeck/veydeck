@@ -5,6 +5,7 @@ pub mod image_acquisition;
 pub mod logging;
 pub mod node_check;
 pub mod node_deploy;
+pub(crate) mod node_deploy_files;
 pub mod node_enrollment;
 pub mod node_identity;
 pub mod node_inventory;

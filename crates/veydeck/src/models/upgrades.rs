@@ -15,6 +15,9 @@ pub struct UpgradeAsset {
     pub component: Option<String>,
     pub target_triple: Option<String>,
     pub sha256: Option<String>,
+    /// 与 Agent 来自同一已验签整包的部署工具摘要。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub veydeckctl_sha256: Option<String>,
     pub signature_name: Option<String>,
     pub signature_sha256: Option<String>,
     pub signature_status: Option<String>,

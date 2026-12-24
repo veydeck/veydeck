@@ -34,8 +34,7 @@ class HttpClient {
           if (
             config.url.includes('/nodes/deploy') ||
             config.url.includes('/nodes/precheck') ||
-            config.url.includes('/upgrade') ||
-            config.url.includes('/repair')
+            config.url.includes('/upgrade')
           ) {
             config.timeout = Math.max(config.timeout ?? 0, 300000)
           }

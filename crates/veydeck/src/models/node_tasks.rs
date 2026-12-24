@@ -76,14 +76,14 @@ pub async fn update_deploy_progress(
 ) -> sqlx::Result<()> {
     let (status, phase, finished_at, result_summary, error_code, error_summary) =
         if session.is_finished {
-            if session.error.is_some() {
+            if let Some(summary) = session.error.as_deref() {
                 (
                     "failed",
                     "failed",
                     Some(Utc::now().to_rfc3339()),
                     None,
                     Some("NODE_OPERATION_FAILED"),
-                    Some("节点部署失败"),
+                    Some(summary),
                 )
             } else {
                 (
@@ -149,10 +149,11 @@ fn sanitize_progress_logs(logs: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// 读取节点最近一次部署任务。
-pub async fn get_latest_deploy_task(
+/// 读取指定节点的部署或重新部署任务，其他类型不可通过进度接口读取。
+pub async fn get_deploy_task(
     pool: &DbPool,
     node_id: &str,
+    task_id: &str,
 ) -> sqlx::Result<Option<NodeTaskRecord>> {
     sqlx::query_as::<_, NodeTaskRecord>(
         r#"
@@ -161,12 +162,11 @@ pub async fn get_latest_deploy_task(
             progress_percent, progress_logs, cancellable, result_summary,
             error_code, error_summary, created_at, updated_at
         FROM node_tasks
-        WHERE node_id = ? AND task_type = 'deploy'
-        ORDER BY created_at DESC, task_id DESC
-        LIMIT 1
+        WHERE node_id = ? AND task_id = ? AND task_type IN ('deploy', 'reprovision')
         "#,
     )
     .bind(node_id)
+    .bind(task_id)
     .fetch_optional(pool)
     .await
 }
@@ -195,14 +195,21 @@ pub fn to_deploy_session(task: &NodeTaskRecord) -> DeploySession {
         progress_percent: task.progress_percent.unwrap_or(0).clamp(0, 100) as u32,
         logs,
         is_finished: matches!(task.status.as_str(), "succeeded" | "failed" | "canceled"),
-        error: task.error_summary.clone(),
+        error: match task.status.as_str() {
+            "failed" | "canceled" => Some(
+                task.error_summary
+                    .clone()
+                    .unwrap_or_else(|| "节点部署未完成".into()),
+            ),
+            _ => None,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        create_deploy_task, get_latest_deploy_task, list_interrupted_tasks, to_deploy_session,
+        create_deploy_task, get_deploy_task, list_interrupted_tasks, to_deploy_session,
         update_deploy_progress,
     };
     use crate::models::nodes::{NewNodeRecord, insert_node};
@@ -257,7 +264,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let running = get_latest_deploy_task(&pool, &node_id)
+        let running = get_deploy_task(&pool, &node_id, &task_id)
             .await
             .unwrap()
             .unwrap();
@@ -288,7 +295,7 @@ mod tests {
         .await
         .unwrap();
 
-        let stored = get_latest_deploy_task(&pool, &node_id)
+        let stored = get_deploy_task(&pool, &node_id, &task_id)
             .await
             .unwrap()
             .unwrap();
@@ -296,6 +303,52 @@ mod tests {
         assert_eq!(stored.phase, "completed");
         assert_eq!(stored.progress_percent, Some(100));
         assert_eq!(to_deploy_session(&stored).logs, vec!["completed"]);
+    }
+
+    /// 部署和重新部署均只返回指定节点的指定任务，失败摘要可供用户定位。
+    #[tokio::test]
+    async fn redeployment_progress_is_scoped_to_task_and_node() {
+        let pool = setup_test_db().await;
+        let node = insert_test_node(&pool).await;
+        let other = insert_test_node(&pool).await;
+        let id = Uuid::new_v4().to_string();
+        super::create_node_task(&pool, &id, &node, "reprovision")
+            .await
+            .unwrap();
+        assert!(get_deploy_task(&pool, &other, &id).await.unwrap().is_none());
+        assert!(
+            get_deploy_task(&pool, &node, "unknown")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        update_deploy_progress(
+            &pool,
+            &id,
+            &DeploySession {
+                progress_percent: 4,
+                logs: vec![],
+                is_finished: true,
+                error: Some("missing deployment package".into()),
+            },
+        )
+        .await
+        .unwrap();
+        create_deploy_task(&pool, "later", &node).await.unwrap();
+        let task = get_deploy_task(&pool, &node, &id).await.unwrap().unwrap();
+        let result = to_deploy_session(&task);
+        assert!(result.is_finished);
+        assert_eq!(result.error.as_deref(), Some("missing deployment package"));
+        assert_eq!(result.progress_percent, 4);
+        super::create_node_task(&pool, "check", &other, "check")
+            .await
+            .unwrap();
+        assert!(
+            get_deploy_task(&pool, &other, "check")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

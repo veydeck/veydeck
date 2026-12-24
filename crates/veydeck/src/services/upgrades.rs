@@ -1,6 +1,7 @@
 //! 在线升级服务：同步发布版本、创建计划并驱动目标状态。
 
 mod packages;
+pub(crate) use packages::deployment_binaries;
 mod preflight;
 use crate::models::node_provisioning::get_node_provisioning_by_node_id;
 use crate::models::node_runtime_client::NodeRuntimeClient;
@@ -380,33 +381,41 @@ async fn check_compatibility_locked(
     })
 }
 
-/// 从 GitHub 同步发布版本元数据。
-pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
+/// 目录同步和单个版本查询共用仓库设置、认证及请求时限。
+fn github_release_request(
+    client: &reqwest::Client,
+    suffix: &str,
+) -> ApiResult<reqwest::RequestBuilder> {
     let config = &crate::config::get().upgrade;
     let repository = config.release_repository.trim();
     if repository.is_empty() || !repository.contains('/') {
         return Err(ApiError::BadRequest(
-            "upgrade.releaseRepository must use owner/repo format".to_string(),
+            "upgrade.releaseRepository must use owner/repo format".into(),
         ));
     }
+    let mut request = client
+        .get(format!(
+            "https://api.github.com/repos/{repository}/releases{suffix}"
+        ))
+        .timeout(Duration::from_secs(30))
+        .header(reqwest::header::USER_AGENT, "veydeck-upgrade-manager");
+    if let Some(token) = config
+        .github_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        request = request.bearer_auth(token);
+    }
+    Ok(request)
+}
 
+/// 从 GitHub 同步发布版本元数据。
+pub async fn sync_github_releases(pool: &DbPool) -> ApiResult<ReleaseCatalog> {
     // 发布时间与 SemVer 优先级无关，同版节点包也可能在后续页。整批读完再入库。
     let client = reqwest::Client::new();
     let mut releases = Vec::new();
     for page in 1_u32.. {
-        let url =
-            format!("https://api.github.com/repos/{repository}/releases?per_page=100&page={page}");
-        let mut request = client
-            .get(url)
-            .timeout(Duration::from_secs(30))
-            .header(reqwest::header::USER_AGENT, "veydeck-upgrade-manager");
-        if let Some(token) = config
-            .github_token
-            .as_deref()
-            .filter(|value| !value.is_empty())
-        {
-            request = request.bearer_auth(token);
-        }
+        let request = github_release_request(&client, &format!("?per_page=100&page={page}"))?;
         let batch = request
             .send()
             .await
@@ -2224,11 +2233,11 @@ pub async fn ensure_artifact_cached(
 }
 
 /// 只接受与对应平台已验证组件摘要一致的缓存。
-async fn read_component(
+async fn verified_component_bytes(
     release: &UpgradeReleaseRecord,
     component: &str,
     platform: &str,
-) -> ApiResult<CachedUpgradeArtifact> {
+) -> ApiResult<(Vec<u8>, String, String)> {
     let version = &release.version;
     let names = component_artifact_names(component, platform)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
@@ -2265,6 +2274,19 @@ async fn read_component(
     if asset.signature_sha256.as_deref() != Some(&compute_sha256_hex(signature.as_bytes())) {
         return Err(ApiError::BadRequest("cached signature changed".into()));
     }
+    Ok((bytes, sha256, signature))
+}
+
+/// 升级计划使用已校验的压缩包及其中二进制文件的摘要。
+async fn read_component(
+    release: &UpgradeReleaseRecord,
+    component: &str,
+    platform: &str,
+) -> ApiResult<CachedUpgradeArtifact> {
+    let (bytes, sha256, signature) = verified_component_bytes(release, component, platform).await?;
+    let path = component_artifact_path(&release.version, component, platform);
+    let names = component_artifact_names(component, platform)
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let component_name = component.to_string();
     let binary_sha256 =
         tokio::task::spawn_blocking(move || artifact_binary_sha256(&bytes, &component_name))
@@ -2366,6 +2388,7 @@ fn collect_release_package_assets(version: &str, assets: Vec<GithubAsset>) -> Ve
                 component: None,
                 target_triple: is_package.then(|| platform.to_string()),
                 sha256: None,
+                veydeckctl_sha256: None,
                 signature_sha256: None,
                 signature_name: is_package.then(|| names.signature.clone()),
                 signature_status: is_package.then(|| "unknown".to_owned()),

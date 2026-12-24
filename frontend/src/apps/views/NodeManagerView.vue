@@ -65,6 +65,7 @@ const nodeDetailLoading = ref(false)
 const selectedNodeDetail = ref<NodeDetailResponse | null>(null)
 const precheckResult = ref<NodePrecheckResponse | null>(null)
 const pendingDeployPayload = ref<Record<string, unknown> | null>(null)
+const redeploying = ref(false)
 const deployLogs = ref<string[]>([])
 const deployError = ref('')
 const deployTarget = ref<NodeSummary | null>(null)
@@ -73,6 +74,7 @@ const deployLaunching = ref(false)
 const deployRunning = ref(false)
 const deployFinished = ref(false)
 let deployPollInterval: number | null = null
+let disposed = false
 let deployOperationId: string | null = null
 const hasDeploySession = computed(
   () => deployLaunching.value || deployRunning.value || deployFinished.value,
@@ -935,12 +937,12 @@ const getNodeActions = (node: NodeSummary) => {
       handler: () => startEdit(node),
     })
   }
-  // 3. 修复/部署 (Repair) - 在非退役、非部署中状态下可用
-  const canRepair = !['retired', 'deploying'].includes(status)
-  if (canRepair) {
+  // 已有部署会话时保留其进度和结果，避免被另一次操作覆盖。
+  if (!['retired', 'deploying'].includes(status)) {
     actions.push({
-      label: t('app.nodes.actions.repair'),
-      handler: () => executeNodeAction(node, 'repair'),
+      label: t('app.nodes.actions.redeploy'),
+      disabled: hasDeploySession.value || isChecking(node.id),
+      handler: () => confirmRedeploy(node),
     })
   }
 
@@ -986,38 +988,58 @@ const getNodeActions = (node: NodeSummary) => {
   return actions
 }
 
-const startPollingProgress = (nodeId: string) => {
-  stopPollingProgress()
+/** 释放当前窗口持有的操作守卫，后台执行时仍保留。 */
+function stopPollingProgress() {
+  if (deployPollInterval !== null) {
+    window.clearInterval(deployPollInterval)
+    deployPollInterval = null
+  }
+  if (deployOperationId) {
+    windowStore.finishGlobalOperation(deployOperationId)
+    deployOperationId = null
+  }
+}
+
+/** 只在当前任务收到终态后显示结果，查询暂时失败时保留现有日志。 */
+function startPollingProgress(nodeId: string, taskId: string) {
   let pending = false
+  let disconnected = false
   const timer = window.setInterval(async () => {
     if (pending) return
     pending = true
     try {
-      const res = await nodesApi.getDeployProgress(nodeId)
+      const res = await nodesApi.getDeployProgress(nodeId, taskId)
       if (deployPollInterval !== timer) return
-      if (res.success && res.data) {
-        deployLogs.value = res.data.logs ?? []
-        deployProgressPercent.value = res.data.progressPercent ?? 0
-        if (res.data.isFinished) {
-          stopPollingProgress()
-          deployRunning.value = false
-          deployFinished.value = true
-          if (deployOperationId) {
-            windowStore.finishGlobalOperation(deployOperationId)
-            deployOperationId = null
-          }
-          if (res.data.error) {
-            deployError.value = res.data.error
-          } else {
-            toastStore.success(
-              t('app.nodes.deploy.success', { name: deployTarget.value?.name || '' }),
-            )
-          }
-          void fetchNodes()
+      if (!res.success || !res.data) {
+        if (res.code === 404) {
+          showDeployFailure(t('app.nodes.deploy.notFound'))
+          return
         }
+        throw new Error()
       }
+      disconnected = false
+      deployLogs.value = res.data.logs
+      deployProgressPercent.value = res.data.progressPercent
+      if (!res.data.isFinished) return
+      if (res.data.error) {
+        showDeployFailure(res.data.error)
+        return
+      }
+      stopPollingProgress()
+      deployRunning.value = false
+      deployFinished.value = true
+      const name = deployTarget.value?.name || ''
+      toastStore.success(
+        redeploying.value
+          ? t('app.nodes.deploy.redeploySuccess', { name })
+          : t('app.nodes.deploy.success', { name }),
+      )
+      void fetchNodes()
     } catch {
-      // 暂时断连时保留进度，由下一次轮询继续获取。
+      if (deployPollInterval === timer && !disconnected) {
+        disconnected = true
+        toastStore.error(t('app.nodes.deploy.progressUnavailable'))
+      }
     } finally {
       pending = false
     }
@@ -1025,58 +1047,62 @@ const startPollingProgress = (nodeId: string) => {
   deployPollInterval = timer
 }
 
-const stopPollingProgress = () => {
-  if (deployPollInterval) {
-    clearInterval(deployPollInterval)
-    deployPollInterval = null
-  }
+/** 后台失败也要给出反馈，保留日志和错误供返回工作台排查。 */
+function showDeployFailure(message: string) {
+  stopPollingProgress()
+  deployRunning.value = false
+  deployFinished.value = true
+  deployError.value = message
+  toastStore.error(message)
+  void fetchNodes()
 }
 
-const startDeploy = async (payload: Record<string, unknown>) => {
+/** 首次部署与重新部署共享任务进度，只有首次部署会提交创建表单。 */
+async function startDeploy(request: { node: NodeSummary } | { payload: Record<string, unknown> }) {
+  if (hasDeploySession.value) return
+  const existing = 'node' in request ? request.node : undefined
+  redeploying.value = !!existing
   deployLaunching.value = true
-  deployRunning.value = false
-  deployFinished.value = false
   deployError.value = ''
   deployLogs.value = []
   deployProgressPercent.value = 0
-  activeView.value = 'deploy'
-  deployTarget.value = {
+  deployTarget.value = existing || {
     id: 'pending',
     name: createForm.name || createForm.addr || '-',
-    groupId: undefined,
     address: createForm.addr || '-',
     status: 'unknown',
     tags: [],
   }
+  activeView.value = 'deploy'
+  const failure = existing ? t('app.nodes.deploy.redeployFailed') : t('app.nodes.deploy.failed')
   try {
-    const res = await nodesApi.deployCreate(payload)
-    if (!res.success || !res.data?.node?.nodeId) {
-      deployError.value = res.message || t('app.nodes.deploy.failed')
-      deployLogs.value = [deployError.value]
-      deployFinished.value = true
-      return false
+    const res =
+      'node' in request
+        ? await nodesApi.redeploy(request.node.id)
+        : await nodesApi.deployCreate(request.payload)
+    if (disposed) return
+    const nodeId = existing?.id || res.data?.node?.nodeId
+    if (!res.success || !nodeId || !res.data?.taskId) {
+      showDeployFailure(res.success ? failure : res.message || failure)
+      return
     }
-    const nodeId = res.data.node.nodeId
-    deployTarget.value.id = nodeId
+    deployTarget.value = { ...deployTarget.value, id: nodeId }
     deployLogs.value = res.data.logs ?? []
-    deployOperationId = `node-deploy:${nodeId}`
+    deployOperationId = `node-deploy:${res.data.taskId}`
+    const name = deployTarget.value.name
     windowStore.registerGlobalOperation({
       operationId: deployOperationId,
       sourceAppId: 'node-manager',
-      title: deployTarget.value?.name
-        ? t('app.nodes.deploy.operationTitle', { name: deployTarget.value.name })
-        : t('app.nodes.deploy.drawerTitle'),
+      title: existing
+        ? t('app.nodes.deploy.redeployTitle', { name })
+        : t('app.nodes.deploy.operationTitle', { name }),
       cancellable: false,
       reason: t('app.nodes.deploy.operationBusy'),
     })
     deployRunning.value = true
-    startPollingProgress(nodeId)
-    return true
+    startPollingProgress(nodeId, res.data.taskId)
   } catch {
-    deployError.value = t('app.nodes.deploy.failed')
-    deployLogs.value = [deployError.value]
-    deployFinished.value = true
-    return false
+    if (!disposed) showDeployFailure(failure)
   } finally {
     deployLaunching.value = false
   }
@@ -1109,6 +1135,7 @@ const finishDeploy = () => {
   deployError.value = ''
   deployProgressPercent.value = 0
   deployTarget.value = null
+  redeploying.value = false
   deployFinished.value = false
   pendingDeployPayload.value = null
   precheckResult.value = null
@@ -1128,10 +1155,23 @@ const handleProvisionBack = () => {
 const confirmDeploy = async () => {
   if (!pendingDeployPayload.value || !precheckResult.value?.passed) return
   isEditActive.value = false
-  await startDeploy(pendingDeployPayload.value)
+  await startDeploy({ payload: pendingDeployPayload.value })
 }
 
-const executeNodeAction = async (node: NodeSummary, action: 'repair' | 'retire' | 'uninstall') => {
+/** 重新部署会短暂中断连接，必须明确告知覆盖范围。 */
+async function confirmRedeploy(node: NodeSummary) {
+  if (hasDeploySession.value || node.id === 'local') return
+  const confirmed = await showConfirmation(
+    t('app.nodes.actions.confirmRedeploy', { name: node.name }),
+    t('app.nodes.actions.redeploy'),
+    t('app.nodes.actions.redeploy'),
+    t('confirmation.cancel'),
+    'danger',
+  )
+  if (confirmed) await startDeploy({ node })
+}
+
+const executeNodeAction = async (node: NodeSummary, action: 'retire' | 'uninstall') => {
   const actionLabel = t(`app.nodes.actions.${action}`)
   const isUninstallingCurrentNode = action === 'uninstall' && currentNodeId.value === node.id
   if (isUninstallingCurrentNode) {
@@ -1149,19 +1189,13 @@ const executeNodeAction = async (node: NodeSummary, action: 'repair' | 'retire' 
     t('app.nodes.actions.confirmTitle'),
     actionLabel,
     t('confirmation.cancel'),
-    action === 'repair' ? 'primary' : 'danger',
+    'danger',
   )
   if (!confirmed) return
 
   try {
-    let res
-    if (action === 'repair') {
-      res = await nodesApi.repair(node.id)
-    } else if (action === 'retire') {
-      res = await nodesApi.retire(node.id)
-    } else {
-      res = await nodesApi.uninstall(node.id)
-    }
+    const res =
+      action === 'retire' ? await nodesApi.retire(node.id) : await nodesApi.uninstall(node.id)
     if (!res.success) {
       toastStore.error(res.message || t('app.nodes.actions.failed', { action: actionLabel }))
       return
@@ -1211,6 +1245,7 @@ watch(
 )
 
 onUnmounted(() => {
+  disposed = true
   refreshActive.value = false
   window.clearTimeout(feedbackTimer)
   editRequest++
@@ -1552,7 +1587,12 @@ onMounted(() => {
               </div>
               <div class="card-main">
                 <div v-if="node.id === deployTarget?.id && deployRunning" class="deployment">
-                  {{ t('app.nodes.status.deploying') }} · {{ deployProgressPercent }}%<progress
+                  {{
+                    redeploying
+                      ? t('app.nodes.deploy.redeployRunning')
+                      : t('app.nodes.status.deploying')
+                  }}
+                  · {{ deployProgressPercent }}%<progress
                     max="100"
                     :value="deployProgressPercent"
                   />
@@ -1898,6 +1938,7 @@ onMounted(() => {
       :form="createForm"
       :precheck-result="precheckResult"
       :precheck-submitting="precheckSubmitting"
+      :redeploying="redeploying"
       :deploy-launching="deployLaunching"
       :deploy-running="deployRunning"
       :deploy-finished="deployFinished"

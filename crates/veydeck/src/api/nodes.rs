@@ -41,6 +41,7 @@ use veydeck_contracts::api::ErrorCode;
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeDeployCreateResult {
+    pub task_id: String,
     pub logs: Vec<String>,
     pub node: Option<node_read_model::NodeSummaryView>,
 }
@@ -58,33 +59,37 @@ fn spawn_deploy_progress_persistence(
             is_finished: false,
             error: None,
         };
+        // SSH 传输快照仅含传输阶段的日志，保留此前的预检和选包记录。
+        let mut transfer_start = None;
         while let Some(event) = receiver.recv().await {
             match event {
+                DeployProgressEvent::Finished(error) => {
+                    snapshot.is_finished = true;
+                    snapshot.error = error;
+                    if snapshot.error.is_none() {
+                        snapshot.progress_percent = 100;
+                    }
+                }
                 DeployProgressEvent::Progress(progress) => snapshot.progress_percent = progress,
                 DeployProgressEvent::Snapshot {
                     logs,
                     progress_percent,
-                    is_finished,
-                    error,
                 } => {
-                    snapshot.logs = logs;
+                    snapshot
+                        .logs
+                        .truncate(*transfer_start.get_or_insert(snapshot.logs.len()));
+                    snapshot.logs.extend(logs);
                     if let Some(progress) = progress_percent {
                         snapshot.progress_percent = progress;
                     }
-                    snapshot.is_finished = is_finished;
-                    snapshot.error = error;
                 }
                 DeployProgressEvent::Append {
                     message,
                     progress_percent,
-                    is_finished,
-                    error,
                 } => {
                     let timestamp = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
                     snapshot.logs.push(format!("{timestamp} {message}"));
                     snapshot.progress_percent = progress_percent;
-                    snapshot.is_finished = is_finished;
-                    snapshot.error = error;
                 }
             }
             if let Err(error) = node_tasks::update_deploy_progress(&pool, &task_id, &snapshot).await
@@ -449,22 +454,19 @@ pub async fn deploy_create(
         .auth_mode
         .clone()
         .unwrap_or_else(|| "password".to_string());
-    let precheck_result = precheck_node(
-        &state.metadata_db,
-        NodePrecheckInput {
-            addr: addr.clone(),
-            port: payload.port.clone(),
-            user: user.clone(),
-            auth_mode: payload.auth_mode.clone(),
-            password: payload.pwd.clone(),
-            private_key: payload.private_key.clone(),
-            private_key_passphrase: payload.private_key_passphrase.clone(),
-            install_dir: payload.install_dir.clone(),
-            veydeck_url: payload.veydeck_url.clone(),
-            expected_node_id: None,
-        },
-    )
-    .await?;
+    let precheck_input = NodePrecheckInput {
+        addr: addr.clone(),
+        port: payload.port.clone(),
+        user: user.clone(),
+        auth_mode: payload.auth_mode.clone(),
+        password: payload.pwd.clone(),
+        private_key: payload.private_key.clone(),
+        private_key_passphrase: payload.private_key_passphrase.clone(),
+        install_dir: payload.install_dir.clone(),
+        veydeck_url: payload.veydeck_url.clone(),
+        expected_node_id: None,
+    };
+    let precheck_result = precheck_node(&state.metadata_db, precheck_input.clone()).await?;
     if !precheck_result.passed {
         return Err(ApiError::BadRequest(precheck_result.failure_message()));
     }
@@ -553,6 +555,7 @@ pub async fn deploy_create(
         allow_existing_agent: deploy_input.allow_existing_agent,
     };
     let (progress_sender, progress_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let response_task_id = task_id.clone();
     spawn_deploy_progress_persistence(
         state.metadata_db.clone(),
         task_id.clone(),
@@ -569,9 +572,17 @@ pub async fn deploy_create(
     tokio::spawn(async move {
         let registration_started_at = chrono::Utc::now();
         let result: ApiResult<()> = async {
-            let deploy_result = deploy_node_with(deploy_input, Some(progress_sender.clone()))
-                .await
-                .map_err(|error| error.error)?;
+            let prepared = crate::services::node_deploy_files::prepare_deployment(
+                &state_clone.metadata_db,
+                precheck_input,
+                precheck_result.target_triple,
+                &Some(progress_sender.clone()),
+            )
+            .await?;
+            let deploy_result =
+                deploy_node_with(deploy_input, prepared, Some(progress_sender.clone()))
+                    .await
+                    .map_err(|error| error.error)?;
             let post_deploy_result: ApiResult<()> = async {
                 transition_to_awaiting_registration(&state_clone.metadata_db, &node_id_clone)
                     .await?;
@@ -631,15 +642,9 @@ pub async fn deploy_create(
         }
         platform_log.finish(&state_clone.metadata_db);
 
-        match result {
+        match &result {
             Ok(()) => runtime_metrics::record_deploy_result(true),
             Err(error) => {
-                let _ = progress_sender.send(DeployProgressEvent::Append {
-                    message: error.message.to_string(),
-                    progress_percent: 98,
-                    is_finished: true,
-                    error: Some(error.message.to_string()),
-                });
                 runtime_metrics::record_deploy_result(false);
                 let _ = node_enrollment::revoke_failed_enrollment(
                     &state_clone.metadata_db,
@@ -657,14 +662,18 @@ pub async fn deploy_create(
                 .await;
             }
         }
+        let _ = progress_sender.send(DeployProgressEvent::Finished(
+            result.as_ref().err().map(|err| err.message.to_string()),
+        ));
     });
 
     let node = node_read_model::get_node_summary(&state.metadata_db, &node_id).await?;
     let response = NodeDeployCreateResult {
+        task_id: response_task_id,
         node,
         logs: vec!["Deployment started in background".to_string()],
     };
-    Ok(ApiResponse::success_with_raw("Node deployed and created", Some(response)).into_response())
+    Ok(ApiResponse::success_with_raw("Node deployment submitted", Some(response)).into_response())
 }
 
 pub async fn update(
@@ -860,6 +869,7 @@ pub async fn deploy(
     node_tasks::create_deploy_task(&state.metadata_db, &task_id, &node_id).await?;
 
     let (progress_sender, progress_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let response_task_id = task_id.clone();
     spawn_deploy_progress_persistence(
         state.metadata_db.clone(),
         task_id.clone(),
@@ -880,14 +890,9 @@ pub async fn deploy(
         )
         .await;
 
-        if let Err(error) = &result {
-            let _ = progress_sender.send(DeployProgressEvent::Append {
-                message: error.message.to_string(),
-                progress_percent: 98,
-                is_finished: true,
-                error: Some(error.message.to_string()),
-            });
-        }
+        let _ = progress_sender.send(DeployProgressEvent::Finished(
+            result.as_ref().err().map(|err| err.message.to_string()),
+        ));
 
         let mut platform_log =
             OperationEventBuilder::new(&claims_username, "node_deploy", client_ip)
@@ -908,14 +913,28 @@ pub async fn deploy(
         platform_log.finish(&state_clone.metadata_db);
     });
 
-    Ok(ApiResponse::success_with_raw("Node deploy submitted", Some(true)).into_response())
+    Ok(
+        ApiResponse::success_with_raw("Node deploy submitted", json!({"taskId": response_task_id}))
+            .into_response(),
+    )
 }
 
+/// 同一节点的历史部署和重新部署任务以任务 ID 隔离。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployProgressQuery {
+    task_id: String,
+}
+
+/// 限定节点归属和任务类型，避免后续操作覆盖当前进度。
 pub async fn deploy_progress(
     State(state): State<Arc<AppState>>,
     Path(node_id): Path<String>,
+    Query(query): Query<DeployProgressQuery>,
 ) -> ApiResult<Response> {
-    if let Some(task) = node_tasks::get_latest_deploy_task(&state.metadata_db, &node_id).await? {
+    if let Some(task) =
+        node_tasks::get_deploy_task(&state.metadata_db, &node_id, &query.task_id).await?
+    {
         let session = node_tasks::to_deploy_session(&task);
         Ok(ApiResponse::success_with_raw("Deploy progress fetched", Some(session)).into_response())
     } else {
@@ -970,6 +989,7 @@ pub async fn check(
     Ok(ApiResponse::success_with_raw("Node check completed", Some(result?)).into_response())
 }
 
+/// 预留任务后立即返回，由前端跟踪本次重新部署及其最终结果。
 pub async fn repair(
     State(state): State<Arc<AppState>>,
     ConnectInfo(conn): ConnectInfo<SocketAddr>,
@@ -989,12 +1009,12 @@ pub async fn repair(
     let task_id = new_uuid_v7();
     node_tasks::create_node_task(&state.metadata_db, &task_id, &node_id, "reprovision").await?;
     let (progress_sender, progress_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let response_task_id = task_id.clone();
     spawn_deploy_progress_persistence(
         state.metadata_db.clone(),
         task_id.clone(),
         progress_receiver,
     );
-    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
     let state_clone = Arc::clone(&state);
     let username = admin.username.clone();
     let user_id = admin.id;
@@ -1007,14 +1027,9 @@ pub async fn repair(
             Some(progress_sender.clone()),
         )
         .await;
-        if let Err(error) = &result {
-            let _ = progress_sender.send(DeployProgressEvent::Append {
-                message: error.message.to_string(),
-                progress_percent: 98,
-                is_finished: true,
-                error: Some(error.message.to_string()),
-            });
-        }
+        let _ = progress_sender.send(DeployProgressEvent::Finished(
+            result.as_ref().err().map(|err| err.message.to_string()),
+        ));
         let mut platform_log = OperationEventBuilder::new(&username, "node_repair", client_ip)
             .user_id(user_id)
             .module(LogModule::System)
@@ -1029,13 +1044,13 @@ pub async fn repair(
             Err(err) => platform_log = platform_log.metadata(json!({ "error": err })),
         }
         platform_log.finish(&state_clone.metadata_db);
-        let _ = result_sender.send(result);
     });
-    let result = result_receiver
-        .await
-        .map_err(|_| ApiError::internal("node reprovision task ended unexpectedly"))?;
-    result?;
-    Ok(ApiResponse::success_with_raw("Node repair submitted", Some(true)).into_response())
+
+    Ok(ApiResponse::success_with_raw(
+        "Agent redeployment submitted",
+        json!({"taskId": response_task_id}),
+    )
+    .into_response())
 }
 
 pub async fn retire(
