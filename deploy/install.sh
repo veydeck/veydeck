@@ -374,14 +374,39 @@ port_in_use() {
   return 1
 }
 
+RELEASE_PUBLIC_KEY="__RELEASE_PUBLIC_KEY__"
+UNSIGNED_DEVELOPMENT=false
+
+MINISIGN_SHA256="__MINISIGN_SHA256__"
+
+# 只执行已在私有目录中核对过摘要的工具，验签前不加载包中的其他脚本。
+verify_install_manifest() {
+  local bundle="$1" stage="$2"
+  local tool="$stage/tools/minisign"
+  [[ -f "$bundle/tools/minisign" && ! -L "$bundle/tools/minisign" ]] ||
+    fail "missing bundled tools/minisign. Extract the complete installation package again."
+  mkdir "$stage/tools"
+  install -m 0700 -- "$bundle/tools/minisign" "$tool"
+  [[ "$(sha256sum "$tool")" == "$MINISIGN_SHA256  $tool" ]] ||
+    fail "bundled minisign checksum mismatch. Obtain a trusted installation package."
+  if [[ "$UNSIGNED_DEVELOPMENT" == true ]]; then
+    warn "Unsigned fast-release development build. Only use a trusted local build."
+    return
+  fi
+  [[ -s "$bundle/install.sha256.sig" ]] || fail "missing installation manifest signature: install.sha256.sig"
+  printf '%s' "$RELEASE_PUBLIC_KEY" | base64 -d >"$stage/key.pub"
+  "$tool" -Vq -p "$stage/key.pub" -m "$stage/install.sha256" -x "$bundle/install.sha256.sig" ||
+    fail "installation manifest signature verification failed"
+}
+
+# 发布检查可在普通用户下单独调用验签函数，不执行提权和安装。
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 # 一次提权覆盖整个维护窗口，避免回滚过程中 sudo 缓存过期。
 if ((EUID != 0)); then
   require_cmd sudo
   exec sudo -- bash "$SCRIPT_DIR/install.sh" "$@"
 fi
-RELEASE_PUBLIC_KEY="__RELEASE_PUBLIC_KEY__"
-UNSIGNED_DEVELOPMENT=false
-
 VEYDECK_HOST="::"
 VEYDECK_HOST_FROM_ARG="false"
 VEYDECK_PORT="7310"
@@ -559,15 +584,7 @@ for item in install-guard.sh templates/{veydeck.service,veydeck-agent.service,ve
   [[ -s "$SCRIPT_DIR/$item" && -f "$SCRIPT_DIR/$item" ]] || fail "missing installation file for $platform: $item"
   cp -- "$SCRIPT_DIR/$item" "$stage/$item"
 done
-# 正式构建强制验证安装清单，只有打包时明确标记的无签名开发包可跳过验签。
-if [[ "$UNSIGNED_DEVELOPMENT" == true ]]; then
-  warn "Unsigned fast-release development build. Only use a trusted local build."
-else
-  require_cmd minisign
-  printf '%s' "$RELEASE_PUBLIC_KEY" | base64 -d >"$stage/key.pub"
-  minisign -Vq -p "$stage/key.pub" -m "$stage/install.sha256" -x "$SCRIPT_DIR/install.sha256.sig" ||
-    fail "installation manifest signature verification failed"
-fi
+verify_install_manifest "$SCRIPT_DIR" "$stage"
 (
   cd "$stage"
   sha256sum --check --strict --quiet install.sha256 || fail "installation files do not match the signed manifest"

@@ -29,6 +29,8 @@ cd "$work/veydeck-$version"
 minisign -Vq -p "$work/key.pub" -m install.sha256 -x install.sha256.sig
 sha256sum --check --strict --quiet install.sha256
 grep -qx 'UNSIGNED_DEVELOPMENT=false' install.sh
+grep -Fxq "MINISIGN_SHA256=\"$(sha256sum tools/minisign | cut -d' ' -f1)\"" install.sh
+grep -Fxq "$(sha256sum tools/minisign)" install.sha256
 minisign -Vq -p "$work/key.pub" -m release.json -x release.json.sig
 channel=stable
 if [[ "$version" == *-* ]]; then channel=prerelease; fi
@@ -42,7 +44,7 @@ for component in veydeck veydeck-agent; do
   verify_archive "$archive"
   tar -xzf "$archive" "$component"
 done
-for binary in veydeck veydeck-agent veydeckctl; do
+for binary in veydeck veydeck-agent veydeckctl tools/minisign; do
   [[ -x "$binary" ]]
   headers="$(readelf -Whld "$binary")"
   grep -Eq "Machine: +$machine$" <<<"$headers"
@@ -51,3 +53,8 @@ for binary in veydeck veydeck-agent veydeckctl; do
     exit 1
   fi
 done
+
+# 汇总发布时会跨架构检查文件，只有原生构建机才执行随包工具。
+if [[ "$arch" == "$(uname -m)" ]]; then
+  "$root/scripts/test-install-minisign.sh" "$PWD"
+fi

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux 安装包内置对应架构的静态 minisign，首次安装和覆盖安装均可离线验签，无需在目标机器上另装 minisign。
+
 ## [0.1.0-alpha.7] - 2026-12-24
 
 ### Added

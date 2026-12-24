@@ -49,6 +49,29 @@ cp "$ROOT_DIR/deploy/"{install,install-guard}.sh "$bundle/"
 public_key="$(sed -n 's/^pub const VEYDECK_RELEASE_PUBLIC_KEY: .* = "\(.*\)";/\1/p' "$ROOT_DIR/crates/veydeck-upgrade/src/signing_key.rs")"
 [[ -n "$public_key" ]] || fail "missing release verification key"
 sed -i "s|__RELEASE_PUBLIC_KEY__|$public_key|" "$bundle/install.sh"
+# 上游 0.12 Linux 包已用该版本 README 中的发布公钥验签。离线构建可指定同一原包。
+minisign_version=0.12
+archive_sha256=9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+arch="$(uname -m)"
+case "$arch" in
+  x86_64) minisign_sha256=2c74dffcc1c9a5ee55957c60971998ace2b89f22585631594ec2152c588af8db ;;
+  aarch64) minisign_sha256=cec9f88be8c975af76854a53b4d49c3d257feae38d916edb0d16fb55aacd3000 ;;
+  *) fail "unsupported minisign architecture: $arch" ;;
+esac
+archive="$STAGING_DIR/minisign-linux.tar.gz"
+if [[ -n "${VEYDECK_MINISIGN_ARCHIVE:-}" ]]; then
+  cp -- "$VEYDECK_MINISIGN_ARCHIVE" "$archive"
+else
+  curl -fsSL --retry 3 --proto '=https' --max-time 120 \
+    "https://github.com/jedisct1/minisign/releases/download/$minisign_version/minisign-$minisign_version-linux.tar.gz" -o "$archive"
+fi
+[[ "$(sha256sum "$archive")" == "$archive_sha256  $archive" ]] || fail "minisign archive checksum mismatch"
+mkdir "$bundle/tools"
+tar --warning=no-unknown-keyword -xzOf "$archive" "minisign-linux/$arch/minisign" >"$bundle/tools/minisign"
+[[ "$(sha256sum "$bundle/tools/minisign")" == "$minisign_sha256  $bundle/tools/minisign" ]] || fail "minisign binary checksum mismatch"
+chmod 0755 "$bundle/tools/minisign"
+sed -i "s|__MINISIGN_SHA256__|$minisign_sha256|" "$bundle/install.sh"
+
 if [[ "$BUILD_PROFILE" == fast-release && -z "${VEYDECK_SIGNING_PRIVATE_KEY:-}" ]]; then
   sed -i 's/^UNSIGNED_DEVELOPMENT=false$/UNSIGNED_DEVELOPMENT=true/' "$bundle/install.sh"
 fi
@@ -154,7 +177,7 @@ sign_file "$STAGING_DIR/$BUNDLE_DIR_NAME/release.json"
 # 安装前一次验签覆盖脚本依赖、模板、工具和两个组件，防止混用不同构建。
 (
   cd "$bundle"
-  sha256sum install-guard.sh templates/{veydeck.service,veydeck-agent.service,veydeck.toml} \
+  sha256sum tools/minisign install-guard.sh templates/{veydeck.service,veydeck-agent.service,veydeck.toml} \
     veydeckctl release.json veydeck{,-agent}-"$TARGET_TRIPLE".tar.gz{,.sha256} >install.sha256
 )
 sign_file "$bundle/install.sha256"
