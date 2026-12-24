@@ -73,7 +73,7 @@ jobs:
           version: 12.29.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -111,7 +111,7 @@ jobs:
           export VEYDECK_DEV_HOME="$(mktemp -d)"
           cargo test -p veydeck --bin veydeck signed_native_release_round_trip -- --ignored
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.arch }}
           path: target/veydeck-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz*
@@ -130,7 +130,7 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: dist
