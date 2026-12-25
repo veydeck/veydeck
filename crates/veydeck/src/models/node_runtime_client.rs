@@ -660,8 +660,30 @@ fn is_long_running_request(path: &str) -> bool {
                 || value.ends_with("/agent/docker/images/prune")
                 || value.ends_with("/agent/docker/containers/prune")
                 || value.ends_with("/agent/docker/networks/prune")
+                // 手动停止会等待套件从 Agent 领取文件并完成落盘。
+                || is_suite_pcap_action(value, "stop")
         })
         || is_suite_progress_stream(path)
+}
+
+/// 限定为套件入口下单个实例的抓包操作，避免普通控制请求占用文件通道。
+fn is_suite_pcap_action(path: &str, action: &str) -> bool {
+    let Some((_, suite)) = path.split_once("/agent/docker/suite/") else {
+        return false;
+    };
+    let Some((project, proxy)) = suite.split_once("/https/proxy/") else {
+        return false;
+    };
+    let Some((entry, instance)) = proxy.split_once("/api/instances/") else {
+        return false;
+    };
+    let Some((id, operation)) = instance.split_once("/pcap/") else {
+        return false;
+    };
+    operation == action
+        && [project, entry, id]
+            .iter()
+            .all(|part| !part.is_empty() && !part.contains('/'))
 }
 
 /// 文件上传分块和下载内容都包含客户端传输时间，统一使用文件流超时。
@@ -673,6 +695,7 @@ fn is_file_content_stream(path: &str) -> bool {
             || (value.contains("/agent/docker/suite/")
                 && value.contains("/proxy/")
                 && value.ends_with("/api/pcaps"))
+            || is_suite_pcap_action(value, "download")
     })
 }
 
@@ -1032,6 +1055,108 @@ mod tests {
         assert!(!is_file_content_stream(
             "/api/v1/agent/docker/suite/veydeck-packet/https/proxy/main/api/pcaps/capture-1"
         ));
+    }
+
+    /// 只有下载走文件通道，停止仅延长落盘等待时间。
+    #[test]
+    fn suite_capture_transfer_policy() {
+        let base = "/api/v1/agent/docker/suite/demo/https/proxy/main/api/instances";
+        assert!(is_file_content_stream(&format!(
+            "{base}/i1/pcap/download?x=1"
+        )));
+        assert!(is_long_running_request(&format!("{base}/i1/pcap/stop")));
+        assert!(!is_long_running_request(&format!("{base}/i1/pcap/start")));
+        for suffix in [
+            "i1/pcap/start",
+            "i1/pcap/stop",
+            "i1/pcap",
+            "/pcap/download",
+            "i1/sub/pcap/download",
+        ] {
+            assert!(!is_file_content_stream(&format!("{base}/{suffix}")));
+        }
+    }
+
+    /// 让响应中途停顿超过普通请求时限，验证代理仍能逐块交付完整文件。
+    #[tokio::test]
+    async fn slow_pcap_download_outlives_default_request_timeout() {
+        check_pcap_stream(2).await;
+    }
+
+    /// 通过真实 HTTP 连接检查满额附件的转发和内存占用。
+    #[tokio::test]
+    #[ignore = "在本机回环接口传输 512 MiB"]
+    async fn proxy_streams_512_mib_capture() {
+        check_pcap_stream(4096).await;
+    }
+
+    /// 固定大小的分块在第二块前停顿，接收端逐块校验，不缓存完整响应。
+    async fn check_pcap_stream(count: usize) {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            routing::post,
+        };
+        use futures_util::StreamExt;
+        use std::{io, time::Duration};
+        let path =
+            "/api/v1/agent/docker/suite/demo/https/proxy/main/api/instances/i1/pcap/download";
+        const CHUNK: usize = 128 * 1024;
+        let length = count * CHUNK;
+        let app = Router::new().route(
+            path,
+            post(move || async move {
+                let chunks = futures_util::stream::iter(0..count).then(|index| async move {
+                    if index == 1 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    Ok::<_, io::Error>(Bytes::from_static(&[42; CHUNK]))
+                });
+                (
+                    [("content-length", length.to_string())],
+                    Body::from_stream(chunks),
+                )
+            }),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = axum_server::Handle::new();
+        let serving = tokio::spawn(
+            axum_server::Server::from_tcp(listener)
+                .handle(handle.clone())
+                .serve(app.into_make_service()),
+        );
+        let client = NodeRuntimeClient {
+            group: None,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(50))
+                .build()
+                .unwrap(),
+            base_url: format!("http://{address}"),
+            ws_base_url: format!("ws://{address}"),
+            command_credential: None,
+        };
+        let response = client
+            .forward_streaming(
+                reqwest::Method::POST,
+                path,
+                axum::http::HeaderMap::new(),
+                Body::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-length"], length.to_string());
+        let mut stream = response.into_body().into_data_stream();
+        let mut received = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.iter().all(|byte| *byte == 42));
+            received += chunk.len();
+        }
+        assert_eq!(received, length);
+        handle.shutdown();
+        serving.await.unwrap().unwrap();
     }
 
     /// 上传分块沿用文件流策略，详情、完成与取消仍使用普通请求策略。

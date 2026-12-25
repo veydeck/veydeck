@@ -1,16 +1,32 @@
 //! 套件工作负载流量取证服务：基于 Linux AF_PACKET 原始套接字捕获端口流量并生成 PCAP。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-const PCAP_MAX_DURATION_SECS: u64 = 300;
+pub const PCAP_DEFAULT_DURATION_SECS: u64 = 300;
+const PCAP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const PCAP_QUEUE_FRAMES: usize = 1000;
+pub const PCAP_BUFFER_BYTES: usize = 128 * 1024;
+
+/// 开放与套件一致的七档时长，最长半小时。
+pub fn valid_pcap_duration(seconds: u64) -> bool {
+    matches!(seconds, 30 | 60 | 180 | 300 | 600 | 900 | 1800)
+}
+
+/// 待领取的匿名文件只保留句柄，领取、超时或清理后由系统释放。
+#[derive(Debug)]
+pub struct PcapOutput {
+    pub file: File,
+    pub len: u64,
+    pub size_limited: bool,
+}
+
 const PCAP_COMPLETED_RETENTION_SECS: u64 = 300;
 
 #[cfg(target_os = "linux")]
@@ -31,7 +47,7 @@ struct PcapSlot {
     workload_id: Option<String>,
     pcap_writer_tx: mpsc::Sender<RawPacketFrame>,
     cancel_tx: Option<oneshot::Sender<()>>,
-    done_rx: oneshot::Receiver<anyhow::Result<Vec<u8>>>,
+    done_rx: oneshot::Receiver<anyhow::Result<PcapOutput>>,
     watchdog_cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -57,6 +73,7 @@ struct PortKey {
 }
 
 /// Agent 内部共享的原生抓包分发中心。
+#[derive(Clone)]
 pub struct PcapMuxHub {
     active_slots: Arc<Mutex<HashMap<String, PcapSlot>>>,
     port_index: Arc<Mutex<HashMap<PortKey, String>>>,
@@ -90,6 +107,7 @@ impl PcapMuxHub {
             }],
             None,
             None,
+            PCAP_DEFAULT_DURATION_SECS,
         )
         .await
     }
@@ -101,7 +119,12 @@ impl PcapMuxHub {
         endpoints: Vec<CaptureEndpoint>,
         suite_instance_id: Option<String>,
         workload_id: Option<String>,
+        duration_seconds: u64,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            valid_pcap_duration(duration_seconds),
+            "invalid capture duration"
+        );
         if endpoints.is_empty() {
             anyhow::bail!("at least one capture endpoint is required");
         }
@@ -127,40 +150,11 @@ impl PcapMuxHub {
             );
         }
 
-        let (pcap_tx, pcap_rx) = mpsc::channel::<RawPacketFrame>(1000);
+        let (pcap_tx, pcap_rx) = mpsc::channel::<RawPacketFrame>(PCAP_QUEUE_FRAMES);
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
-        let file_path = capture_file_path(&capture_id);
-
-        tokio::spawn(async move {
-            let result = run_pcap_writer(file_path, pcap_rx, cancel_rx).await;
-            let _ = done_tx.send(result);
-        });
-
-        let (watchdog_cancel_tx, watchdog_cancel_rx) = oneshot::channel::<()>();
-        let capture_id_for_watchdog = capture_id.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(PCAP_MAX_DURATION_SECS)) => {
-                    tracing::warn!(
-                        capture_id = %capture_id_for_watchdog,
-                        "Pcap capture reached timeout limit"
-                    );
-                    if let Err(err) = PcapMuxHub::global()
-                        .timeout_capture(&capture_id_for_watchdog)
-                        .await
-                    {
-                        tracing::warn!(
-                            capture_id = %capture_id_for_watchdog,
-                            error = %err,
-                            "Failed to finish timed out pcap capture"
-                        );
-                    }
-                }
-                _ = watchdog_cancel_rx => {}
-            }
-        });
-
+        let (done_tx, done_rx) = oneshot::channel::<anyhow::Result<PcapOutput>>();
+        let (watchdog_cancel_tx, watchdog_cancel_rx) = oneshot::channel();
+        let writer = pcap_tx.clone();
         self.active_slots.lock().await.insert(
             capture_id.clone(),
             PcapSlot {
@@ -176,6 +170,22 @@ impl PcapMuxHub {
             port_index.insert(*key, capture_id.clone());
         }
         drop(port_index);
+
+        tokio::spawn(async move {
+            let result = run_pcap_writer(pcap_rx, cancel_rx, PCAP_MAX_BYTES).await;
+            let _ = done_tx.send(result);
+        });
+        let watched_id = capture_id.clone();
+        let hub = self.clone();
+        tokio::spawn(async move {
+            // 写入器达到大小上限时立即释放端点，保留领取窗口。
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(duration_seconds)) => {}
+                _ = writer.closed() => {}
+                _ = watchdog_cancel_rx => return,
+            }
+            hub.complete_capture(&watched_id).await;
+        });
 
         if let Err(err) = self.ensure_global_listener().await {
             if let Some(slot) = self.active_slots.lock().await.remove(&capture_id) {
@@ -195,15 +205,12 @@ impl PcapMuxHub {
         Ok(())
     }
 
-    /// 停止指定抓包任务并返回完整 PCAP 字节。
-    pub async fn stop_capture(&self, capture_id: &str) -> anyhow::Result<Vec<u8>> {
+    /// 停止指定抓包任务并返回可流式读取的 PCAP 文件。
+    pub async fn stop_capture(&self, capture_id: &str) -> anyhow::Result<PcapOutput> {
         let Some(mut slot) = self.active_slots.lock().await.remove(capture_id) else {
             anyhow::bail!("pcap capture not found: {capture_id}");
         };
-        self.port_index
-            .lock()
-            .await
-            .retain(|_, current_capture_id| current_capture_id != capture_id);
+        self.release_capture_ports(capture_id).await;
         if let Some(cancel_tx) = slot.cancel_tx.take() {
             let _ = cancel_tx.send(());
         }
@@ -211,26 +218,42 @@ impl PcapMuxHub {
             let _ = watchdog_cancel_tx.send(());
         }
 
-        let result = slot
-            .done_rx
+        slot.done_rx
             .await
-            .context("pcap writer stopped before returning capture data")?;
+            .context("pcap writer stopped before returning capture data")?
+    }
 
-        if self.active_slots.lock().await.is_empty()
+    /// 已完成但尚未领取的文件不应让监听器继续运行。
+    async fn release_capture_ports(&self, capture_id: &str) {
+        let mut index = self.port_index.lock().await;
+        index.retain(|_, current| current != capture_id);
+        if index.is_empty()
             && let Some(handle) = self.global_listener_handle.lock().await.take()
         {
             handle.abort();
             tracing::debug!("Pcap raw socket listener stopped because no captures remain");
         }
-
-        result
     }
 
-    /// 到达最长抓包时限后停止写入，但保留结果，等待套件通过 finish 接口领取。
-    async fn timeout_capture(&self, capture_id: &str) -> anyhow::Result<()> {
+    /// 仅报告调用者自己的会话是否结束，不暴露其他工作负载的状态。
+    pub async fn capture_completed_owned(
+        &self,
+        capture_id: &str,
+        suite_instance_id: &str,
+        workload_id: &str,
+    ) -> Option<bool> {
+        let slots = self.active_slots.lock().await;
+        let slot = slots.get(capture_id)?;
+        (slot.suite_instance_id.as_deref() == Some(suite_instance_id)
+            && slot.workload_id.as_deref() == Some(workload_id))
+        .then_some(slot.cancel_tx.is_none())
+    }
+
+    /// 到达时间或大小上限后停止写入，保留独立的五分钟领取窗口。
+    async fn complete_capture(&self, capture_id: &str) {
         let mut slots = self.active_slots.lock().await;
         let Some(slot) = slots.get_mut(capture_id) else {
-            return Ok(());
+            return;
         };
         if let Some(cancel_tx) = slot.cancel_tx.take() {
             let _ = cancel_tx.send(());
@@ -238,27 +261,16 @@ impl PcapMuxHub {
         slot.watchdog_cancel_tx = None;
         drop(slots);
 
-        self.port_index
-            .lock()
-            .await
-            .retain(|_, current_capture_id| current_capture_id != capture_id);
-        if self.port_index.lock().await.is_empty()
-            && let Some(handle) = self.global_listener_handle.lock().await.take()
-        {
-            handle.abort();
-            tracing::debug!("Pcap raw socket listener stopped because no captures remain");
-        }
+        self.release_capture_ports(capture_id).await;
         let capture_id = capture_id.to_string();
+        let hub = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(
                 PCAP_COMPLETED_RETENTION_SECS,
             ))
             .await;
-            PcapMuxHub::global()
-                .discard_completed_capture(&capture_id)
-                .await;
+            hub.discard_completed_capture(&capture_id).await;
         });
-        Ok(())
     }
 
     async fn discard_completed_capture(&self, capture_id: &str) {
@@ -270,7 +282,7 @@ impl PcapMuxHub {
         drop(slots);
         if let Some(slot) = slot {
             let _ = slot.done_rx.await;
-            tracing::warn!(capture_id, "Discarded unclaimed timed out pcap capture");
+            tracing::warn!(capture_id, "Discarded unclaimed completed pcap capture");
         }
     }
 
@@ -280,7 +292,7 @@ impl PcapMuxHub {
         capture_id: &str,
         suite_instance_id: &str,
         workload_id: &str,
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> anyhow::Result<PcapOutput> {
         {
             let slots = self.active_slots.lock().await;
             let Some(slot) = slots.get(capture_id) else {
@@ -389,43 +401,49 @@ impl PcapMuxHub {
     }
 }
 
+/// 先检查整条记录能否写入，避免在 PCAP 记录中途截断。
 async fn run_pcap_writer(
-    file_path: PathBuf,
     mut pcap_rx: mpsc::Receiver<RawPacketFrame>,
     mut cancel_rx: oneshot::Receiver<()>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut file = File::create(&file_path)
-        .await
-        .with_context(|| format!("failed to create pcap file {}", file_path.display()))?;
-    file.write_all(&pcap_global_header()).await?;
-    file.flush().await?;
-
-    loop {
+    max_bytes: u64,
+) -> anyhow::Result<PcapOutput> {
+    let raw = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+    let mut file = tokio::io::BufWriter::with_capacity(PCAP_BUFFER_BYTES, File::from_std(raw));
+    let header = pcap_global_header();
+    let mut written = header.len() as u64;
+    file.write_all(&header).await?;
+    let size_limited = loop {
         tokio::select! {
-            _ = &mut cancel_rx => {
-                break;
-            }
-            frame_opt = pcap_rx.recv() => {
-                let Some(frame) = frame_opt else {
-                    break;
-                };
+            biased;
+            _ = &mut cancel_rx => break false,
+            frame = pcap_rx.recv() => {
+                let Some(frame) = frame else { break false };
+                let record_bytes = 16 + frame.payload.len() as u64;
+                if written + record_bytes > max_bytes {
+                    break true;
+                }
                 let len = frame.payload.len() as u32;
                 file.write_all(&frame.timestamp_sec.to_ne_bytes()).await?;
                 file.write_all(&frame.timestamp_usec.to_ne_bytes()).await?;
                 file.write_all(&len.to_ne_bytes()).await?;
                 file.write_all(&len.to_ne_bytes()).await?;
                 file.write_all(&frame.payload).await?;
+                written += record_bytes;
+                if written == max_bytes {
+                    break true;
+                }
             }
         }
-    }
-
+    };
+    drop(pcap_rx);
     file.flush().await?;
-    drop(file);
-    let bytes = tokio::fs::read(&file_path)
-        .await
-        .with_context(|| format!("failed to read pcap file {}", file_path.display()))?;
-    let _ = tokio::fs::remove_file(&file_path).await;
-    Ok(bytes)
+    let mut file = file.into_inner();
+    file.rewind().await?;
+    Ok(PcapOutput {
+        file,
+        len: written,
+        size_limited,
+    })
 }
 
 fn pcap_global_header() -> [u8; 24] {
@@ -438,10 +456,6 @@ fn pcap_global_header() -> [u8; 24] {
     header[16..20].copy_from_slice(&65535u32.to_ne_bytes());
     header[20..24].copy_from_slice(&101u32.to_ne_bytes());
     header
-}
-
-fn capture_file_path(capture_id: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{capture_id}.pcap"))
 }
 
 fn parse_ip_and_ports(packet: &[u8]) -> Option<(CaptureTransport, u16, u16, usize)> {
@@ -760,6 +774,77 @@ mod tests {
     };
     use tokio::sync::{mpsc, oneshot};
 
+    /// 创建没有流量的已完成会话，不依赖系统抓包权限。
+    async fn empty_capture() -> super::PcapOutput {
+        let (_, rx) = mpsc::channel(1);
+        let (_, cancel) = oneshot::channel();
+        super::run_pcap_writer(rx, cancel, super::PCAP_MAX_BYTES)
+            .await
+            .unwrap()
+    }
+
+    /// 验证文件头、记录头、完整帧的边界及提前关闭接收队列。
+    #[tokio::test]
+    async fn writer_limits_complete_records() {
+        use tokio::io::AsyncReadExt;
+        for (limit, expected, limited) in [
+            (43, 24, true),
+            (44, 44, true),
+            (63, 44, true),
+            (64, 64, true),
+            (65, 64, false),
+        ] {
+            let (tx, rx) = mpsc::channel(2);
+            let (_cancel, cancel) = oneshot::channel();
+            for _ in 0..2 {
+                tx.send(RawPacketFrame {
+                    timestamp_sec: 1,
+                    timestamp_usec: 0,
+                    payload: vec![42; 4],
+                })
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let mut out = super::run_pcap_writer(rx, cancel, limit).await.unwrap();
+            let mut bytes = Vec::new();
+            out.file.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes.len() as u64, out.len);
+            assert_eq!(out.len, expected);
+            assert_eq!(out.size_limited, limited);
+            assert_eq!(&bytes[..24], &super::pcap_global_header());
+        }
+    }
+
+    /// 用固定长度的合成记录写满真实上限，仅在显式执行大文件测试时占用磁盘。
+    #[tokio::test]
+    #[ignore = "需要 512 MiB 临时磁盘空间"]
+    async fn writer_stops_at_512_mib() {
+        let (tx, rx) = mpsc::channel(super::PCAP_QUEUE_FRAMES);
+        let (_cancel, cancel) = oneshot::channel();
+        let writer = tokio::spawn(super::run_pcap_writer(rx, cancel, super::PCAP_MAX_BYTES));
+        // 最后一条记录为全局文件头让出 24 字节，恰好写满 512 MiB。
+        for index in 0..8192 {
+            let len = if index == 8191 {
+                65536 - 16 - 24
+            } else {
+                65536 - 16
+            };
+            tx.send(RawPacketFrame {
+                timestamp_sec: 1,
+                timestamp_usec: 0,
+                payload: vec![42; len],
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let output = writer.await.unwrap().unwrap();
+        assert!(output.size_limited);
+        assert_eq!(output.len, 536_870_912);
+        assert_eq!(output.file.metadata().await.unwrap().len(), output.len);
+    }
+
     async fn insert_completed_capture(
         hub: &PcapMuxHub,
         capture_id: &str,
@@ -768,7 +853,7 @@ mod tests {
     ) {
         let (writer_tx, _writer_rx) = mpsc::channel::<RawPacketFrame>(1);
         let (done_tx, done_rx) = oneshot::channel();
-        done_tx.send(Ok(vec![1, 2, 3])).unwrap();
+        done_tx.send(Ok(empty_capture().await)).unwrap();
         hub.active_slots.lock().await.insert(
             capture_id.to_string(),
             PcapSlot {
@@ -834,6 +919,45 @@ mod tests {
         assert_eq!(parse_ip_and_ports(&ethernet_ipv4(1, 0, 0)), None);
     }
 
+    /// 使用虚拟时钟验证三十分钟时限与五分钟领取期分别计时，不打开真实抓包设备。
+    #[tokio::test(start_paused = true)]
+    async fn capture_watchdog_uses_selected_duration_and_separate_retention() {
+        use tokio::time::{Duration, advance};
+        let hub = PcapMuxHub::new();
+        *hub.global_listener_handle.lock().await = Some(tokio::spawn(std::future::pending::<()>()));
+        hub.start_capture_for_workload(
+            "test".into(),
+            vec![super::CaptureEndpoint {
+                endpoint_id: "main".into(),
+                host_port: 8080,
+                transport: CaptureTransport::Tcp,
+            }],
+            Some("suite".into()),
+            Some("workload".into()),
+            1800,
+        )
+        .await
+        .unwrap();
+        tokio::task::yield_now().await;
+        for (elapsed, expected) in [
+            (300, Some(false)),
+            (1499, Some(false)),
+            (1, Some(true)),
+            (299, Some(true)),
+            (1, None),
+        ] {
+            advance(Duration::from_secs(elapsed)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                hub.capture_completed_owned("test", "suite", "workload")
+                    .await,
+                expected
+            );
+        }
+        assert!(hub.port_index.lock().await.is_empty());
+        assert!(hub.global_listener_handle.lock().await.is_none());
+    }
+
     #[tokio::test]
     async fn timed_out_capture_remains_available_to_finish() {
         let hub = PcapMuxHub::new();
@@ -841,7 +965,7 @@ mod tests {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         let (watchdog_cancel_tx, _watchdog_cancel_rx) = oneshot::channel();
-        done_tx.send(Ok(vec![1, 2, 3])).unwrap();
+        done_tx.send(Ok(empty_capture().await)).unwrap();
 
         hub.active_slots.lock().await.insert(
             "capture-1".to_string(),
@@ -862,7 +986,22 @@ mod tests {
             "capture-1".to_string(),
         );
 
-        hub.timeout_capture("capture-1").await.unwrap();
+        assert_eq!(
+            hub.capture_completed_owned("capture-1", "suite-1", "workload-1")
+                .await,
+            Some(false)
+        );
+        assert_eq!(
+            hub.capture_completed_owned("capture-1", "suite-2", "workload-1")
+                .await,
+            None
+        );
+        hub.complete_capture("capture-1").await;
+        assert_eq!(
+            hub.capture_completed_owned("capture-1", "suite-1", "workload-1")
+                .await,
+            Some(true)
+        );
 
         assert!(cancel_rx.await.is_ok());
         assert!(hub.port_index.lock().await.is_empty());
@@ -870,7 +1009,7 @@ mod tests {
             .stop_capture_owned("capture-1", "suite-1", "workload-1")
             .await
             .unwrap();
-        assert_eq!(bytes, vec![1, 2, 3]);
+        assert_eq!(bytes.len, 24);
     }
 
     #[tokio::test]

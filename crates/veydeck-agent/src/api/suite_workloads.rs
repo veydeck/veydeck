@@ -1,7 +1,10 @@
 //! 套件工作负载 API：允许已安装套件请求 Agent 创建和回收受控容器。
 
 use crate::api::docker::suites;
-use crate::services::pcap::{CaptureEndpoint, CaptureTransport, PcapMuxHub};
+use crate::services::pcap::{
+    CaptureEndpoint, CaptureTransport, PCAP_BUFFER_BYTES, PCAP_DEFAULT_DURATION_SECS, PcapMuxHub,
+    valid_pcap_duration,
+};
 use crate::state::AppState;
 use crate::types::{ApiError, ApiResult};
 use axum::{
@@ -85,10 +88,35 @@ pub struct StartWorkloadResponse {
     pub status: String,
 }
 
+/// 套件只可选择时长，端点始终由 Agent 按工作负载归属确定。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CaptureOptions {
+    #[serde(default = "default_capture_duration")]
+    duration_seconds: u64,
+}
+
+/// 未选择时长时保留五分钟的默认值。
+fn default_capture_duration() -> u64 {
+    PCAP_DEFAULT_DURATION_SECS
+}
+
+/// 在访问运行环境之前拒绝不受支持的时长。
+fn capture_duration(options: Option<Json<CaptureOptions>>) -> ApiResult<u64> {
+    let seconds = options.map_or(PCAP_DEFAULT_DURATION_SECS, |Json(body)| {
+        body.duration_seconds
+    });
+    if !valid_pcap_duration(seconds) {
+        return Err(ApiError::BadRequest("unsupported durationSeconds".into()));
+    }
+    Ok(seconds)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartPcapResponse {
     pub capture_id: String,
+    pub duration_seconds: u64,
     pub status: String,
     pub endpoints: Vec<WorkloadCaptureEndpoint>,
 }
@@ -139,6 +167,10 @@ pub fn suite_workloads_router() -> Router<Arc<AppState>> {
         .route(
             "/suite-runtime/workloads/{workload_id}/captures",
             post(start_pcap),
+        )
+        .route(
+            "/suite-runtime/workloads/{workload_id}/captures/{capture_id}",
+            get(pcap_status),
         )
         .route(
             "/suite-runtime/workloads/{workload_id}/captures/{capture_id}/finish",
@@ -253,8 +285,10 @@ async fn start_pcap(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(path): Path<WorkloadPath>,
+    options: Option<Json<CaptureOptions>>,
 ) -> ApiResult<impl IntoResponse> {
     let principal = require_suite_capability(&headers, "captures.manage").await?;
+    let duration_seconds = capture_duration(options)?;
     validate_id("workload_id", &path.workload_id)?;
     let docker = state.docker_client().await?;
     let container_id = find_owned_container(&docker, &principal.instance_id, &path.workload_id)
@@ -284,15 +318,32 @@ async fn start_pcap(
                 .collect(),
             Some(principal.instance_id.clone()),
             Some(path.workload_id.clone()),
+            duration_seconds,
         )
         .await
         .map_err(|err| ApiError::BadRequest(format!("failed to start pcap capture: {err:#}")))?;
 
     Ok(Json(StartPcapResponse {
         capture_id,
+        duration_seconds,
         status: "capturing".to_string(),
         endpoints,
     }))
+}
+
+/// 只查询已授权的会话状态，供套件在达到大小上限后及时领取结果。
+async fn pcap_status(
+    headers: HeaderMap,
+    Path(path): Path<CapturePath>,
+) -> ApiResult<impl IntoResponse> {
+    let principal = require_suite_capability(&headers, "captures.manage").await?;
+    validate_id("workload_id", &path.workload_id)?;
+    validate_id("capture_id", &path.capture_id)?;
+    let completed = PcapMuxHub::global()
+        .capture_completed_owned(&path.capture_id, &principal.instance_id, &path.workload_id)
+        .await
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(serde_json::json!({"completed": completed})))
 }
 
 /// 返回 Agent 在创建工作负载时记录的全部命名端点。
@@ -339,14 +390,20 @@ async fn stop_pcap(
         .await?
         .ok_or(ApiError::NotFound)?;
 
-    let bytes = PcapMuxHub::global()
+    let output = PcapMuxHub::global()
         .stop_capture_owned(&path.capture_id, &principal.instance_id, &path.workload_id)
         .await
         .map_err(|err| ApiError::BadRequest(format!("failed to stop pcap capture: {err:#}")))?;
-    Ok((
-        [(header::CONTENT_TYPE, "application/vnd.tcpdump.pcap")],
-        bytes,
-    ))
+    let stream = tokio_util::io::ReaderStream::with_capacity(output.file, PCAP_BUFFER_BYTES);
+    Ok(axum::response::Response::builder()
+        .header(header::CONTENT_TYPE, "application/vnd.tcpdump.pcap")
+        .header(header::CONTENT_LENGTH, output.len)
+        .header(
+            "x-veydeck-pcap-size-limited",
+            if output.size_limited { "true" } else { "false" },
+        )
+        .body(axum::body::Body::from_stream(stream))
+        .expect("static PCAP response headers are valid"))
 }
 
 /// 按归属标签列出当前已认证套件实例可见的全部工作负载。
@@ -821,6 +878,29 @@ fn validate_id(label: &str, value: &str) -> ApiResult<()> {
 
 #[cfg(test)]
 mod tests {
+    /// 默认五分钟，时长必须来自预设且不能指定额外抓包目标。
+    #[test]
+    fn validates_capture_duration() {
+        use super::{CaptureOptions, capture_duration};
+        let parse = |value| serde_json::from_value::<CaptureOptions>(value).map(axum::Json);
+        assert_eq!(capture_duration(None).unwrap(), 300);
+        assert_eq!(
+            capture_duration(Some(parse(serde_json::json!({})).unwrap())).unwrap(),
+            300
+        );
+        for n in [0, 29, 30, 60, 180, 300, 600, 900, 1800, 1801] {
+            let result = capture_duration(Some(
+                parse(serde_json::json!({"durationSeconds":n})).unwrap(),
+            ));
+            assert_eq!(
+                result.is_ok(),
+                matches!(n, 30 | 60 | 180 | 300 | 600 | 900 | 1800)
+            );
+        }
+        assert!(parse(serde_json::json!({"port":123})).is_err());
+        assert!(parse(serde_json::json!({"durationSeconds":-1})).is_err());
+    }
+
     use super::{
         MAX_WORKLOAD_CONTAINER_NAME_LEN, StartWorkloadRequest, WorkloadPort, WorkloadResources,
         WorkloadTransport, ensure_workload_ports_available, sanitize_container_segment,

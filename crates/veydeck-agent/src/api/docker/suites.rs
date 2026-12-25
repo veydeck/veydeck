@@ -840,6 +840,7 @@ pub async fn proxy_suite_entry(
     // 浏览器的 Master 会话和 Master 调用节点的身份都不能交给套件。
     headers.remove(header::AUTHORIZATION);
     headers.remove(header::COOKIE);
+    headers.remove(header::CONTENT_LENGTH);
     strip_hop_by_hop_headers(&mut headers);
     for (name, value) in headers.iter() {
         if name.as_str().eq_ignore_ascii_case("host") || name.as_str().starts_with("x-veydeck-") {
@@ -865,6 +866,7 @@ pub async fn proxy_suite_entry(
             entry_tls::unavailable()
         })?;
     let status = response.status();
+    // 不改写响应体，保留上游文件长度供浏览器显示进度并识别传输中断。
     let mut headers = response.headers().clone();
     strip_hop_by_hop_headers(&mut headers);
     headers.remove("x-veydeck-entry-token");
@@ -889,7 +891,6 @@ pub async fn proxy_suite_entry(
 fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     headers.remove(header::CONNECTION);
     headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::UPGRADE);
     headers.remove(header::PROXY_AUTHENTICATE);
     headers.remove(header::PROXY_AUTHORIZATION);

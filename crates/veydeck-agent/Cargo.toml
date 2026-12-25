@@ -41,6 +41,7 @@ futures-util = { workspace = true }
 ring = { workspace = true }
 hex = { workspace = true }
 tokio-util = { workspace = true, features = ["io"] }
+tempfile = "3"
 bytes = "1"
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "multipart"] }
 rustls = { workspace = true }
@@ -57,4 +58,5 @@ anyhow = { workspace = true }
 shadow-rs = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
