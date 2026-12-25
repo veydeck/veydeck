@@ -27,7 +27,7 @@ use veydeck_contracts::{
 };
 
 const SUITE_ID: &str = "veydeck.packet";
-const MAX_CAPTURE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_CAPTURE_BYTES: u64 = 512 * 1024 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
 /// 导入入口只接受有可信用户身份的主控调用。
@@ -325,7 +325,7 @@ fn validate_capture(detail: &FileEntryDetail) -> ApiResult<()> {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             ErrorCode::ValidationFailed,
-            "Traffic analysis accepts files up to 100 MiB",
+            "Traffic analysis accepts files up to 512 MiB",
         )
         .with_message_key("fileBrowser.trafficCaptureTooLarge"));
     }

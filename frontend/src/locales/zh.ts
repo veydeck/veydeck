@@ -48,7 +48,7 @@ const zh: typeof en = {
     textTooLarge: '无法打开“{name}”，文件大小超过编辑器的 4 MiB 限制。',
     trafficNotInstalled: '当前节点未安装流量解析',
     trafficEntryUnavailable: '流量解析入口不可用，请检查套件状态',
-    trafficCaptureTooLarge: '流量解析仅支持不超过 100 MiB 的文件',
+    trafficCaptureTooLarge: '流量解析仅支持不超过 512 MiB 的文件',
     sendToTrafficAnalysis: '发送到流量解析',
     enableTrafficAnalysisFirst: '请先启用流量解析',
     view: '视图',

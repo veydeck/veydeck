@@ -46,7 +46,7 @@ const en = {
     textTooLarge: 'Cannot open “{name}”. The file exceeds the 4 MiB editor limit.',
     trafficNotInstalled: 'Traffic Analyzer is not installed on this node',
     trafficEntryUnavailable: 'Traffic Analyzer entry is unavailable; check the suite status',
-    trafficCaptureTooLarge: 'Traffic Analyzer accepts files up to 100 MiB',
+    trafficCaptureTooLarge: 'Traffic Analyzer accepts files up to 512 MiB',
     sendToTrafficAnalysis: 'Send to Traffic Analyzer',
     enableTrafficAnalysisFirst: 'Enable Traffic Analyzer first',
     view: 'View',

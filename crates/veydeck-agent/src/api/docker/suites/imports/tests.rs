@@ -92,12 +92,12 @@ async fn capture_upload_is_a_valid_streaming_multipart() {
     assert!(multipart.next_field().await.unwrap().is_none());
 }
 
-/// 按小块传输恰好 100 MiB 时成功，额外字节在流中被拒绝而无需聚合文件。
+/// 按小块传输恰好 512 MiB 时成功，额外字节在流中被拒绝而无需聚合文件。
 #[tokio::test]
 async fn stream_enforces_exact_capture_limit() {
     for extra in [false, true] {
         let chunk = Bytes::from(vec![0_u8; 1024 * 1024]);
-        let chunks = (0..100).map(move |_| Ok::<_, io::Error>(chunk.clone()));
+        let chunks = (0..512).map(move |_| Ok::<_, io::Error>(chunk.clone()));
         let source = futures_util::stream::iter(chunks).chain(futures_util::stream::iter(
             extra.then_some(Ok::<_, io::Error>(Bytes::from_static(b"x"))),
         ));
