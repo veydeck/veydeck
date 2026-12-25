@@ -3,6 +3,7 @@
  * @file SettingsSectionPanel.vue
  * @description 设置应用分区的统一页面骨架。
  */
+import { VeyCard } from '@/components/ui'
 
 defineProps<{
   title: string
@@ -11,37 +12,33 @@ defineProps<{
 </script>
 
 <template>
-  <div class="settings-section-panel" :data-page="page">
-    <div class="settings-section-header" data-slot="header">
-      <h2>{{ title }}</h2>
-      <div v-if="$slots.actions" class="settings-section-actions" data-slot="actions">
-        <slot name="actions" />
+  <VeyCard class="settings-section-panel" :data-page="page" shadow="never" full-height>
+    <template #header>
+      <div class="settings-section-header" data-slot="header">
+        <h2>{{ title }}</h2>
+        <div v-if="$slots.actions" class="settings-section-actions" data-slot="actions">
+          <slot name="actions" />
+        </div>
       </div>
-    </div>
+    </template>
     <div class="settings-section-content" data-slot="content">
       <slot />
     </div>
-  </div>
+  </VeyCard>
 </template>
 
 <style scoped>
 .settings-section-panel {
-  height: 100%;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--vdl-bg-panel);
 }
 
 .settings-section-header {
-  flex-shrink: 0;
-  min-height: 48px;
+  /* 为小号操作按钮预留高度，切换分区时标题栏保持等高。 */
+  min-height: 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--vdl-space-3);
-  padding: var(--vdl-space-3) var(--vdl-space-4);
-  border-bottom: 1px solid var(--vdl-border-subtle);
 }
 
 .settings-section-header h2 {
@@ -61,6 +58,13 @@ defineProps<{
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--vdl-space-4);
+  scrollbar-gutter: stable;
+  padding: var(--vdl-space-5) var(--vdl-space-6);
+}
+
+@container (max-width: 940px) {
+  .settings-section-content {
+    padding: var(--vdl-space-4);
+  }
 }
 </style>

@@ -1933,7 +1933,6 @@ const zh: typeof en = {
       network: {
         label: '网络与通信设置',
         loading: '正在加载网络配置...',
-        description: '修改主控监听地址、端口及节点默认回连地址。',
         confirm: '确认修改网络配置',
         hostOnly: '将同步使用默认地址的节点，无需重启主控。',
         hostSaved: '默认访问地址已保存',
@@ -1956,7 +1955,6 @@ const zh: typeof en = {
       security: {
         label: '安全设置',
         loading: '正在加载安全设置...',
-        description: '管理登录入口、账户凭证和密码复杂度策略。',
         safeEntry: '安全入口',
         disableConfirm: '保存后将关闭安全入口，登录页可通过默认路径访问。确定继续吗？',
         complexityInvalid: '密码需为 8–30 字节，且至少包含字母、数字、特殊字符中的两类',
@@ -2048,7 +2046,6 @@ const zh: typeof en = {
       about: {
         label: '关于',
         loading: '正在加载系统信息...',
-        description: '当前系统与安装软件的信息。',
         software: '软件信息',
         hardware: '硬件与系统',
         copyButton: '复制系统信息',

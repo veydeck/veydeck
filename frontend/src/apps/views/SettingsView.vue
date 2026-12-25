@@ -22,7 +22,6 @@ import { forgetLoginEntry, rememberLoginEntry } from '@/utils/login-entry'
 import {
   VeyButton,
   VeyAlert,
-  VeyCard,
   VeyFormItem,
   VeyMenu,
   VeyInput,
@@ -32,6 +31,7 @@ import {
   VeySwitch,
 } from '@/components/ui'
 import SettingsLoading from './settings/SettingsLoading.vue'
+import SettingsSectionPanel from './settings/SettingsSectionPanel.vue'
 import AboutSettings from './settings/AboutSettings.vue'
 import NetworkSettings from './settings/NetworkSettings.vue'
 
@@ -805,583 +805,569 @@ onBeforeUnmount(() => {
 
     <div class="content" data-slot="content">
       <KeepAlive>
-        <NetworkSettings
-          v-if="activeMenu === 'network'"
-          class="section"
-          @busy-change="networkBusy = $event"
-        />
+        <NetworkSettings v-if="activeMenu === 'network'" @busy-change="networkBusy = $event" />
       </KeepAlive>
 
-      <div v-if="activeMenu === 'security'" class="section">
-        <VeyCard class="card" shadow="never">
-          <template #header>
-            <h2 class="section-title">{{ t('app.settings.security.label') }}</h2>
-          </template>
-
-          <div class="form-wrapper">
-            <p class="description">{{ t('app.settings.security.description') }}</p>
-
-            <div v-if="securityLoaded" class="vl-form security-form" data-page="settings-security">
-              <VeyFormItem
-                for="settings-safeEntry"
-                :error="
-                  fieldErrors.safeEntry ? t('app.settings.security.' + fieldErrors.safeEntry) : ''
-                "
-                :label="t('app.settings.security.safeEntry')"
-              >
-                <div class="inline-row">
-                  <VeyInput
-                    id="settings-safeEntry"
-                    :disabled="securityBusy"
-                    v-model="securityForm.safeEntry"
-                    :placeholder="t('app.settings.security.safeEntryPlaceholder')"
-                  />
-                  <VeyButton :disabled="securityBusy" @click="regenerateSafeEntry">
-                    {{ t('app.settings.security.regenerate') }}
-                  </VeyButton>
-                  <VeyButton
-                    :disabled="securityBusy"
-                    data-ui="security-clear"
-                    @click="clearSafeEntry"
-                  >
-                    {{ t('app.settings.security.disable') }}
-                  </VeyButton>
-                </div>
-              </VeyFormItem>
-
-              <VeyFormItem :label="t('app.settings.security.passwordComplexity')">
-                <label class="checkbox-line">
-                  <input
-                    :disabled="securityBusy"
-                    v-model="securityForm.passwordComplexity"
-                    type="checkbox"
-                  />
-                  <span>{{ t('app.settings.security.passwordComplexityHint') }}</span>
-                </label>
-              </VeyFormItem>
-
-              <div class="form-actions">
-                <VeyButton
-                  type="primary"
-                  data-ui="security-save"
-                  :loading="securitySaving"
+      <SettingsSectionPanel
+        v-if="activeMenu === 'security'"
+        :title="t('app.settings.security.label')"
+        page="settings-security"
+      >
+        <div class="form-wrapper">
+          <div v-if="securityLoaded" class="vl-form security-form">
+            <VeyFormItem
+              for="settings-safeEntry"
+              :error="
+                fieldErrors.safeEntry ? t('app.settings.security.' + fieldErrors.safeEntry) : ''
+              "
+              :label="t('app.settings.security.safeEntry')"
+            >
+              <div class="inline-row">
+                <VeyInput
+                  id="settings-safeEntry"
                   :disabled="securityBusy"
-                  @click="saveSecuritySettings"
+                  v-model="securityForm.safeEntry"
+                  :placeholder="t('app.settings.security.safeEntryPlaceholder')"
+                />
+                <VeyButton :disabled="securityBusy" @click="regenerateSafeEntry">
+                  {{ t('app.settings.security.regenerate') }}
+                </VeyButton>
+                <VeyButton
+                  :disabled="securityBusy"
+                  data-ui="security-clear"
+                  @click="clearSafeEntry"
                 >
-                  {{ t('app.settings.security.save') }}
+                  {{ t('app.settings.security.disable') }}
                 </VeyButton>
               </div>
+            </VeyFormItem>
 
-              <div class="settings-divider" />
+            <VeyFormItem :label="t('app.settings.security.passwordComplexity')">
+              <label class="checkbox-line">
+                <input
+                  :disabled="securityBusy"
+                  v-model="securityForm.passwordComplexity"
+                  type="checkbox"
+                />
+                <span>{{ t('app.settings.security.passwordComplexityHint') }}</span>
+              </label>
+            </VeyFormItem>
 
+            <div class="form-actions">
+              <VeyButton
+                type="primary"
+                data-ui="security-save"
+                :loading="securitySaving"
+                :disabled="securityBusy"
+                @click="saveSecuritySettings"
+              >
+                {{ t('app.settings.security.save') }}
+              </VeyButton>
+            </div>
+
+            <div class="settings-divider" />
+
+            <VeyFormItem
+              for="settings-username"
+              :error="
+                fieldErrors.username ? t('app.settings.security.' + fieldErrors.username) : ''
+              "
+              :label="t('app.settings.security.newUsername')"
+            >
+              <div class="inline-row">
+                <VeyInput
+                  id="settings-username"
+                  :disabled="securityBusy"
+                  v-model="usernameForm"
+                  :placeholder="t('app.settings.security.usernamePlaceholder')"
+                />
+                <VeyButton
+                  :loading="credentialSaving === 'username'"
+                  :disabled="securityBusy"
+                  @click="saveUsername"
+                >
+                  {{ t('app.settings.security.changeUsername') }}
+                </VeyButton>
+              </div>
+            </VeyFormItem>
+
+            <form class="credential-password-form" @submit.prevent>
+              <input
+                v-model="usernameForm"
+                type="text"
+                name="username"
+                autocomplete="username"
+                class="sr-only"
+                tabindex="-1"
+              />
               <VeyFormItem
-                for="settings-username"
+                for="settings-password"
                 :error="
-                  fieldErrors.username ? t('app.settings.security.' + fieldErrors.username) : ''
+                  fieldErrors.password ? t('app.settings.security.' + fieldErrors.password) : ''
                 "
-                :label="t('app.settings.security.newUsername')"
+                :label="t('app.settings.security.newPassword')"
+              >
+                <VeyInput
+                  id="settings-password"
+                  :disabled="securityBusy"
+                  v-model="passwordForm.newPassword"
+                  type="password"
+                  autocomplete="new-password"
+                  :placeholder="t('app.settings.security.newPasswordPlaceholder')"
+                />
+              </VeyFormItem>
+              <VeyFormItem
+                for="settings-confirm"
+                :error="
+                  fieldErrors.confirm ? t('app.settings.security.' + fieldErrors.confirm) : ''
+                "
+                :label="t('app.settings.security.confirmPassword')"
               >
                 <div class="inline-row">
                   <VeyInput
-                    id="settings-username"
+                    id="settings-confirm"
                     :disabled="securityBusy"
-                    v-model="usernameForm"
-                    :placeholder="t('app.settings.security.usernamePlaceholder')"
-                  />
-                  <VeyButton
-                    :loading="credentialSaving === 'username'"
-                    :disabled="securityBusy"
-                    @click="saveUsername"
-                  >
-                    {{ t('app.settings.security.changeUsername') }}
-                  </VeyButton>
-                </div>
-              </VeyFormItem>
-
-              <form class="credential-password-form" @submit.prevent>
-                <input
-                  v-model="usernameForm"
-                  type="text"
-                  name="username"
-                  autocomplete="username"
-                  class="sr-only"
-                  tabindex="-1"
-                />
-                <VeyFormItem
-                  for="settings-password"
-                  :error="
-                    fieldErrors.password ? t('app.settings.security.' + fieldErrors.password) : ''
-                  "
-                  :label="t('app.settings.security.newPassword')"
-                >
-                  <VeyInput
-                    id="settings-password"
-                    :disabled="securityBusy"
-                    v-model="passwordForm.newPassword"
+                    v-model="passwordForm.confirmPassword"
                     type="password"
                     autocomplete="new-password"
-                    :placeholder="t('app.settings.security.newPasswordPlaceholder')"
+                    :placeholder="t('app.settings.security.confirmPasswordPlaceholder')"
                   />
-                </VeyFormItem>
-                <VeyFormItem
-                  for="settings-confirm"
-                  :error="
-                    fieldErrors.confirm ? t('app.settings.security.' + fieldErrors.confirm) : ''
-                  "
-                  :label="t('app.settings.security.confirmPassword')"
-                >
-                  <div class="inline-row">
-                    <VeyInput
-                      id="settings-confirm"
-                      :disabled="securityBusy"
-                      v-model="passwordForm.confirmPassword"
-                      type="password"
-                      autocomplete="new-password"
-                      :placeholder="t('app.settings.security.confirmPasswordPlaceholder')"
-                    />
-                    <VeyButton
-                      :loading="credentialSaving === 'password'"
-                      :disabled="securityBusy"
-                      @click="savePassword"
-                    >
-                      {{ t('app.settings.security.changePassword') }}
-                    </VeyButton>
-                  </div>
-                </VeyFormItem>
-              </form>
-            </div>
-            <VeyButton
-              v-else-if="!securityLoading"
-              data-ui="security-retry"
-              @click="loadSecuritySettings"
-              >{{ t('common.retry') }}</VeyButton
-            >
-            <SettingsLoading v-else :text="t('app.settings.security.loading')" />
+                  <VeyButton
+                    :loading="credentialSaving === 'password'"
+                    :disabled="securityBusy"
+                    @click="savePassword"
+                  >
+                    {{ t('app.settings.security.changePassword') }}
+                  </VeyButton>
+                </div>
+              </VeyFormItem>
+            </form>
           </div>
-        </VeyCard>
-      </div>
+          <VeyButton
+            v-else-if="!securityLoading"
+            data-ui="security-retry"
+            @click="loadSecuritySettings"
+            >{{ t('common.retry') }}</VeyButton
+          >
+          <SettingsLoading v-else :text="t('app.settings.security.loading')" />
+        </div>
+      </SettingsSectionPanel>
 
-      <div v-if="activeMenu === 'upgrade'" class="section">
-        <VeyCard class="card" shadow="never">
-          <template #header>
-            <h2 class="section-title">{{ t('app.settings.upgrade.label') }}</h2>
-          </template>
+      <SettingsSectionPanel
+        v-if="activeMenu === 'upgrade'"
+        :title="t('app.settings.upgrade.label')"
+        page="settings-upgrade"
+      >
+        <div class="upgrade-wrapper">
+          <!-- 状态 A：没有正在执行的升级计划 -->
+          <div v-if="!upgradePlan" class="upgrade-main-flow">
+            <div class="upgrade-toolbar">
+              <h3 class="sub-title">{{ t('app.settings.upgrade.releases') }}</h3>
+              <VeySwitch
+                data-ui="upgrade-include-prerelease"
+                :model-value="includePrerelease"
+                :active-text="t('app.settings.upgrade.includePrerelease')"
+                :aria-label="t('app.settings.upgrade.includePrerelease')"
+                :disabled="upgradeBusy || !releasesLoaded"
+                @update:model-value="updateChannel"
+              />
+              <VeyButton
+                type="secondary"
+                size="small"
+                data-ui="upgrade-sync"
+                :loading="syncing"
+                :disabled="upgradeBusy"
+                @click="syncReleases"
+                >{{ t('app.settings.upgrade.sync') }}</VeyButton
+              >
+              <VeyButton
+                type="secondary"
+                size="small"
+                data-ui="upgrade-refresh"
+                :disabled="upgradeBusy"
+                @click="refreshReleaseList"
+                >{{ t('common.refresh') }}</VeyButton
+              >
+              <VeyButton
+                type="secondary"
+                size="small"
+                data-ui="node-upgrade-guide"
+                @click="goToNodeUpgradeGuide"
+              >
+                {{ t('app.settings.upgrade.fineGrainedLink') }}
+              </VeyButton>
+            </div>
 
-          <div class="upgrade-wrapper" data-page="settings-upgrade">
-            <!-- 状态 A：没有正在执行的升级计划 -->
-            <div v-if="!upgradePlan" class="upgrade-main-flow">
-              <div class="upgrade-toolbar">
-                <h3 class="sub-title">{{ t('app.settings.upgrade.releases') }}</h3>
-                <VeySwitch
-                  data-ui="upgrade-include-prerelease"
-                  :model-value="includePrerelease"
-                  :active-text="t('app.settings.upgrade.includePrerelease')"
-                  :aria-label="t('app.settings.upgrade.includePrerelease')"
-                  :disabled="upgradeBusy || !releasesLoaded"
-                  @update:model-value="updateChannel"
-                />
-                <VeyButton
-                  type="secondary"
-                  size="small"
-                  data-ui="upgrade-sync"
-                  :loading="syncing"
-                  :disabled="upgradeBusy"
-                  @click="syncReleases"
-                  >{{ t('app.settings.upgrade.sync') }}</VeyButton
+            <div class="upgrade-upload-area" data-ui="upgrade-upload-panel">
+              <input
+                ref="fileInputRef"
+                type="file"
+                multiple
+                accept=".tar.gz,.sha256,.sig"
+                :disabled="upgradeBusy"
+                style="display: none"
+                @change="onUpgradeFileChange"
+              />
+
+              <div class="upload-control-row">
+                <div class="upload-file-summary" data-slot="upload-path-input">
+                  <span class="upload-file-label">{{
+                    t('app.settings.upgrade.packageFile')
+                  }}</span>
+                  <span
+                    class="upload-file-name"
+                    :class="{ 'is-empty': !uploadSet }"
+                    data-ui="upgrade-file-name"
+                  >
+                    {{ uploadSet?.file.name || t('app.settings.upgrade.noFileSelected') }}
+                  </span>
+                </div>
+                <div class="upload-actions">
+                  <!-- 选择文件按钮 -->
+                  <VeyButton
+                    type="secondary"
+                    :disabled="upgradeBusy"
+                    data-ui="upgrade-file-select"
+                    @click="triggerFileSelect"
+                  >
+                    {{ t('app.settings.upgrade.selectFileButton') }}
+                  </VeyButton>
+                  <!-- 上传按钮 -->
+                  <VeyButton
+                    type="primary"
+                    :loading="upgradeUploading && !isValidating"
+                    :disabled="!uploadSet || upgradeBusy"
+                    data-ui="upgrade-upload-submit"
+                    @click="uploadUpgradeRelease"
+                  >
+                    {{ t('app.settings.upgrade.upload') }}
+                  </VeyButton>
+                </div>
+              </div>
+
+              <!-- 上传进度条 -->
+              <div v-if="upgradeUploading" class="progress-container upload-progress-bar">
+                <div class="progress-text">
+                  {{ uploadStatusText }}
+                </div>
+                <div class="progress-bar-bg">
+                  <div class="progress-bar-fill" :style="{ width: uploadProgress + '%' }"></div>
+                </div>
+              </div>
+
+              <VeyLoading
+                :loading="isValidating"
+                :text="t('app.settings.upgrade.validating')"
+                cover
+              />
+            </div>
+
+            <div class="releases-section" data-slot="upgrade-releases-list">
+              <SettingsLoading
+                v-if="upgradeLoading && !releasesLoaded"
+                :text="t('app.settings.upgrade.loading')"
+              />
+              <div
+                v-if="upgradeReleases.length > 0"
+                class="release-list"
+                data-ui="upgrade-release-list"
+              >
+                <div
+                  v-for="release in upgradeReleases"
+                  :key="release.releaseId"
+                  class="release-item"
+                  data-ui="upgrade-release-item"
+                  :data-version="release.version"
                 >
+                  <div class="release-heading">
+                    <div class="release-identity">
+                      <h4 class="release-version code-text">{{ release.version }}</h4>
+                      <VeyTag :type="release.channel === 'stable' ? 'success' : 'warning'">
+                        {{
+                          release.channel === 'stable'
+                            ? t('app.settings.upgrade.stableChannel')
+                            : t('app.settings.upgrade.prereleaseChannel')
+                        }}
+                      </VeyTag>
+                      <VeyTag data-slot="release-source">{{
+                        release.source === 'github'
+                          ? 'GitHub'
+                          : t('app.settings.upgrade.localUpload')
+                      }}</VeyTag>
+                      <VeyTag
+                        v-for="asset in releasePlatforms(release)"
+                        :key="asset.name"
+                        :type="statusTagType(asset.signatureStatus)"
+                        data-slot="release-platform"
+                        >{{ asset.targetTriple }} ·
+                        {{ verificationLabel(asset.signatureStatus || 'unknown') }}</VeyTag
+                      >
+                    </div>
+                    <div class="release-actions">
+                      <VeyButton
+                        size="small"
+                        type="primary"
+                        :loading="
+                          preflightVersion === release.version ||
+                          (upgradeStarting && selectedUpgradeVersion === release.version)
+                        "
+                        :disabled="!isTargetVersionEligible(release.version) || upgradeBusy"
+                        data-ui="upgrade-release-start"
+                        @click="startUpgradeForVersion(release.version)"
+                      >
+                        {{ t('app.settings.upgrade.startUpgrade') }}
+                      </VeyButton>
+                      <VeyButton
+                        size="small"
+                        type="secondary"
+                        :loading="compatibilityCheckingVersion === release.version"
+                        :disabled="upgradeBusy"
+                        data-ui="suite-compatibility-check"
+                        @click="checkSuiteCompatibility(release.version)"
+                      >
+                        {{ t('app.settings.upgrade.checkCompatibility') }}
+                      </VeyButton>
+                      <VeyButton
+                        size="small"
+                        type="danger"
+                        :disabled="upgradeBusy"
+                        :loading="deletingVersion === release.version"
+                        data-ui="upgrade-release-delete"
+                        @click="deleteReleaseForVersion(release.version)"
+                      >
+                        {{ t('app.settings.upgrade.delete') }}
+                      </VeyButton>
+                    </div>
+                  </div>
+                  <dl class="release-details">
+                    <div>
+                      <dt>{{ t('app.settings.upgrade.checksum') }}</dt>
+                      <dd>
+                        <VeyTag :type="statusTagType(release.checksumStatus)">{{
+                          verificationLabel(release.checksumStatus)
+                        }}</VeyTag>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>{{ t('app.settings.upgrade.signature') }}</dt>
+                      <dd>
+                        <VeyTag :type="statusTagType(release.signatureStatus)">{{
+                          verificationLabel(release.signatureStatus)
+                        }}</VeyTag>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>{{ t('app.settings.upgrade.publishedAt') }}</dt>
+                      <dd class="code-text">
+                        {{ release.publishedAt ? formatDateTime(release.publishedAt) : '--' }}
+                      </dd>
+                    </div>
+                  </dl>
+                  <div
+                    v-if="preflight?.targetVersion === release.version"
+                    data-ui="upgrade-preflight"
+                    aria-live="polite"
+                  >
+                    <strong>{{ preflight.currentVersion }} → {{ release.version }}</strong>
+                    <div
+                      v-for="node in preflight.nodes"
+                      :key="node.nodeId"
+                      data-slot="preflight-node"
+                    >
+                      {{ node.name }} · {{ node.targetTriple || '—' }} ·
+                      {{
+                        t(
+                          node.online
+                            ? 'app.settings.upgrade.online'
+                            : 'app.settings.upgrade.offline',
+                        )
+                      }}
+                    </div>
+                    <div
+                      v-for="reason in preflight.blockers"
+                      :key="reason"
+                      data-slot="preflight-blocker"
+                    >
+                      {{ reason }}
+                    </div>
+                  </div>
+                  <div
+                    v-if="compatibilityReport?.releaseVersion === release.version"
+                    class="compatibility-report"
+                    data-ui="suite-compatibility-report"
+                  >
+                    <VeyAlert
+                      :type="compatibilityReport.compatible ? 'success' : 'warning'"
+                      :title="
+                        t(
+                          compatibilityReport.compatible
+                            ? 'app.settings.upgrade.compatibilityPassed'
+                            : 'app.settings.upgrade.compatibilityWarning',
+                          {
+                            version: compatibilityReport.releaseVersion,
+                            total: compatibilityReport.summary.total,
+                            incompatible: compatibilityReport.summary.incompatible,
+                            contracts:
+                              compatibilityReport.supportedSuiteContractVersions.join(', '),
+                          },
+                        )
+                      "
+                      show-icon
+                    />
+                    <ul
+                      v-if="compatibilityReport.summary.incompatible > 0"
+                      class="compatibility-instances"
+                      data-slot="incompatible-suite-instances"
+                    >
+                      <li
+                        v-for="instance in compatibilityReport.instances.filter(
+                          (item) => item.status === 'incompatible',
+                        )"
+                        :key="instance.instanceId"
+                      >
+                        {{ instance.suiteName }} · {{ instance.nodeName }} ·
+                        {{
+                          t('app.settings.upgrade.contractVersion', {
+                            version: instance.platformContractVersion,
+                          })
+                        }}
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+              <VeyButton
+                v-if="releaseLoadFailed"
+                :disabled="upgradeBusy"
+                data-ui="upgrade-retry"
+                @click="loadUpgradeReleases"
+                >{{ t('common.retry') }}</VeyButton
+              >
+              <VeyEmpty
+                v-else-if="!upgradeLoading && !upgradeReleases.length"
+                data-ui="upgrade-empty"
+                class="releases-empty"
+                :description="t('app.settings.upgrade.noReleases')"
+              />
+            </div>
+          </div>
+
+          <!-- 状态 B：正在进行升级或者升级结束 -->
+          <div v-else class="upgrade-execution-flow" data-ui="upgrade-execution-panel">
+            <div class="execution-header-panel">
+              <div class="execution-title-row">
+                <h3 class="execution-title">
+                  {{ t('app.settings.upgrade.plan') }}
+                  <VeyTag :type="statusTagType(upgradePlan.plan.status)" class="status-tag">
+                    {{ upgradeStatusLabel(upgradePlan.plan.status) }}
+                  </VeyTag>
+                </h3>
                 <VeyButton
-                  type="secondary"
+                  v-if="isUpgradeFinished(upgradePlan.plan.status)"
                   size="small"
-                  data-ui="upgrade-refresh"
-                  :disabled="upgradeBusy"
-                  @click="refreshReleaseList"
-                  >{{ t('common.refresh') }}</VeyButton
-                >
-                <VeyButton
                   type="secondary"
-                  size="small"
-                  data-ui="node-upgrade-guide"
-                  @click="goToNodeUpgradeGuide"
+                  data-ui="upgrade-back-button"
+                  @click="resetUpgradeFlow"
                 >
-                  {{ t('app.settings.upgrade.fineGrainedLink') }}
+                  {{ t('app.settings.upgrade.back') }}
                 </VeyButton>
               </div>
 
-              <div class="upgrade-upload-area" data-ui="upgrade-upload-panel">
-                <input
-                  ref="fileInputRef"
-                  type="file"
-                  multiple
-                  accept=".tar.gz,.sha256,.sig"
-                  :disabled="upgradeBusy"
-                  style="display: none"
-                  @change="onUpgradeFileChange"
-                />
-
-                <div class="upload-control-row">
-                  <div class="upload-file-summary" data-slot="upload-path-input">
-                    <span class="upload-file-label">{{
-                      t('app.settings.upgrade.packageFile')
-                    }}</span>
-                    <span
-                      class="upload-file-name"
-                      :class="{ 'is-empty': !uploadSet }"
-                      data-ui="upgrade-file-name"
-                    >
-                      {{ uploadSet?.file.name || t('app.settings.upgrade.noFileSelected') }}
-                    </span>
-                  </div>
-                  <div class="upload-actions">
-                    <!-- 选择文件按钮 -->
-                    <VeyButton
-                      type="secondary"
-                      :disabled="upgradeBusy"
-                      data-ui="upgrade-file-select"
-                      @click="triggerFileSelect"
-                    >
-                      {{ t('app.settings.upgrade.selectFileButton') }}
-                    </VeyButton>
-                    <!-- 上传按钮 -->
-                    <VeyButton
-                      type="primary"
-                      :loading="upgradeUploading && !isValidating"
-                      :disabled="!uploadSet || upgradeBusy"
-                      data-ui="upgrade-upload-submit"
-                      @click="uploadUpgradeRelease"
-                    >
-                      {{ t('app.settings.upgrade.upload') }}
-                    </VeyButton>
-                  </div>
+              <div class="execution-metrics-row">
+                <div class="metric-block">
+                  <span class="m-label">{{ t('app.settings.upgrade.targetVersion') }}</span>
+                  <span class="m-value code-text">{{ upgradePlan.plan.targetVersion }}</span>
                 </div>
-
-                <!-- 上传进度条 -->
-                <div v-if="upgradeUploading" class="progress-container upload-progress-bar">
-                  <div class="progress-text">
-                    {{ uploadStatusText }}
-                  </div>
-                  <div class="progress-bar-bg">
-                    <div class="progress-bar-fill" :style="{ width: uploadProgress + '%' }"></div>
-                  </div>
+                <div class="metric-block">
+                  <span class="m-label">{{ t('app.settings.upgrade.planId') }}</span>
+                  <span class="m-value code-text">{{ upgradePlan.plan.planId }}</span>
                 </div>
-
-                <VeyLoading
-                  :loading="isValidating"
-                  :text="t('app.settings.upgrade.validating')"
-                  cover
-                />
               </div>
 
-              <div class="releases-section" data-slot="upgrade-releases-list">
-                <SettingsLoading
-                  v-if="upgradeLoading && !releasesLoaded"
-                  :text="t('app.settings.upgrade.loading')"
-                />
-                <div
-                  v-if="upgradeReleases.length > 0"
-                  class="release-list"
-                  data-ui="upgrade-release-list"
-                >
-                  <div
-                    v-for="release in upgradeReleases"
-                    :key="release.releaseId"
-                    class="release-item"
-                    data-ui="upgrade-release-item"
-                    :data-version="release.version"
-                  >
-                    <div class="release-heading">
-                      <div class="release-identity">
-                        <h4 class="release-version code-text">{{ release.version }}</h4>
-                        <VeyTag :type="release.channel === 'stable' ? 'success' : 'warning'">
-                          {{
-                            release.channel === 'stable'
-                              ? t('app.settings.upgrade.stableChannel')
-                              : t('app.settings.upgrade.prereleaseChannel')
-                          }}
-                        </VeyTag>
-                        <VeyTag data-slot="release-source">{{
-                          release.source === 'github'
-                            ? 'GitHub'
-                            : t('app.settings.upgrade.localUpload')
-                        }}</VeyTag>
-                        <VeyTag
-                          v-for="asset in releasePlatforms(release)"
-                          :key="asset.name"
-                          :type="statusTagType(asset.signatureStatus)"
-                          data-slot="release-platform"
-                          >{{ asset.targetTriple }} ·
-                          {{ verificationLabel(asset.signatureStatus || 'unknown') }}</VeyTag
-                        >
-                      </div>
-                      <div class="release-actions">
-                        <VeyButton
-                          size="small"
-                          type="primary"
-                          :loading="
-                            preflightVersion === release.version ||
-                            (upgradeStarting && selectedUpgradeVersion === release.version)
-                          "
-                          :disabled="!isTargetVersionEligible(release.version) || upgradeBusy"
-                          data-ui="upgrade-release-start"
-                          @click="startUpgradeForVersion(release.version)"
-                        >
-                          {{ t('app.settings.upgrade.startUpgrade') }}
-                        </VeyButton>
-                        <VeyButton
-                          size="small"
-                          type="secondary"
-                          :loading="compatibilityCheckingVersion === release.version"
-                          :disabled="upgradeBusy"
-                          data-ui="suite-compatibility-check"
-                          @click="checkSuiteCompatibility(release.version)"
-                        >
-                          {{ t('app.settings.upgrade.checkCompatibility') }}
-                        </VeyButton>
-                        <VeyButton
-                          size="small"
-                          type="danger"
-                          :disabled="upgradeBusy"
-                          :loading="deletingVersion === release.version"
-                          data-ui="upgrade-release-delete"
-                          @click="deleteReleaseForVersion(release.version)"
-                        >
-                          {{ t('app.settings.upgrade.delete') }}
-                        </VeyButton>
-                      </div>
-                    </div>
-                    <dl class="release-details">
-                      <div>
-                        <dt>{{ t('app.settings.upgrade.checksum') }}</dt>
-                        <dd>
-                          <VeyTag :type="statusTagType(release.checksumStatus)">{{
-                            verificationLabel(release.checksumStatus)
-                          }}</VeyTag>
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>{{ t('app.settings.upgrade.signature') }}</dt>
-                        <dd>
-                          <VeyTag :type="statusTagType(release.signatureStatus)">{{
-                            verificationLabel(release.signatureStatus)
-                          }}</VeyTag>
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>{{ t('app.settings.upgrade.publishedAt') }}</dt>
-                        <dd class="code-text">
-                          {{ release.publishedAt ? formatDateTime(release.publishedAt) : '--' }}
-                        </dd>
-                      </div>
-                    </dl>
-                    <div
-                      v-if="preflight?.targetVersion === release.version"
-                      data-ui="upgrade-preflight"
-                      aria-live="polite"
-                    >
-                      <strong>{{ preflight.currentVersion }} → {{ release.version }}</strong>
-                      <div
-                        v-for="node in preflight.nodes"
-                        :key="node.nodeId"
-                        data-slot="preflight-node"
-                      >
-                        {{ node.name }} · {{ node.targetTriple || '—' }} ·
-                        {{
-                          t(
-                            node.online
-                              ? 'app.settings.upgrade.online'
-                              : 'app.settings.upgrade.offline',
-                          )
-                        }}
-                      </div>
-                      <div
-                        v-for="reason in preflight.blockers"
-                        :key="reason"
-                        data-slot="preflight-blocker"
-                      >
-                        {{ reason }}
-                      </div>
-                    </div>
-                    <div
-                      v-if="compatibilityReport?.releaseVersion === release.version"
-                      class="compatibility-report"
-                      data-ui="suite-compatibility-report"
-                    >
-                      <VeyAlert
-                        :type="compatibilityReport.compatible ? 'success' : 'warning'"
-                        :title="
-                          t(
-                            compatibilityReport.compatible
-                              ? 'app.settings.upgrade.compatibilityPassed'
-                              : 'app.settings.upgrade.compatibilityWarning',
-                            {
-                              version: compatibilityReport.releaseVersion,
-                              total: compatibilityReport.summary.total,
-                              incompatible: compatibilityReport.summary.incompatible,
-                              contracts:
-                                compatibilityReport.supportedSuiteContractVersions.join(', '),
-                            },
-                          )
-                        "
-                        show-icon
-                      />
-                      <ul
-                        v-if="compatibilityReport.summary.incompatible > 0"
-                        class="compatibility-instances"
-                        data-slot="incompatible-suite-instances"
-                      >
-                        <li
-                          v-for="instance in compatibilityReport.instances.filter(
-                            (item) => item.status === 'incompatible',
-                          )"
-                          :key="instance.instanceId"
-                        >
-                          {{ instance.suiteName }} · {{ instance.nodeName }} ·
-                          {{
-                            t('app.settings.upgrade.contractVersion', {
-                              version: instance.platformContractVersion,
-                            })
-                          }}
-                        </li>
-                      </ul>
-                    </div>
-                  </div>
+              <!-- 进度条 -->
+              <div class="progress-container upgrade-progress-bar">
+                <div class="progress-header">
+                  <span class="progress-label">{{
+                    t('app.settings.upgrade.upgradeProgress')
+                  }}</span>
+                  <span class="progress-percent font-bold">{{ upgradeProgressPercent }}%</span>
                 </div>
-                <VeyButton
-                  v-if="releaseLoadFailed"
-                  :disabled="upgradeBusy"
-                  data-ui="upgrade-retry"
-                  @click="loadUpgradeReleases"
-                  >{{ t('common.retry') }}</VeyButton
-                >
-                <VeyEmpty
-                  v-else-if="!upgradeLoading && !upgradeReleases.length"
-                  data-ui="upgrade-empty"
-                  class="releases-empty"
-                  :description="t('app.settings.upgrade.noReleases')"
-                />
+                <div class="progress-bar-bg">
+                  <div
+                    class="progress-bar-fill"
+                    :style="{ width: upgradeProgressPercent + '%' }"
+                  ></div>
+                </div>
               </div>
             </div>
 
-            <!-- 状态 B：正在进行升级或者升级结束 -->
-            <div v-else class="upgrade-execution-flow" data-ui="upgrade-execution-panel">
-              <div class="execution-header-panel">
-                <div class="execution-title-row">
-                  <h3 class="execution-title">
-                    {{ t('app.settings.upgrade.plan') }}
-                    <VeyTag :type="statusTagType(upgradePlan.plan.status)" class="status-tag">
-                      {{ upgradeStatusLabel(upgradePlan.plan.status) }}
-                    </VeyTag>
-                  </h3>
-                  <VeyButton
-                    v-if="isUpgradeFinished(upgradePlan.plan.status)"
-                    size="small"
-                    type="secondary"
-                    data-ui="upgrade-back-button"
-                    @click="resetUpgradeFlow"
-                  >
-                    {{ t('app.settings.upgrade.back') }}
-                  </VeyButton>
+            <div class="upgrade-detail" data-slot="upgrade-plan-detail">
+              <h3 class="sub-title">{{ t('app.settings.upgrade.targets') }}</h3>
+              <div
+                v-for="host in upgradeHosts"
+                :key="host.id"
+                class="upgrade-host"
+                data-ui="settings-upgrade-host"
+                :data-host-id="host.id"
+              >
+                <div class="upgrade-host-heading">
+                  <h4>{{ host.name }}</h4>
+                  <VeyTag type="default">{{
+                    t('upgradeProgress.labels.componentCount', { count: host.targets.length })
+                  }}</VeyTag>
                 </div>
-
-                <div class="execution-metrics-row">
-                  <div class="metric-block">
-                    <span class="m-label">{{ t('app.settings.upgrade.targetVersion') }}</span>
-                    <span class="m-value code-text">{{ upgradePlan.plan.targetVersion }}</span>
-                  </div>
-                  <div class="metric-block">
-                    <span class="m-label">{{ t('app.settings.upgrade.planId') }}</span>
-                    <span class="m-value code-text">{{ upgradePlan.plan.planId }}</span>
-                  </div>
+                <div v-if="host.id !== 'local'" class="upgrade-host-id code-text">
+                  {{ host.id }}
                 </div>
-
-                <!-- 进度条 -->
-                <div class="progress-container upgrade-progress-bar">
-                  <div class="progress-header">
-                    <span class="progress-label">{{
-                      t('app.settings.upgrade.upgradeProgress')
-                    }}</span>
-                    <span class="progress-percent font-bold">{{ upgradeProgressPercent }}%</span>
-                  </div>
-                  <div class="progress-bar-bg">
-                    <div
-                      class="progress-bar-fill"
-                      :style="{ width: upgradeProgressPercent + '%' }"
-                    ></div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="upgrade-detail" data-slot="upgrade-plan-detail">
-                <h3 class="sub-title">{{ t('app.settings.upgrade.targets') }}</h3>
                 <div
-                  v-for="host in upgradeHosts"
-                  :key="host.id"
-                  class="upgrade-host"
-                  data-ui="settings-upgrade-host"
-                  :data-host-id="host.id"
+                  v-for="target in host.targets"
+                  :key="target.targetId"
+                  class="upgrade-component"
+                  data-ui="settings-upgrade-component"
+                  :data-target-id="target.targetId"
                 >
-                  <div class="upgrade-host-heading">
-                    <h4>{{ host.name }}</h4>
-                    <VeyTag type="default">{{
-                      t('upgradeProgress.labels.componentCount', { count: host.targets.length })
+                  <div class="upgrade-component-heading">
+                    <span>{{ componentName(target) }}</span>
+                    <VeyTag :type="statusTagType(target.status)">{{
+                      upgradeStatusLabel(
+                        target.status === 'running'
+                          ? target.subStatus || target.status
+                          : target.status,
+                      )
                     }}</VeyTag>
                   </div>
-                  <div v-if="host.id !== 'local'" class="upgrade-host-id code-text">
-                    {{ host.id }}
-                  </div>
+                  <dl class="release-details component-details">
+                    <div>
+                      <dt>{{ t('upgradeProgress.labels.currentVersion') }}</dt>
+                      <dd class="code-text">
+                        {{
+                          target.status === 'succeeded'
+                            ? target.targetVersion
+                            : target.currentVersion || t('upgradeProgress.status.unknown')
+                        }}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>{{ t('app.settings.upgrade.targetVersion') }}</dt>
+                      <dd class="code-text">{{ target.targetVersion }}</dd>
+                    </div>
+                  </dl>
                   <div
-                    v-for="target in host.targets"
-                    :key="target.targetId"
-                    class="upgrade-component"
-                    data-ui="settings-upgrade-component"
-                    :data-target-id="target.targetId"
+                    v-if="target.errorDetail"
+                    class="error-text"
+                    data-ui="settings-upgrade-error"
                   >
-                    <div class="upgrade-component-heading">
-                      <span>{{ componentName(target) }}</span>
-                      <VeyTag :type="statusTagType(target.status)">{{
-                        upgradeStatusLabel(
-                          target.status === 'running'
-                            ? target.subStatus || target.status
-                            : target.status,
-                        )
-                      }}</VeyTag>
-                    </div>
-                    <dl class="release-details component-details">
-                      <div>
-                        <dt>{{ t('upgradeProgress.labels.currentVersion') }}</dt>
-                        <dd class="code-text">
-                          {{
-                            target.status === 'succeeded'
-                              ? target.targetVersion
-                              : target.currentVersion || t('upgradeProgress.status.unknown')
-                          }}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt>{{ t('app.settings.upgrade.targetVersion') }}</dt>
-                        <dd class="code-text">{{ target.targetVersion }}</dd>
-                      </div>
-                    </dl>
-                    <div
-                      v-if="target.errorDetail"
-                      class="error-text"
-                      data-ui="settings-upgrade-error"
-                    >
-                      {{ target.errorDetail }}
-                    </div>
+                    {{ target.errorDetail }}
                   </div>
                 </div>
               </div>
             </div>
           </div>
-        </VeyCard>
-      </div>
+        </div>
+      </SettingsSectionPanel>
 
       <KeepAlive>
-        <AboutSettings
-          v-if="activeMenu === 'about'"
-          class="section"
-          @busy-change="aboutBusy = $event"
-        />
+        <AboutSettings v-if="activeMenu === 'about'" @busy-change="aboutBusy = $event" />
       </KeepAlive>
     </div>
     <ApplicationConfirmationDialog
@@ -1429,49 +1415,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 
-.section {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-}
-
-.card {
-  height: 100%;
-}
-
-.card :deep(.vl-card-content) {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: var(--vdl-space-5) var(--vdl-space-6);
-}
-
 .form-wrapper,
 .upgrade-wrapper {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  position: relative;
-}
-
-.form-wrapper {
-  overflow-y: auto;
-  padding-right: var(--vdl-space-2);
-}
-
-.section-title {
-  margin: 0;
-  color: var(--vdl-text-primary);
-  font-size: var(--vdl-font-subtitle);
-  font-weight: 700;
-}
-
-.description {
-  font-size: var(--vdl-font-body-sm);
-  color: var(--vdl-text-muted);
-  margin-top: 0;
-  margin-bottom: var(--vdl-space-4);
+  min-height: 100%;
 }
 
 .security-form {
@@ -1507,27 +1455,6 @@ onBeforeUnmount(() => {
   margin: var(--vdl-space-6) 0 var(--vdl-space-4);
 }
 
-.about-toolbar {
-  margin-bottom: var(--vdl-space-3);
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--vdl-space-3);
-}
-
-.about-toolbar .description {
-  margin-bottom: 0;
-  flex: 1;
-}
-
-.about-body {
-  overflow-y: auto;
-  flex: 1;
-  min-height: 0;
-  padding-bottom: var(--vdl-space-4);
-  padding-right: var(--vdl-space-2);
-}
-
 .sub-title {
   margin: 0 0 var(--vdl-space-2);
   font-size: var(--vdl-font-body-sm);
@@ -1535,19 +1462,8 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.desc-block {
-  margin-bottom: var(--vdl-space-4);
-}
-
 .upgrade-wrapper {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow-y: auto;
-  overflow-x: hidden;
   container-type: inline-size;
-  padding-right: var(--vdl-space-1);
-  scrollbar-gutter: stable;
 }
 
 .upgrade-main-flow,
@@ -1874,10 +1790,6 @@ onBeforeUnmount(() => {
 
   .settings-menu {
     padding: var(--vdl-space-3) var(--vdl-space-2);
-  }
-
-  .card :deep(.vl-card-content) {
-    padding: var(--vdl-space-4);
   }
 }
 

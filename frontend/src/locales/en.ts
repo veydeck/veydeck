@@ -1971,7 +1971,6 @@ const en = {
       network: {
         label: 'Network & Communication',
         loading: 'Loading network config...',
-        description: 'Configure the controller listener and default address for node connections.',
         confirm: 'Apply network changes?',
         hostOnly: 'Nodes using the default address will be updated. No restart is required.',
         hostSaved: 'Default address saved',
@@ -1994,7 +1993,6 @@ const en = {
       security: {
         label: 'Security Settings',
         loading: 'Loading security settings...',
-        description: 'Manage login entry, account credentials, and password complexity policy.',
         safeEntry: 'Safe Entry',
         disableConfirm:
           'Saving will disable the custom login path and expose the default login page. Continue?',
@@ -2095,7 +2093,6 @@ const en = {
       about: {
         label: 'About',
         loading: 'Loading system info...',
-        description: 'System and software information.',
         software: 'Software Info',
         hardware: 'Hardware & OS',
         copyButton: 'Copy System Info',

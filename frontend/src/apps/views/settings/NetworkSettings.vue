@@ -180,7 +180,6 @@ onMounted(() => void loadConfig())
 <template>
   <SettingsSectionPanel :title="t('app.settings.network.label')" page="settings-network">
     <div class="network-form" data-ui="network-form">
-      <p class="description">{{ t('app.settings.network.description') }}</p>
       <VeyButton v-if="failed" data-ui="network-retry" @click="loadConfig">{{
         t('common.retry')
       }}</VeyButton>
@@ -260,10 +259,5 @@ onMounted(() => void loadConfig())
   display: flex;
   flex-direction: column;
   max-width: none;
-}
-.description {
-  margin: 0 0 var(--vdl-space-4);
-  color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-body-sm);
 }
 </style>

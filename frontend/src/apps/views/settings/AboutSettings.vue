@@ -183,7 +183,6 @@ watch(nodeId, () => void loadAboutInfo(), { immediate: true })
       </VeyButton>
     </template>
     <div class="about-content" data-ui="about-details">
-      <p class="description">{{ t('app.settings.about.description') }}</p>
       <h3>{{ t('app.settings.about.software') }}</h3>
       <VeyDescriptions :items="softwareInfoItems" border class="descriptions" />
       <h3>{{ t('app.settings.about.hardware') }}</h3>
@@ -200,12 +199,6 @@ watch(nodeId, () => void loadAboutInfo(), { immediate: true })
 .about-content:has(> [data-ui='settings-loading']) {
   display: flex;
   flex-direction: column;
-}
-
-.description {
-  margin: 0 0 var(--vdl-space-4);
-  color: var(--vdl-text-muted);
-  font-size: var(--vdl-font-body-sm);
 }
 
 h3 {

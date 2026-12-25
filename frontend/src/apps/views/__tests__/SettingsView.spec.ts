@@ -142,6 +142,7 @@ const mountSettings = async (sectionStubs: Record<string, unknown> = {}) => {
       ],
       stubs: {
         KeepAlive: false,
+        SettingsSectionPanel: false,
         VeyCard: CardStub,
         VeyMenu: MenuStub,
         VeyButton: ButtonStub,
