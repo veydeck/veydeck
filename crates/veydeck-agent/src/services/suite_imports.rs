@@ -24,6 +24,8 @@ pub(crate) async fn initialize(pool: &DbPool) -> ApiResult<()> {
 /// 统一将持久化状态映射为对外快照，隐藏本地项目位置和身份信息。
 fn snapshot(row: sqlx::sqlite::SqliteRow) -> ApiResult<TrafficImportTask> {
     Ok(TrafficImportTask {
+        source_instance_id: row.try_get("source_instance_id")?,
+        artifact_id: row.try_get("artifact_id")?,
         task_id: row.try_get("task_id")?,
         path: row.try_get("path")?,
         target_instance_id: row.try_get("target_instance_id")?,
@@ -108,7 +110,7 @@ pub(crate) async fn enqueue(
     .rows_affected() == 1;
     let row = sqlx::query(
         "SELECT * FROM traffic_imports
-         WHERE task_id=? AND actor_id=? AND path=? AND revision=? AND target_instance_id=?",
+         WHERE task_id=? AND actor_id=? AND path=? AND revision=? AND target_instance_id=? AND artifact_id IS NULL",
     )
     .bind(&request.task_id)
     .bind(actor)
@@ -204,4 +206,70 @@ pub(crate) async fn cancelled(pool: &DbPool, id: &str) -> ApiResult<bool> {
             .fetch_one(pool)
             .await?,
     )
+}
+
+/// 排队前取得成品租约后登记展示名称和真实长度，取消的任务不得复活。
+pub(crate) async fn set_capture_metadata(
+    pool: &DbPool,
+    id: &str,
+    size: u64,
+    name: &str,
+) -> ApiResult<()> {
+    let changed = sqlx::query(
+        "UPDATE traffic_imports SET total_bytes=?,path=? WHERE task_id=? AND status='queued'",
+    )
+    .bind(size as i64)
+    .bind(name)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::validation("Import cancelled"));
+    }
+    Ok(())
+}
+
+/// 唯一索引串行化不同窗口的提交。相同任务可重试，其他用户只能看到冲突。
+pub(crate) async fn enqueue_capture(
+    pool: &DbPool,
+    actor: i64,
+    input: &veydeck_contracts::files::CaptureImport,
+) -> ApiResult<(TrafficImportTask, bool)> {
+    let pair = &input.endpoints;
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO traffic_imports(
+            task_id,actor_id,path,revision,target_instance_id,status,total_bytes,source_instance_id,artifact_id
+         ) VALUES(?,?,?,?,?,'queued',0,?,?) ON CONFLICT DO NOTHING",
+    )
+    .bind(&input.task_id)
+    .bind(actor)
+    .bind(format!("capture-{}.pcap",input.artifact_id))
+    .bind(&input.artifact_id)
+    .bind(&pair.target_instance_id)
+    .bind(&pair.source_instance_id)
+    .bind(&input.artifact_id)
+    .execute(&mut *tx).await?.rows_affected()==1;
+    let row = sqlx::query(
+        "SELECT * FROM traffic_imports
+         WHERE actor_id=?1 AND source_instance_id=?2 AND artifact_id=?3 AND target_instance_id=?4
+           AND (task_id=?5 OR (finished_at IS NULL AND NOT EXISTS(
+               SELECT 1 FROM traffic_imports WHERE task_id=?5
+           )))",
+    )
+    .bind(actor)
+    .bind(&pair.source_instance_id)
+    .bind(&input.artifact_id)
+    .bind(&pair.target_instance_id)
+    .bind(&input.task_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| {
+        ApiError::conflict(
+            ErrorCode::FileOperationConflict,
+            "Capture import in progress or task ID reused",
+        )
+    })?;
+    tx.commit().await?;
+    Ok((snapshot(row)?, inserted))
 }

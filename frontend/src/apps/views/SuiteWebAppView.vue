@@ -16,6 +16,7 @@ import { VeyButton } from '@/components/ui'
 import VeyIcon from '@/components/icons/VeyIcon.vue'
 import { useToastStore, type ToastType } from '@/stores/toast'
 import { useThemeStore } from '@/stores/theme'
+import { useCaptureBridge } from './useCaptureBridge'
 import { useWindowManagerStore } from '@/stores/window-manager'
 
 const props = defineProps<{
@@ -50,6 +51,12 @@ const isWindowFocused = computed(() => {
   const windowInstance = windowManagerStore.openWindows.find((item) => item.id === props.windowId)
   return !!windowInstance && windowInstance.zIndex === windowManagerStore.maxZIndex
 })
+
+const captures = useCaptureBridge(
+  () => props.payload,
+  isWindowFocused,
+  () => suiteBridge,
+)
 
 const shouldShowFocusCatcher = computed(() => {
   // 未接入 SDK 聚焦消息时，未聚焦窗口用透明层接住第一次点击并置顶。
@@ -159,9 +166,11 @@ watch(
     supportsWindowFocus.value = false
     supportsNotification.value = false
     supportsNavigation.value = false
+    captures.reset()
     await nextTick()
     suiteBridge = createSuiteHostBridge({
       iframe: () => iframeRef.value,
+      targetOrigin: location.origin,
       theme: () => ({
         theme: themeStore.currentTheme,
         resolvedTheme: themeStore.currentTheme,
@@ -171,8 +180,11 @@ watch(
         supportsWindowFocus.value = payload.capabilities.includes('window')
         supportsNotification.value = payload.capabilities.includes('notification')
         supportsNavigation.value = payload.capabilities.includes('navigation')
+        captures.reset(payload.capabilities.includes('file'))
       },
-      onMessage: (message) => {
+      onMessage: (message, event) => {
+        if (message.type.startsWith('suite:captures:') || message.type === 'suite:packet:ready')
+          void captures.receive(message.type, message.payload, event)
         // 套件 iframe 内部交互通过 SDK 消息回传，主控据此把窗口置顶。
         if (message.type === SUITE_MESSAGE_TYPES.suiteWindowFocus) {
           focusSuiteWindow()
@@ -206,6 +218,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  captures.reset()
   suiteBridge?.destroy()
   suiteBridge = null
 })

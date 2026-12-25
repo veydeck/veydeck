@@ -320,3 +320,63 @@ async fn rejects_untrusted_import_responses() {
         assert!(read_result(response.into()).await.is_err());
     }
 }
+
+/// 两个窗口只调度一次。来源、成品、目标和操作者任一变化都不能误复用任务。
+#[tokio::test]
+async fn capture_imports_share_only_the_same_active_artifact() {
+    use suite_imports::enqueue_capture;
+    use veydeck_contracts::files::{CaptureEndpoints, CaptureImport};
+    let pool = crate::test_support::setup_test_db().await;
+    let id = || Uuid::now_v7().to_string();
+    let first = CaptureImport {
+        endpoints: CaptureEndpoints {
+            source_instance_id: id(),
+            source_project: "sim".into(),
+            target_instance_id: id(),
+            target_project: "packet".into(),
+        },
+        task_id: id(),
+        artifact_id: id(),
+    };
+    let mut next = CaptureImport {
+        endpoints: first.endpoints.clone(),
+        task_id: id(),
+        artifact_id: first.artifact_id.clone(),
+    };
+    let (a, b) = tokio::join!(
+        enqueue_capture(&pool, 1, &first),
+        enqueue_capture(&pool, 1, &next)
+    );
+    let (a, created) = a.unwrap();
+    let (b, other_created) = b.unwrap();
+    assert_ne!(created, other_created);
+    assert_eq!(a.task_id, b.task_id);
+    assert_eq!(a.artifact_id.as_ref(), Some(&first.artifact_id));
+    assert!(enqueue_capture(&pool, 2, &next).await.is_err());
+    assert!(get(&pool, 2, &a.task_id).await.is_err());
+    next.task_id = id();
+    next.endpoints.target_instance_id = id();
+    assert!(enqueue_capture(&pool, 1, &next).await.unwrap().1);
+    next.task_id = id();
+    next.endpoints = first.endpoints.clone();
+    next.endpoints.source_instance_id = id();
+    assert!(enqueue_capture(&pool, 1, &next).await.unwrap().1);
+    next.task_id = id();
+    next.endpoints = first.endpoints.clone();
+    next.artifact_id = id();
+    assert!(enqueue_capture(&pool, 1, &next).await.unwrap().1);
+    next.task_id = a.task_id.clone();
+    assert!(enqueue_capture(&pool, 1, &next).await.is_err());
+    suite_imports::set_capture_metadata(&pool, &a.task_id, 44, "veydeck-80-1.pcap")
+        .await
+        .unwrap();
+    begin(&pool, &a.task_id).await.unwrap();
+    progress(&pool, &a.task_id, 44, true).await.unwrap();
+    finish(&pool, &a.task_id, Ok(id())).await.unwrap();
+    next.artifact_id = first.artifact_id;
+    let replay = enqueue_capture(&pool, 1, &next).await.unwrap();
+    assert!(!replay.1);
+    assert_eq!(replay.0.status, TrafficImportStatus::Completed);
+    next.task_id = id();
+    assert!(enqueue_capture(&pool, 1, &next).await.unwrap().1);
+}

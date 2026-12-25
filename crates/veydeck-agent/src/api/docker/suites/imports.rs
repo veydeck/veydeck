@@ -26,6 +26,9 @@ use veydeck_contracts::{
     files::{CreateTrafficImport, FileEntryDetail, FileEntryKind},
 };
 
+mod simulation;
+pub(crate) use simulation::{create_capture, lookup_captures};
+
 const SUITE_ID: &str = "veydeck.packet";
 const MAX_CAPTURE_BYTES: u64 = 512 * 1024 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(2);
@@ -66,15 +69,31 @@ pub(crate) async fn cancel(
 
 /// 在节点上固定实际运行的流量解析实例，不接受任意服务地址和入口。
 async fn target(pool: &DbPool, request: &CreateTrafficImport) -> ApiResult<SuiteAgentMetadata> {
-    validate_project_name(&request.target_project)?;
-    let metadata = read_suite_metadata(&request.target_project).await?;
+    endpoint(
+        pool,
+        &request.target_project,
+        &request.target_instance_id,
+        SUITE_ID,
+    )
+    .await
+}
+
+/// 将安装记录与本机元数据、期望状态和 HTTPS 入口逐项核对。
+async fn endpoint(
+    pool: &DbPool,
+    project: &str,
+    instance: &str,
+    suite: &str,
+) -> ApiResult<SuiteAgentMetadata> {
+    validate_project_name(project)?;
+    let metadata = read_suite_metadata(project).await?;
     let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM suite_lifecycle WHERE project_name=? AND desired_state='enabled')")
-        .bind(&request.target_project).fetch_one(pool).await?;
+        .bind(project).fetch_one(pool).await?;
     if !enabled
         || !metadata.entry_https
-        || metadata.suite_id != SUITE_ID
-        || metadata.instance_id != request.target_instance_id
-        || metadata.compose_project_name != request.target_project
+        || metadata.suite_id != suite
+        || metadata.instance_id != instance
+        || metadata.compose_project_name != project
         || !metadata
             .app_entries
             .iter()
@@ -219,22 +238,50 @@ async fn upload_file(
             "Capture file changed",
         ));
     }
+    let source_pool = pool.clone();
+    let source_request = request.clone();
+    let reader = tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024);
+    upload_stream(
+        pool,
+        &request.task_id,
+        size,
+        client,
+        &detail.summary.name,
+        Body::from_stream(reader),
+        async move {
+            source(&source_pool, &source_request).await?;
+            verify_target.await
+        },
+    )
+    .await
+}
+
+/// 两种来源共用有界流、进度、提交边界和回执检查。
+async fn upload_stream(
+    pool: &DbPool,
+    task_id: &str,
+    size: u64,
+    client: reqwest::RequestBuilder,
+    name: &str,
+    body: Body,
+    verify_target: impl std::future::Future<Output = ApiResult<()>> + Send + 'static,
+) -> ApiResult<String> {
     let boundary = format!("veydeck-{}", Uuid::now_v7());
-    let filename = detail.summary.name.replace(['\r', '\n', '"', '\\'], "_");
+    let filename = name.replace(['\r', '\n', '"', '\\'], "_");
     let start = Bytes::from(format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
     ));
     let end = Bytes::from(format!("\r\n--{boundary}--\r\n"));
-    let reader = tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024);
+    let reader = body.into_data_stream();
     let tracker = pool.clone();
-    let id = request.task_id.clone();
+    let id = task_id.to_owned();
     let chunks = futures_util::stream::try_unfold(
         (reader, 0u64, tracker, id),
         |(mut reader, sent, pool, id)| async move {
             let Some(chunk) = reader.next().await else {
                 return Ok::<_, io::Error>(None);
             };
-            let chunk = chunk?;
+            let chunk = chunk.map_err(io::Error::other)?;
             let next = sent + chunk.len() as u64;
             if next / (1024 * 1024) != sent / (1024 * 1024) {
                 progress(&pool, &id, next, false)
@@ -245,12 +292,10 @@ async fn upload_file(
         },
     );
     let verify_pool = pool.clone();
-    let task_id = request.task_id.clone();
-    let request = request.clone();
+    let commit_id = task_id.to_owned();
     let body = capture_multipart_body(Body::from_stream(chunks), size, start, end, async move {
-        source(&verify_pool, &request).await?;
         verify_target.await?;
-        progress(&verify_pool, &request.task_id, size, true).await
+        progress(&verify_pool, &commit_id, size, true).await
     });
     let response = client
         .header(
@@ -264,7 +309,7 @@ async fn upload_file(
         .map_err(|_| ApiError::validation("Traffic import interrupted; check source and target"))?;
     let import_id = read_result(response).await?;
     // 目标若未读完整个请求就提前返回成功，不得把未校验的传输标成完成。
-    if !suite_imports::committing(pool, &task_id).await? {
+    if !suite_imports::committing(pool, task_id).await? {
         return Err(ApiError::validation(
             "Import response received before commit",
         ));

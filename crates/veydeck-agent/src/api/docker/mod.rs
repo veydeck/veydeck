@@ -331,6 +331,11 @@ pub fn docker_router() -> Router<Arc<AppState>> {
         .route("/suites/storage", get(suites::diagnostics::storage))
         .route("/suites/upgrade-https", post(suites::upgrade::upgrade))
         .route("/suites/install-https", post(suites::install_suite))
+        .route(
+            "/capture-imports/lookup",
+            post(suites::imports::lookup_captures),
+        )
+        .route("/capture-imports", post(suites::imports::create_capture))
         .route("/traffic-imports", post(suites::imports::create))
         .route("/traffic-imports/active", get(suites::imports::active))
         .route("/traffic-import/{id}/detail", get(suites::imports::detail))

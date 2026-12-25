@@ -6,10 +6,144 @@ use crate::models::{
     suites::{SuiteInstanceSummary, fetch_instance_by_suite_and_node},
 };
 use serde::Serialize;
+use veydeck_contracts::files::{CaptureEndpoints, CaptureImport, CaptureLookup};
 use veydeck_contracts::files::{CreateTrafficImport, TrafficImportStatus, TrafficImportTask};
 
 const SUITE_ID: &str = "veydeck.packet";
 const BASE: &str = "/api/v1/agent/docker";
+
+/// 宿主只允许窗口请求本节点的成品，安装项目名和目标入口均由主控解析。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CaptureSelection {
+    source_instance_id: String,
+    artifact_id: String,
+    task_id: String,
+}
+
+/// 一个窗口的成品状态一次批量查询。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CaptureQuery {
+    source_instance_id: String,
+    artifacts: Vec<String>,
+}
+
+/// 按节点和套件身份绑定来源，不信任浏览器的项目名或目标 URL。
+async fn simulation(
+    pool: &crate::state::DbPool,
+    node: &str,
+    id: &str,
+) -> ApiResult<SuiteInstanceSummary> {
+    fetch_instance_by_suite_and_node(pool, "veydeck.protocol-simulation", node)
+        .await?
+        .filter(|s| s.instance_id == id && s.status == "enabled" && s.node_id == node)
+        .ok_or(ApiError::ForbiddenResource)
+}
+
+/// 仅将从数据库确定的安装身份发送给节点。
+fn capture_endpoints(
+    source: SuiteInstanceSummary,
+    target: SuiteInstanceSummary,
+) -> CaptureEndpoints {
+    CaptureEndpoints {
+        source_instance_id: source.instance_id,
+        source_project: source.compose_project_name,
+        target_instance_id: target.instance_id,
+        target_project: target.compose_project_name,
+    }
+}
+
+/// 区分未安装、停用和入口故障，目标实例不对套件前端暴露。
+pub(super) async fn lookup_captures(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    admin: AuthenticatedAdmin,
+    headers: HeaderMap,
+    Json(input): Json<CaptureQuery>,
+) -> ApiResult<Response> {
+    let pool = &state.metadata_db;
+    let source = simulation(pool, &node, &input.source_instance_id).await?;
+    let response = |status: &str, artifacts: Vec<String>| {
+        ApiResponse::success_with_raw(
+            "Capture availability",
+            Some(json!({"status":status,"artifacts":artifacts})),
+        )
+        .into_response()
+    };
+    let Some(target) = fetch_instance_by_suite_and_node(pool, SUITE_ID, &node).await? else {
+        return Ok(response("missing", vec![]));
+    };
+    if target.status != "enabled" {
+        return Ok(response(
+            if target.status == "disabled" {
+                "disabled"
+            } else {
+                "unavailable"
+            },
+            vec![],
+        ));
+    }
+    if input.artifacts.len() > 256 {
+        return Err(ApiError::validation("Too many capture IDs"));
+    }
+    let artifacts = input
+        .artifacts
+        .iter()
+        .map(|id| task_id(id))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let Ok((target, _)) = resolve_target(pool, &node, None).await else {
+        return Ok(response("unavailable", vec![]));
+    };
+    let payload = CaptureLookup {
+        endpoints: capture_endpoints(source, target),
+        artifacts,
+    };
+    let (client, _) = node_client(&state, &node).await?;
+    let result: ApiResult<std::collections::HashMap<String, String>> = client
+        .post_domain_with_operation_context(
+            &format!("{BASE}/capture-imports/lookup"),
+            &payload,
+            &operation_context(&admin, &headers)?,
+        )
+        .await;
+    Ok(match result {
+        Ok(found) => response("ready", found.into_keys().collect()),
+        Err(_) => response("unavailable", vec![]),
+    })
+}
+
+/// 提交时重新验证来源、目标及操作者，导入完成后沿用任务中心的打开逻辑。
+pub(super) async fn create_capture(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    admin: AuthenticatedAdmin,
+    headers: HeaderMap,
+    Json(input): Json<CaptureSelection>,
+) -> ApiResult<Response> {
+    let context = operation_context(&admin, &headers)?;
+    let pool = &state.metadata_db;
+    let source = simulation(pool, &node, &input.source_instance_id).await?;
+    let (target, _) = resolve_target(pool, &node, None).await?;
+    let payload = CaptureImport {
+        endpoints: capture_endpoints(source, target),
+        task_id: task_id(&input.task_id)?,
+        artifact_id: task_id(&input.artifact_id)?,
+    };
+    let (client, _) = node_client(&state, &node).await?;
+    let task: TrafficImportTask = client
+        .post_domain_with_operation_context(&format!("{BASE}/capture-imports"), &payload, &context)
+        .await?;
+    file_task_audit::register_import(pool, &node, &task.task_id, &context).await;
+    if task.status.is_terminal() {
+        return import_response(pool, &node, &headers, task).await;
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        ApiResponse::success_with_raw("Capture accepted", Some(task)),
+    )
+        .into_response())
+}
 
 /// 仅接收文件管理器的选中版本，目标实例由主控查询并固定。
 #[derive(Deserialize)]
@@ -265,6 +399,41 @@ mod tests {
         };
         insert_instance(&pool, &instance).await.unwrap();
         sqlx::query("INSERT INTO suite_app_entries (app_id, suite_instance_id, node_id, app_entry_id, title, icon, entry_type, entry_target) VALUES ('packet-app', 'packet-instance', 'node-a', 'main', '流量解析', '/icon.png', 'proxied_web', '/suite/')").execute(&pool).await.unwrap();
+        assert!(
+            simulation(&pool, "node-a", "packet-instance")
+                .await
+                .is_err()
+        );
+        let mut sim_manifest = manifest;
+        sim_manifest.metadata.suite_id = "veydeck.protocol-simulation".into();
+        sim_manifest.metadata.slug = "protocol-simulation".into();
+        let source_package = import_package(
+            &pool,
+            &sim_manifest,
+            &SuitePackageSnapshot { files: vec![] },
+            "source-checksum",
+        )
+        .await
+        .unwrap();
+        let source = SuiteInstanceSummary {
+            package_id: source_package,
+            instance_id: "sim-instance".into(),
+            suite_id: "veydeck.protocol-simulation".into(),
+            compose_project_name: "sim".into(),
+            ..instance.clone()
+        };
+        insert_instance(&pool, &source).await.unwrap();
+        assert!(simulation(&pool, "node-a", "sim-instance").await.is_ok());
+        assert!(simulation(&pool, "node-b", "sim-instance").await.is_err());
+        assert!(
+            simulation(&pool, "node-a", "previous-instance")
+                .await
+                .is_err()
+        );
+        update_instance_status(&pool, "sim-instance", "disabled", None)
+            .await
+            .unwrap();
+        assert!(simulation(&pool, "node-a", "sim-instance").await.is_err());
         assert!(resolve_target(&pool, "local", None).await.is_err());
         assert!(resolve_target(&pool, "node-b", None).await.is_err());
         let (target, app) = resolve_target(&pool, "node-a", None).await.unwrap();
@@ -277,6 +446,8 @@ mod tests {
                 "node-a",
                 &HeaderMap::new(),
                 TrafficImportTask {
+                    source_instance_id: None,
+                    artifact_id: None,
                     task_id: uuid::Uuid::now_v7().to_string(),
                     path: "/capture.pcap".into(),
                     target_instance_id: instance_id.into(),

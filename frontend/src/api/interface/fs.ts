@@ -161,6 +161,8 @@ export interface FileTransfer {
 
 /** 节点内流量导入快照；只有完成后且目标实例仍可用时才附带入口。 */
 export interface TrafficImportTask {
+  sourceInstanceId?: string | null
+  artifactId?: string | null
   taskId: string
   path: string
   targetInstanceId: string

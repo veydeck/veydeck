@@ -14,9 +14,16 @@ const mocks = vi.hoisted(() => ({
   info: vi.fn(),
   error: vi.fn(),
   openSuite: vi.fn(),
+  focus: vi.fn(),
+  windows: [] as unknown[],
 }))
 vi.mock('@/stores/window-manager', () => ({
-  useWindowManagerStore: () => ({ openWindow: vi.fn(), openWindowWithPayload: mocks.openSuite }),
+  useWindowManagerStore: () => ({
+    openWindow: vi.fn(),
+    openWindowWithPayload: mocks.openSuite,
+    openWindows: mocks.windows,
+    focusWindow: mocks.focus,
+  }),
 }))
 vi.mock('@/api/modules/fs', () => ({ fsApi: { forNode: mocks.forNode } }))
 vi.mock('@/stores/node', () => ({ useNodeStore: () => ({ nodes: mocks.nodes }) }))
@@ -63,6 +70,7 @@ describe('task center', () => {
   let client: ReturnType<typeof createClient>
   function createClient() {
     return {
+      createCaptureImport: vi.fn(),
       createTrafficImport: vi
         .fn()
         .mockImplementation(({ taskId }) => Promise.resolve(ok(importSnapshot(taskId)))),
@@ -90,6 +98,7 @@ describe('task center', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.clearAllMocks()
+    mocks.windows.length = 0
     setActivePinia(createPinia())
     client = createClient()
     mocks.forNode.mockReturnValue(client)
@@ -127,6 +136,41 @@ describe('task center', () => {
         : {}),
     }
   }
+
+  it('成品提交合并至实际任务，完成后恢复原窗口且不刷新 iframe', async () => {
+    const existing = {
+      id: 'packet-app',
+      isMinimized: true,
+      payload: {
+        nodeId: 'a',
+        suiteInstanceId: 'packet-instance',
+        appEntryId: 'main',
+        url: '/suite/?pcapId=previous',
+      },
+    }
+    mocks.windows.push(existing)
+    const source = { artifactId: 'artifact', sourceInstanceId: 'sim' }
+    client.createCaptureImport.mockResolvedValue(ok({ ...importSnapshot('shared'), ...source }))
+    await center.sendCapture('a', 'sim', 'artifact')
+    await center.sendCapture('a', 'sim', 'artifact')
+    expect(center.tasks).toHaveLength(1)
+    expect(center.tasks[0]).toMatchObject({ ...source, serverId: 'shared' })
+    expect(client.createCaptureImport).toHaveBeenCalledWith({
+      ...source,
+      taskId: expect.any(String),
+    })
+    client.trafficImportDetail.mockResolvedValue(
+      ok({ ...importSnapshot('shared', 'completed'), ...source }),
+    )
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(mocks.openSuite).not.toHaveBeenCalled()
+    expect(mocks.focus).toHaveBeenCalledExactlyOnceWith('packet-app')
+    expect(existing).toMatchObject({
+      isMinimized: false,
+      payload: { pcapId: 'new-capture', url: '/suite/?pcapId=previous' },
+    })
+    expect(sessionStorage.getItem('veydeck.pendingTrafficImports')).toBeNull()
+  })
 
   it('同一文件只提交一次，按节点进度更新，断线恢复后只打开一次原实例', async () => {
     void center.sendToTrafficAnalysis('a', entry)

@@ -463,6 +463,8 @@ impl TrafficImportStatus {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficImportTask {
+    pub source_instance_id: Option<String>,
+    pub artifact_id: Option<String>,
     pub task_id: String,
     pub path: String,
     pub target_instance_id: String,
@@ -472,4 +474,31 @@ pub struct TrafficImportTask {
     pub import_id: Option<String>,
     pub error_summary: Option<String>,
     pub created_at: String,
+}
+
+/// 主控按同一节点的安装记录绑定两端，禁止客户端自行指定入口或路径。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureEndpoints {
+    pub source_instance_id: String,
+    pub source_project: String,
+    pub target_instance_id: String,
+    pub target_project: String,
+}
+
+/// 按来源批量查询目标文件库，仅返回仍有原件的记录。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureLookup {
+    pub endpoints: CaptureEndpoints,
+    pub artifacts: Vec<String>,
+}
+
+/// 异步导入通过成品标识定位不可变文件，实际大小由来源返回。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureImport {
+    pub endpoints: CaptureEndpoints,
+    pub artifact_id: String,
+    pub task_id: String,
 }

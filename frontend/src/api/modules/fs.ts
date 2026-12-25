@@ -48,6 +48,16 @@ const createScopedFsApi = (nodeId: string) => ({
       },
       options,
     ),
+  lookupCaptures: (sourceInstanceId: string, artifacts: string[]) =>
+    http.post<{ status: 'missing' | 'disabled' | 'unavailable' | 'ready'; artifacts: string[] }>(
+      nodePath(nodeId, 'capture-imports/lookup'),
+      { sourceInstanceId, artifacts },
+    ),
+  createCaptureImport: (payload: {
+    taskId: string
+    sourceInstanceId: string
+    artifactId: string
+  }) => http.post<TrafficImportTask>(nodePath(nodeId, 'capture-imports'), payload),
   createTrafficImport: (payload: { taskId: string; path: string; revision: string }) =>
     http.post<TrafficImportTask>(nodePath(nodeId, 'traffic-imports'), payload),
   activeTrafficImports: () =>

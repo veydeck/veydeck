@@ -71,6 +71,14 @@ pub fn file_router() -> Router<Arc<AppState>> {
         .route("/{node_id}/files/home", get(home))
         .route("/{node_id}/files/list", get(list))
         .route("/{node_id}/file/detail", get(detail))
+        .route(
+            "/{node_id}/capture-imports/lookup",
+            post(traffic_analysis::lookup_captures),
+        )
+        .route(
+            "/{node_id}/capture-imports",
+            post(traffic_analysis::create_capture),
+        )
         .route("/{node_id}/traffic-imports", post(traffic_analysis::create))
         .route(
             "/{node_id}/traffic-imports/active",

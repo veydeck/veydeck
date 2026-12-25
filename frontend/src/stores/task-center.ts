@@ -22,6 +22,8 @@ import i18n from '@/i18n'
 export type TaskCategory = 'files' | 'other'
 /** 任务中心统一摘要，服务端状态保留原有语义。 */
 export interface CenterTask {
+  sourceInstanceId?: string
+  artifactId?: string
   id: string
   category: TaskCategory
   kind: 'upload' | 'download' | 'copy' | 'move' | 'remove' | 'trafficAnalysis'
@@ -330,6 +332,19 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       useToastStore().error(i18n.global.t('fileBrowser.trafficEntryUnavailable'))
       return
     }
+    const manager = useWindowManagerStore()
+    const existing = manager.openWindows?.find((item) => item.id === app.appId)
+    if (
+      existing?.payload?.nodeId === nodeId &&
+      existing.payload.suiteInstanceId === app.suiteInstanceId &&
+      existing.payload.appEntryId === 'main'
+    ) {
+      // 保持 iframe 地址和窗口几何信息不变，通过消息切换已导入的文件。
+      existing.payload = { ...existing.payload, pcapId: importId, selectionId: crypto.randomUUID() }
+      existing.isMinimized = false
+      manager.focusWindow(existing.id)
+      return
+    }
     const url = new URL(app.entryTarget, window.location.origin)
     url.searchParams.set('pcapId', importId)
     useWindowManagerStore().openWindowWithPayload(
@@ -362,6 +377,8 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     const failed = source.status === 'failed'
     Object.assign(task, {
       serverId: source.taskId,
+      sourceInstanceId: source.sourceInstanceId ?? undefined,
+      artifactId: source.artifactId ?? undefined,
       path: source.path,
       name: source.path.split('/').pop() || source.path,
       status: source.status === 'committing' ? 'running' : source.status,
@@ -411,6 +428,55 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     applyImport(record, source)
     if (isTaskActive(record)) track(record)
     else finish(record)
+  }
+
+  /** 只跟踪当前标签页主动打开的成品。Agent 合并并发请求后，改用实际任务 ID。 */
+  async function sendCapture(nodeId: string, sourceInstanceId: string, artifactId: string) {
+    const generation = session
+    const taskId = crypto.randomUUID()
+    let pendingId: string = taskId
+    pendingImports.set(taskId, nodeId)
+    savePendingImports()
+    try {
+      const client = fsApi.forNode(nodeId)
+      let result = await client.createCaptureImport({ taskId, sourceInstanceId, artifactId })
+      if (generation !== session) return
+      if (!result.success && (result.code === -1 || result.code >= 500)) {
+        result = await client.trafficImportDetail(taskId)
+      }
+      if (generation !== session) return
+      const source = result.data
+      if (
+        !result.success ||
+        !source ||
+        source.artifactId !== artifactId ||
+        source.sourceInstanceId !== sourceInstanceId
+      )
+        throw new Error(result.message || i18n.global.t('fileBrowser.operationFailed'))
+      pendingImports.delete(taskId)
+      pendingId = source.taskId
+      pendingImports.set(pendingId, nodeId)
+      savePendingImports()
+      const existing = tasks.value.find(
+        (item) =>
+          item.nodeId === nodeId &&
+          item.serverId === source.taskId &&
+          item.kind === 'trafficAnalysis',
+      )
+      if (!existing) registerImport(nodeId, source)
+      else if (!isTaskActive(existing)) {
+        // 受理回执可能比发现任务的轮询更晚，按最新快照打开，避免回退终态。
+        const latest = await client.trafficImportDetail(source.taskId)
+        if (generation !== session) return
+        if (latest.success && latest.data) applyImport(existing, latest.data)
+        else throw new Error(latest.message)
+      }
+    } catch (error) {
+      if (generation !== session) return
+      pendingImports.delete(pendingId)
+      savePendingImports()
+      useToastStore().error(error instanceof Error ? error.message : String(error))
+    }
   }
 
   /** 先创建本地占位，节点受理后由独立任务接管执行。 */
@@ -832,6 +898,7 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     subscribeOperation,
     submitUpload,
     sendToTrafficAnalysis,
+    sendCapture,
     registerOperation,
     captureSession,
     isCurrentSession,
