@@ -63,7 +63,12 @@ describe('task center', () => {
   let client: ReturnType<typeof createClient>
   function createClient() {
     return {
-      sendToTrafficAnalysis: vi.fn(),
+      createTrafficImport: vi
+        .fn()
+        .mockImplementation(({ taskId }) => Promise.resolve(ok(importSnapshot(taskId)))),
+      activeTrafficImports: vi.fn().mockResolvedValue(ok([])),
+      trafficImportDetail: vi.fn(),
+      cancelTrafficImport: vi.fn(),
       activeTasks: vi.fn().mockResolvedValue(ok([])),
       activeTransfers: vi.fn().mockResolvedValue(ok([])),
       taskDetail: vi.fn(),
@@ -95,45 +100,67 @@ describe('task center', () => {
     vi.useRealTimers()
   })
 
-  it('发送抓包归入其他任务，导入成功后携带记录 ID 打开同节点套件', async () => {
-    const pending =
-      deferred<ReturnType<typeof ok<{ app: Record<string, unknown>; importId: string }>>>()
-    client.sendToTrafficAnalysis.mockReturnValue(pending.promise)
-    const entry = { name: 'capture.PCAPNG', path: '/capture.PCAPNG', sizeBytes: 100 }
-    center.sendToTrafficAnalysis('a', entry)
-    center.sendToTrafficAnalysis('a', entry)
-    expect(client.sendToTrafficAnalysis).toHaveBeenCalledTimes(1)
-    expect(mocks.forNode).toHaveBeenLastCalledWith('a')
-    expect(center.tasks).toHaveLength(1)
-    expect(center.tasks[0]).toMatchObject({
-      category: 'other',
-      kind: 'trafficAnalysis',
-      status: 'running',
-      stage: 'sendingToTrafficAnalysis',
-    })
-    await center.cancel(center.tasks[0]!.id)
-    expect(client.cancelTask).not.toHaveBeenCalled()
-    pending.resolve(
-      ok({
-        importId: 'new-capture',
-        app: {
-          appId: 'packet-app',
-          nodeId: 'a',
-          suiteInstanceId: 'packet-instance',
-          appEntryId: 'main',
-          entryTarget: '/suite/',
-          title: '流量解析',
-          icon: '/icon.png',
-        },
-      }),
-    )
+  const entry = { name: 'capture.PCAPNG', path: '/capture.PCAPNG', revision: 'v1', sizeBytes: 100 }
+  /** 模拟已固定目标实例的导入快照。 */
+  function importSnapshot(taskId: string, status = 'running') {
+    return {
+      taskId,
+      status,
+      path: entry.path,
+      totalBytes: 100,
+      transferredBytes: status === 'completed' ? 100 : 42,
+      targetInstanceId: 'packet-instance',
+      createdAt: new Date().toISOString(),
+      ...(status === 'completed'
+        ? {
+            importId: 'new-capture',
+            app: {
+              appId: 'packet-app',
+              nodeId: 'a',
+              suiteInstanceId: 'packet-instance',
+              appEntryId: 'main',
+              entryTarget: '/suite/',
+              title: '流量解析',
+              icon: '/icon.png',
+            },
+          }
+        : {}),
+    }
+  }
+
+  it('同一文件只提交一次，按节点进度更新，断线恢复后只打开一次原实例', async () => {
+    void center.sendToTrafficAnalysis('a', entry)
+    void center.sendToTrafficAnalysis('a', entry)
     await flushPromises()
+    expect(client.createTrafficImport).toHaveBeenCalledTimes(1)
+    const taskId = client.createTrafficImport.mock.calls[0]![0].taskId
+    expect(client.createTrafficImport).toHaveBeenCalledWith({
+      taskId,
+      path: entry.path,
+      revision: 'v1',
+    })
+    expect(center.tasks[0]).toMatchObject({
+      kind: 'trafficAnalysis',
+      category: 'other',
+      execution: 'server',
+      status: 'running',
+      progress: 42,
+    })
+    expect(center.hasBrowserUploads).toBe(false)
+    client.trafficImportDetail
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(ok(importSnapshot(taskId, 'completed')))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(center.tasks[0]?.connectionError).toBe('offline')
+    expect(mocks.openSuite).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(4000)
     expect(center.tasks[0]).toMatchObject({
       status: 'completed',
       progress: 100,
       transferredBytes: 100,
       completedFiles: 1,
     })
+    expect(mocks.openSuite).toHaveBeenCalledTimes(1)
     expect(mocks.openSuite).toHaveBeenCalledWith(
       'suite-web-app',
       expect.objectContaining({
@@ -142,12 +169,79 @@ describe('task center', () => {
       }),
       expect.objectContaining({ instanceId: 'packet-app', nodeId: 'a' }),
     )
-    expect(mocks.info).not.toHaveBeenCalled()
   })
-  it('导入失败保留其他任务错误，清空会话后旧请求不能打开套件', async () => {
-    client.sendToTrafficAnalysis.mockResolvedValue({ success: false, message: '套件已停用' })
-    center.sendToTrafficAnalysis('a', { name: 'a.pcap', path: '/a.pcap' })
+
+  it('提交回执丢失时按原任务 ID 恢复，不重复发送文件', async () => {
+    client.createTrafficImport.mockResolvedValue({ success: false, code: -1 })
+    await center.sendToTrafficAnalysis('a', entry)
+    const taskId = client.createTrafficImport.mock.calls[0]![0].taskId
+    client.trafficImportDetail.mockResolvedValue(ok(importSnapshot(taskId, 'completed')))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(client.trafficImportDetail).toHaveBeenCalledWith(taskId)
+    expect(client.createTrafficImport).toHaveBeenCalledTimes(1)
+    expect(mocks.openSuite).toHaveBeenCalledTimes(1)
+    expect(center.activeCount).toBe(0)
+  })
+
+  it('恢复未完成的导入时保留任务，短暂查询失败不影响其他文件任务', async () => {
+    sessionStorage.setItem('veydeck.pendingTrafficImports', JSON.stringify([['a1', 'a']]))
+    client.activeTasks.mockResolvedValueOnce(ok([operation('existing')]))
+    client.trafficImportDetail.mockRejectedValueOnce(new Error('offline'))
+    center.start()
     await flushPromises()
+    expect(center.tasks.some((task) => task.serverId === 'existing')).toBe(true)
+    expect(center.discoveryIncomplete).toBe(true)
+    client.trafficImportDetail.mockResolvedValue(ok(importSnapshot('a1', 'completed')))
+    await center.discover()
+    expect(mocks.openSuite).toHaveBeenCalledTimes(1)
+    expect(center.discoveryIncomplete).toBe(false)
+  })
+
+  it('发现其他窗口的导入后按节点取消，不调用文件操作取消接口', async () => {
+    client.activeTrafficImports.mockResolvedValueOnce(ok([importSnapshot('a1')]))
+    await center.discover()
+    client.cancelTrafficImport.mockResolvedValue(ok(importSnapshot('a1', 'cancelled')))
+    await center.cancel(center.tasks[0]!.id)
+    expect(client.cancelTrafficImport).toHaveBeenCalledWith('a1')
+    expect(client.cancelTask).not.toHaveBeenCalled()
+    expect(center.tasks[0]?.status).toBe('cancelled')
+    expect(mocks.openSuite).not.toHaveBeenCalled()
+  })
+
+  it('刷新时补查已完成的导入，目标被替换后不打开新实例', async () => {
+    sessionStorage.setItem('veydeck.pendingTrafficImports', JSON.stringify([['a1', 'a']]))
+    const done = importSnapshot('a1', 'completed')
+    client.trafficImportDetail.mockResolvedValue(
+      ok({ ...done, app: { ...done.app, suiteInstanceId: 'replacement' } }),
+    )
+    center.start()
+    await flushPromises()
+    expect(center.tasks[0]?.status).toBe('completed')
+    expect(mocks.openSuite).not.toHaveBeenCalled()
+    expect(sessionStorage.getItem('veydeck.pendingTrafficImports')).toBeNull()
+  })
+
+  it('提交阶段禁止取消，登出后不处理已返回的任务结果', async () => {
+    await center.sendToTrafficAnalysis('a', entry)
+    const taskId = center.tasks[0]!.serverId!
+    client.trafficImportDetail.mockResolvedValueOnce(ok(importSnapshot(taskId, 'committing')))
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(center.tasks[0]?.stage).toBe('committing')
+    await center.cancel(center.tasks[0]!.id)
+    expect(client.cancelTrafficImport).not.toHaveBeenCalled()
+    const pending = deferred<ReturnType<typeof ok<unknown>>>()
+    client.trafficImportDetail.mockReturnValue(pending.promise)
+    await vi.advanceTimersByTimeAsync(1000)
+    center.reset()
+    pending.resolve(ok(importSnapshot(taskId, 'completed')))
+    await flushPromises()
+    expect(center.tasks).toHaveLength(0)
+    expect(mocks.openSuite).not.toHaveBeenCalled()
+  })
+
+  it('提交失败保留错误，不打开解析窗口', async () => {
+    client.createTrafficImport.mockResolvedValue({ success: false, message: '套件已停用' })
+    await center.sendToTrafficAnalysis('a', entry)
     expect(center.tasks[0]).toMatchObject({
       category: 'other',
       status: 'failed',
@@ -155,14 +249,6 @@ describe('task center', () => {
       failedFiles: 1,
     })
     expect(mocks.error).toHaveBeenCalledWith('套件已停用')
-    expect(mocks.openSuite).not.toHaveBeenCalled()
-    const pending = deferred<ReturnType<typeof ok<unknown>>>()
-    client.sendToTrafficAnalysis.mockReturnValue(pending.promise)
-    center.sendToTrafficAnalysis('a', { name: 'b.pcap', path: '/b.pcap' })
-    center.reset()
-    pending.resolve(ok({ importId: 'old', app: { nodeId: 'a', entryTarget: '/suite/' } }))
-    await flushPromises()
-    expect(center.tasks).toHaveLength(0)
     expect(mocks.openSuite).not.toHaveBeenCalled()
   })
   it('同节点 FIFO、跨节点并行，窗口展示不影响上传', async () => {

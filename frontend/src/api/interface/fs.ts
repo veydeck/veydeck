@@ -158,3 +158,17 @@ export interface FileTransfer {
   updatedAt: string
   expiresAt: string
 }
+
+/** 节点内流量导入快照；只有完成后且目标实例仍可用时才附带入口。 */
+export interface TrafficImportTask {
+  taskId: string
+  path: string
+  targetInstanceId: string
+  status: 'queued' | 'running' | 'committing' | 'completed' | 'failed' | 'cancelled'
+  totalBytes: number
+  transferredBytes: number
+  importId?: string | null
+  errorSummary?: string | null
+  createdAt: string
+  app?: import('./apps').AppItem | null
+}

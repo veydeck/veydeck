@@ -388,6 +388,23 @@ impl NodeRuntimeClient {
         decode_domain_response(path, response).await
     }
 
+    /// 读取由 Agent 按提交人隔离的资源，身份仅来自主控会话。
+    pub async fn get_domain_with_operation_context<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        context: &AgentOperationContext,
+    ) -> ApiResult<T> {
+        let request = apply_operation_context(
+            self.authorize(self.client.get(self.build_uri(path))),
+            "user",
+            Some(context.actor_user_id),
+            &context.actor_name,
+            Some(&context.client_ip),
+            &context.trace_id,
+        );
+        decode_domain_response(path, self.execute(request).await?).await
+    }
+
     /// 携带可信用户上下文更新领域资源。
     pub async fn put_domain_with_operation_context<T: DeserializeOwned, B: Serialize>(
         &self,

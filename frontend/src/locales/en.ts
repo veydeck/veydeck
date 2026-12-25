@@ -1592,6 +1592,7 @@ const en = {
         file_create: 'Create file',
         file_content_update: 'Save file',
         directory_create: 'Create directory',
+        file_send_to_traffic_analysis: 'Send to Traffic Analyzer',
         file_task_submitted: 'Submit file task',
         file_task_succeeded: 'File task completed',
         file_task_failed: 'File task failed',

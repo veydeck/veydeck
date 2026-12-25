@@ -1,5 +1,4 @@
 import http from '@/api'
-import type { AppItem } from '../interface/apps'
 import type { AxiosProgressEvent } from 'axios'
 import type {
   CreateFileOperationTaskRequest,
@@ -9,6 +8,7 @@ import type {
   FileDocument,
   FileListPage,
   FileOperationTask,
+  TrafficImportTask,
   FileSaveResult,
   FileTransfer,
   FsEntry,
@@ -48,11 +48,18 @@ const createScopedFsApi = (nodeId: string) => ({
       },
       options,
     ),
-  sendToTrafficAnalysis: (path: string) =>
-    http.post<{ app: AppItem; importId: string }>(
-      nodePath(nodeId, 'file/send-to-traffic-analysis'),
-      { path },
-      { timeout: 300000 },
+  createTrafficImport: (payload: { taskId: string; path: string; revision: string }) =>
+    http.post<TrafficImportTask>(nodePath(nodeId, 'traffic-imports'), payload),
+  activeTrafficImports: () =>
+    http.get<TrafficImportTask[]>(nodePath(nodeId, 'traffic-imports/active')),
+  trafficImportDetail: (id: string) =>
+    http.get<TrafficImportTask>(
+      nodePath(nodeId, 'traffic-import/' + encodeURIComponent(id) + '/detail'),
+    ),
+  cancelTrafficImport: (id: string) =>
+    http.post<TrafficImportTask>(
+      nodePath(nodeId, 'traffic-import/' + encodeURIComponent(id) + '/cancel'),
+      {},
     ),
   home: () => http.get<HomeResponse>(nodePath(nodeId, 'files/home')),
   detail: (path: string, options: { signal?: AbortSignal } = {}) =>

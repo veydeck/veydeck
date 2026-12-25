@@ -3,7 +3,7 @@
 use crate::{
     models::{
         logging::{LogModule, PlatformLogLevel},
-        node_runtime_client::NodeRuntimeClient,
+        node_runtime_client::{AgentOperationContext, NodeRuntimeClient},
     },
     services::logging::OperationEventBuilder,
     state::{AppState, DbPool},
@@ -93,8 +93,105 @@ pub async fn register_transfer(pool: &DbPool, audit: NewFileTransferAudit<'_>) {
     }
 }
 
+/// 记录提交身份，主控断线或桌面关闭后仍可核对最终结果。
+pub async fn register_import(pool: &DbPool, node: &str, id: &str, context: &AgentOperationContext) {
+    if let Err(error) = sqlx::query(
+        "INSERT INTO traffic_import_audits(node_id,task_id,user_id,actor_name,client_ip,trace_id)
+        VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+    )
+    .bind(node)
+    .bind(id)
+    .bind(context.actor_user_id)
+    .bind(&context.actor_name)
+    .bind(&context.client_ip)
+    .bind(&context.trace_id)
+    .execute(pool)
+    .await
+    {
+        tracing::error!(%error, %id,"Failed to register traffic import audit");
+    }
+}
+
+/// 只查询任务元数据，目标接收完成、失败、取消分别审计。
+async fn reconcile_imports(state: &AppState) -> ApiResult<()> {
+    use veydeck_contracts::{files::TrafficImportStatus, logging::OperationOutcome};
+    let rows = sqlx::query("SELECT * FROM traffic_import_audits ORDER BY created_at")
+        .fetch_all(&state.metadata_db)
+        .await?;
+    for row in rows {
+        let node: String = row.try_get("node_id")?;
+        let id: String = row.try_get("task_id")?;
+        let context = AgentOperationContext {
+            actor_user_id: row.try_get("user_id")?,
+            actor_name: row.try_get("actor_name")?,
+            client_ip: row.try_get("client_ip")?,
+            trace_id: row.try_get("trace_id")?,
+        };
+        let Ok(client) = NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&node)).await
+        else {
+            continue;
+        };
+        let task =
+            match crate::api::files::traffic_analysis::read_task(&client, &id, &context).await {
+                Ok(task) if task.status.is_terminal() => Some(task),
+                Err(error) if error.status == axum::http::StatusCode::NOT_FOUND => None,
+                _ => continue,
+            };
+        let outcome = match task.as_ref().map(|t| t.status) {
+            Some(TrafficImportStatus::Completed) => OperationOutcome::Success,
+            Some(TrafficImportStatus::Cancelled) => OperationOutcome::Canceled,
+            _ => OperationOutcome::Failure,
+        };
+        let ip = context
+            .client_ip
+            .parse()
+            .map_err(|_| crate::types::ApiError::internal("Invalid import audit IP"))?;
+        let event =
+            OperationEventBuilder::new(&context.actor_name, "file_send_to_traffic_analysis", ip)
+                .user_id(context.actor_user_id)
+                .module(LogModule::File)
+                .origin_node(&node, None)
+                .target_type("file")
+                .target_id(task.as_ref().map_or(&id, |t| &t.path))
+                .task_id(&id)
+                .trace_id(&context.trace_id)
+                .source("veydeck_api")
+                .request("POST", "/api/v1/node/{node_id}/traffic-imports")
+                .metadata(json!({
+                    "nodeId": node,
+                    "taskId": id,
+                    "result": outcome.as_str(),
+                    "transferredBytes": task.as_ref().map(|t| t.transferred_bytes),
+                }))
+                .outcome(outcome);
+        crate::services::logging::persist_event(event, &state.metadata_db).await?;
+        sqlx::query("DELETE FROM traffic_import_audits WHERE node_id=? AND task_id=?")
+            .bind(node)
+            .bind(id)
+            .execute(&state.metadata_db)
+            .await?;
+    }
+    Ok(())
+}
+
 /// 启动持久化终态协调器。
 pub fn spawn_reconciler(state: Arc<AppState>) {
+    // 导入协调独立运行，离线节点重连不能推迟其他文件任务的终态审计。
+    let import_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failures = veydeck_api::logging::FailureState::default();
+        loop {
+            interval.tick().await;
+            veydeck_api::observe_job!(
+                failures,
+                reconcile_imports(&import_state).await,
+                "Traffic import audit reconciliation failed",
+                "Traffic import audit reconciliation restored"
+            );
+        }
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         let mut reconcile_once_state = veydeck_api::logging::FailureState::default();

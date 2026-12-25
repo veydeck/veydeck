@@ -1560,6 +1560,7 @@ const zh: typeof en = {
         file_create: '创建文件',
         file_content_update: '保存文件',
         directory_create: '创建目录',
+        file_send_to_traffic_analysis: '发送到流量解析',
         file_task_submitted: '提交文件任务',
         file_task_succeeded: '文件任务完成',
         file_task_failed: '文件任务失败',

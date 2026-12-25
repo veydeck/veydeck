@@ -1,7 +1,12 @@
 /** 桌面会话级任务中心；运行控制与文件引用只保存在内存中。 */
 import { computed, effectScope, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import type { FileOperationTask, FileTransfer, FsEntry } from '@/api/interface/fs'
+import type {
+  FileOperationTask,
+  FileTransfer,
+  FsEntry,
+  TrafficImportTask,
+} from '@/api/interface/fs'
 import { fsApi } from '@/api/modules/fs'
 import {
   createFileUploadRunner,
@@ -53,7 +58,8 @@ export const isTaskActive = (task: CenterTask) => !terminal.has(task.status)
 export function canCancelTask(task: CenterTask) {
   return (
     isTaskActive(task) &&
-    !['download', 'trafficAnalysis'].includes(task.kind) &&
+    task.kind !== 'download' &&
+    (task.kind !== 'trafficAnalysis' || !!task.serverId) &&
     !['cleaningUp', 'completed', 'committing'].includes(task.stage || '')
   )
 }
@@ -104,9 +110,9 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     const now = performance.now()
     for (const task of tasks.value) {
       if (
-        !['upload', 'download'].includes(task.kind) ||
+        !['upload', 'download', 'trafficAnalysis'].includes(task.kind) ||
         !isTaskActive(task) ||
-        !['uploading', 'streaming', 'receiving'].includes(task.status) ||
+        !['uploading', 'streaming', 'receiving', 'running'].includes(task.status) ||
         task.stage === 'committing' ||
         task.connectionError
       ) {
@@ -296,10 +302,121 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     return true
   }
 
-  /** 发送任务由桌面会话持有，窗口关闭后仍完成导入与套件导航。 */
-  function sendToTrafficAnalysis(
+  // 只保存本标签页主动发起的任务 ID。恢复时仍由 Agent 校验身份，不缓存路径和入口。
+  const pendingImports = new Map<string, string>()
+  const storageKey = 'veydeck.pendingTrafficImports'
+
+  /** 禁用会话存储时，当前页面仍跟踪节点任务。 */
+  function savePendingImports() {
+    try {
+      if (pendingImports.size)
+        sessionStorage.setItem(storageKey, JSON.stringify([...pendingImports]))
+      else sessionStorage.removeItem(storageKey)
+    } catch {
+      /* 服务端发现仍然可用。 */
+    }
+  }
+
+  /** 同一标签页只自动打开一次，且必须是原节点上的同一安装实例。 */
+  function openImport(nodeId: string, source: TrafficImportTask) {
+    const { app, importId } = source
+    if (
+      !app?.entryTarget ||
+      !importId ||
+      app.nodeId !== nodeId ||
+      app.suiteInstanceId !== source.targetInstanceId ||
+      app.appEntryId !== 'main'
+    ) {
+      useToastStore().error(i18n.global.t('fileBrowser.trafficEntryUnavailable'))
+      return
+    }
+    const url = new URL(app.entryTarget, window.location.origin)
+    url.searchParams.set('pcapId', importId)
+    useWindowManagerStore().openWindowWithPayload(
+      'suite-web-app',
+      {
+        url: url.href,
+        title: app.title,
+        suiteInstanceId: app.suiteInstanceId,
+        nodeId,
+        appEntryId: app.appEntryId,
+      },
+      {
+        instanceId: app.appId,
+        title: app.title,
+        icon: app.icon,
+        width: app.defaultWidth,
+        height: app.defaultHeight,
+        minWidth: app.minWidth,
+        minHeight: app.minHeight,
+        nodeId,
+        nodeScope: 'explicit-node',
+        nodeSwitchPolicy: 'allow',
+      },
+    )
+  }
+
+  /** 提交结束标记后等待套件确认，确认前进度最多显示 99%。 */
+  function applyImport(task: CenterTask, source: TrafficImportTask) {
+    const complete = source.status === 'completed'
+    const failed = source.status === 'failed'
+    Object.assign(task, {
+      serverId: source.taskId,
+      path: source.path,
+      name: source.path.split('/').pop() || source.path,
+      status: source.status === 'committing' ? 'running' : source.status,
+      stage:
+        source.status === 'committing'
+          ? 'committing'
+          : source.status === 'running'
+            ? 'sendingToTrafficAnalysis'
+            : undefined,
+      totalFiles: 1,
+      completedFiles: complete ? 1 : 0,
+      failedFiles: failed ? 1 : 0,
+      totalBytes: source.totalBytes,
+      transferredBytes: source.transferredBytes,
+      createdAt: source.createdAt,
+      progress: complete
+        ? 100
+        : source.totalBytes
+          ? Math.min(99, Math.floor((source.transferredBytes * 100) / source.totalBytes))
+          : undefined,
+      error: source.errorSummary || undefined,
+      connectionError: undefined,
+    })
+    if (!isTaskActive(task) && pendingImports.get(source.taskId) === task.nodeId) {
+      pendingImports.delete(source.taskId)
+      savePendingImports()
+      if (complete) {
+        try {
+          openImport(task.nodeId, source)
+        } catch {
+          // 打开窗口失败不改变节点已完成的导入结果。
+          useToastStore().error(i18n.global.t('fileBrowser.trafficEntryUnavailable'))
+        }
+      } else if (failed)
+        useToastStore().error(task.error || i18n.global.t('fileBrowser.operationFailed'))
+    }
+  }
+
+  /** 发现其他窗口的活动导入时只展示进度，不抢占其导航。 */
+  function registerImport(nodeId: string, source: TrafficImportTask) {
+    const id = nodeId + ':traffic:' + source.taskId
+    if (tasks.value.some((item) => item.id === id)) return
+    const task = baseTask(nodeId, 'trafficAnalysis', id)
+    task.category = 'other'
+    tasks.value.push(task)
+    const record = tasks.value.find((item) => item.id === id)!
+    applyImport(record, source)
+    if (isTaskActive(record)) track(record)
+    else finish(record)
+  }
+
+  /** 先创建本地占位，节点受理后由独立任务接管执行。 */
+  async function sendToTrafficAnalysis(
     nodeId: string,
-    entry: Pick<FsEntry, 'name' | 'path' | 'sizeBytes'>,
+    entry: Pick<FsEntry, 'name' | 'path' | 'sizeBytes' | 'revision'>,
   ) {
     if (
       tasks.value.some(
@@ -311,68 +428,47 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       )
     )
       return
-    const task = baseTask(nodeId, 'trafficAnalysis', crypto.randomUUID())
+    const taskId = crypto.randomUUID()
+    const id = nodeId + ':traffic:' + taskId
+    const task = baseTask(nodeId, 'trafficAnalysis', id)
     Object.assign(task, {
       category: 'other',
-      status: 'running',
-      stage: 'sendingToTrafficAnalysis',
       name: entry.name,
       path: entry.path,
       totalFiles: 1,
       totalBytes: entry.sizeBytes || 0,
     })
     tasks.value.push(task)
-    const record = tasks.value.find((item) => item.id === task.id)!
+    const record = tasks.value.find((item) => item.id === id)!
     const generation = session
-    void (async () => {
-      try {
-        const result = await fsApi.forNode(nodeId).sendToTrafficAnalysis(entry.path)
-        if (generation !== session) return
-        if (!result.success || !result.data)
-          throw new Error(result.message || i18n.global.t('fileBrowser.operationFailed'))
-        const { app, importId } = result.data
-        if (app.nodeId !== nodeId || !app.entryTarget)
-          throw new Error(i18n.global.t('fileBrowser.operationFailed'))
-        const url = new URL(app.entryTarget, window.location.origin)
-        url.searchParams.set('pcapId', importId)
-        useWindowManagerStore().openWindowWithPayload(
-          'suite-web-app',
-          {
-            url: url.href,
-            title: app.title,
-            suiteInstanceId: app.suiteInstanceId,
-            nodeId,
-            appEntryId: app.appEntryId,
-          },
-          {
-            instanceId: app.appId,
-            title: app.title,
-            icon: app.icon,
-            width: app.defaultWidth,
-            height: app.defaultHeight,
-            minWidth: app.minWidth,
-            minHeight: app.minHeight,
-            nodeId,
-            nodeScope: 'explicit-node',
-            nodeSwitchPolicy: 'allow',
-          },
-        )
-        record.status = 'completed'
-        record.stage = undefined
-        record.progress = 100
-        record.completedFiles = 1
-        record.transferredBytes = record.totalBytes
-      } catch (error) {
-        if (generation !== session) return
-        record.status = 'failed'
-        record.stage = undefined
-        record.failedFiles = 1
-        record.error = error instanceof Error ? error.message : String(error)
-        useToastStore().error(record.error)
-      } finally {
-        if (generation === session) finish(record)
+    pendingImports.set(taskId, nodeId)
+    savePendingImports()
+    try {
+      const result = await fsApi
+        .forNode(nodeId)
+        .createTrafficImport({ taskId, path: entry.path, revision: entry.revision })
+      if (generation !== session) return
+      // 受理回执丢失时按原 ID 查询，禁止重复创建导入。
+      if (!result.success && (result.code === -1 || result.code >= 500)) {
+        record.serverId = taskId
+        track(record)
+        return
       }
-    })()
+      if (!result.success || result.data?.taskId !== taskId)
+        throw new Error(result.message || i18n.global.t('fileBrowser.operationFailed'))
+      applyImport(record, result.data)
+      if (isTaskActive(record)) track(record)
+      else finish(record)
+    } catch (error) {
+      if (generation !== session) return
+      pendingImports.delete(taskId)
+      savePendingImports()
+      record.status = 'failed'
+      record.failedFiles = 1
+      record.error = error instanceof Error ? error.message : String(error)
+      useToastStore().error(record.error)
+      finish(record)
+    }
   }
 
   /** 将服务端任务事实映射为展示摘要。 */
@@ -440,7 +536,27 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       state.inFlight = true
       try {
         const client = fsApi.forNode(task.nodeId)
-        if (task.kind === 'download') {
+        if (task.kind === 'trafficAnalysis') {
+          const response = await client.trafficImportDetail(task.serverId!)
+          if (generation !== session || !isTaskActive(task)) return
+          if (!response.success && response.code === 404) {
+            pendingImports.delete(task.serverId!)
+            savePendingImports()
+            task.status = 'failed'
+            task.failedFiles = 1
+            task.stage = undefined
+            task.connectionError = undefined
+            task.error = response.message || i18n.global.t('fileBrowser.operationFailed')
+            useToastStore().error(task.error)
+          } else {
+            if (!response.success || !response.data) throw new Error(response.message)
+            if (
+              task.status !== 'cancelling' ||
+              !['queued', 'running'].includes(response.data.status)
+            )
+              applyImport(task, response.data)
+          }
+        } else if (task.kind === 'download') {
           const response = await client.transferDetail(task.serverId!)
           if (generation !== session || !isTaskActive(task)) return
           if (!response.success || !response.data) throw new Error(response.message)
@@ -537,10 +653,18 @@ export const useTaskCenterStore = defineStore('task-center', () => {
     const previousStatus = task.status
     task.status = 'cancelling'
     try {
-      const response = await fsApi.forNode(task.nodeId).cancelTask(task.serverId!)
-      if (generation !== session || !isTaskActive(task)) return
-      if (!response.success || !response.data) throw new Error(response.message)
-      applyOperation(task, response.data)
+      const client = fsApi.forNode(task.nodeId)
+      if (task.kind === 'trafficAnalysis') {
+        const response = await client.cancelTrafficImport(task.serverId!)
+        if (generation !== session || !isTaskActive(task)) return
+        if (!response.success || !response.data) throw new Error(response.message)
+        applyImport(task, response.data)
+      } else {
+        const response = await client.cancelTask(task.serverId!)
+        if (generation !== session || !isTaskActive(task)) return
+        if (!response.success || !response.data) throw new Error(response.message)
+        applyOperation(task, response.data)
+      }
       if (!isTaskActive(task)) {
         const poll = polls.get(task.id)
         if (poll?.timer) clearTimeout(poll.timer)
@@ -576,7 +700,11 @@ export const useTaskCenterStore = defineStore('task-center', () => {
       while (nodes.length && generation === session) {
         const nodeId = nodes.shift()!
         const client = fsApi.forNode(nodeId)
-        const results = await Promise.allSettled([client.activeTasks(), client.activeTransfers()])
+        const results = await Promise.allSettled([
+          client.activeTasks(),
+          client.activeTransfers(),
+          client.activeTrafficImports(),
+        ])
         if (generation !== session) return
         if (
           results.some(
@@ -591,7 +719,28 @@ export const useTaskCenterStore = defineStore('task-center', () => {
             )
           discoveryFailures.value.add(nodeId)
         } else discoveryFailures.value.delete(nodeId)
-        const [operations, transfers] = results
+        const [operations, transfers, imports] = results
+        if (imports?.status === 'fulfilled' && imports.value.success)
+          for (const task of imports.value.data || []) registerImport(nodeId, task)
+        // 页面刷新期间已完成的任务不再出现在活动列表里，按 ID 补取终态。
+        for (const [taskId, ownerNode] of pendingImports) {
+          if (
+            ownerNode !== nodeId ||
+            tasks.value.some((item) => item.id === nodeId + ':traffic:' + taskId)
+          )
+            continue
+          const result = await client.trafficImportDetail(taskId).catch(() => undefined)
+          if (generation !== session) return
+          if (!result || (!result.success && result.code !== 404)) {
+            discoveryFailures.value.add(nodeId)
+            continue
+          }
+          if (result.success && result.data) registerImport(nodeId, result.data)
+          else if (result.code === 404) {
+            pendingImports.delete(taskId)
+            savePendingImports()
+          }
+        }
         if (operations?.status === 'fulfilled' && operations.value.success)
           for (const task of operations.value.data || []) registerOperation(nodeId, task)
         if (transfers?.status === 'fulfilled' && transfers.value.success)
@@ -615,6 +764,16 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   /** 桌面挂载时启动发现任务；节点上线立即触发一次补充发现。 */
   function start() {
     if (discoveryTimer) return
+    try {
+      const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) || '[]')
+      if (Array.isArray(saved))
+        for (const pair of saved) {
+          if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string')
+            pendingImports.set(pair[0], pair[1])
+        }
+    } catch {
+      /* 忽略不可用的本地状态。 */
+    }
     void discover()
     discoveryTimer = setInterval(() => void discover(), 30000)
     speedTimer = setInterval(sampleSpeeds, 1000)
@@ -637,6 +796,8 @@ export const useTaskCenterStore = defineStore('task-center', () => {
   /** 会话结束后停止所有跟踪并清空个人摘要，不取消服务端任务。 */
   function reset() {
     session += 1
+    pendingImports.clear()
+    savePendingImports()
     if (discoveryTimer) clearInterval(discoveryTimer)
     discoveryTimer = undefined
     if (speedTimer) clearInterval(speedTimer)

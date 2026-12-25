@@ -52,7 +52,11 @@ const directoryPicker = computed(() =>
 const trafficSuite = ref<{ enabled: boolean; icon: string }>()
 const trafficSending = computed(() =>
   center.tasks.some(
-    (task) => task.kind === 'trafficAnalysis' && task.nodeId === nodeId.value && !task.finishedAt,
+    (task) =>
+      task.kind === 'trafficAnalysis' &&
+      task.nodeId === nodeId.value &&
+      task.path === menu.value?.entry?.path &&
+      !task.finishedAt,
   ),
 )
 const showTrafficAction = computed(

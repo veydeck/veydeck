@@ -4,6 +4,7 @@ use crate::api::docker::context::DockerOperationContext;
 pub(super) mod backups;
 pub(super) mod diagnostics;
 mod entry_tls;
+pub(crate) mod imports;
 mod lifecycle;
 pub(super) mod upgrade;
 

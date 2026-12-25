@@ -51,6 +51,13 @@ WHERE id IN (
     LIMIT ?2
 )"#;
 
+const TRAFFIC_IMPORT_CLEANUP: &str = r#"
+DELETE FROM traffic_imports
+WHERE task_id IN (
+    SELECT task_id FROM traffic_imports WHERE finished_at < ?1
+    ORDER BY finished_at LIMIT ?2
+)"#;
+
 const FILE_TRANSFER_CLEANUP: &str = r#"
 DELETE FROM file_transfers
 WHERE id IN (
@@ -180,6 +187,13 @@ async fn run_at(pool: &DbPool, now: DateTime<Utc>) -> Result<MaintenanceReport, 
         FILE_TASK_CLEANUP,
         history_cutoff_unix,
         LARGE_PARENT_BATCH_SIZE,
+    )
+    .await?;
+    deleted_rows += delete_integer_batches(
+        pool,
+        TRAFFIC_IMPORT_CLEANUP,
+        history_cutoff_unix,
+        DEFAULT_BATCH_SIZE,
     )
     .await?;
     deleted_rows += delete_integer_batches(

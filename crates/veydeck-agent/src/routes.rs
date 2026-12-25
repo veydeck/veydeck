@@ -92,6 +92,7 @@ pub async fn create_router() -> Result<(
         Arc::new(crate::services::controller_runtime::ControllerRuntime::new());
     docker_project_tasks::initialize(&pool).await?;
     crate::services::file_tasks::initialize(&pool).await?;
+    crate::services::suite_imports::initialize(&pool).await?;
     crate::services::process_manager::initialize_signal_operations(&pool).await?;
 
     // 初始化 Docker 客户端，连接失败时仅记录日志

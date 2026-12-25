@@ -12,9 +12,8 @@ import type { FsEntry } from '@/api/interface/fs'
 const api = vi.hoisted(() => ({
   list: vi.fn(),
   suites: vi.fn(),
-  sendCapture: vi.fn(),
   submitCapture: vi.fn(),
-  centerTasks: [] as Array<{ kind: string; nodeId: string; finishedAt?: string }>,
+  centerTasks: [] as Array<{ kind: string; nodeId: string; path: string; finishedAt?: string }>,
   scope: vi.fn(),
   home: vi.fn(),
   detail: vi.fn(),
@@ -34,7 +33,6 @@ vi.mock('@/api/modules/fs', () => ({
     forNode: (nodeId: string) => {
       api.scope(nodeId)
       return {
-        sendToTrafficAnalysis: api.sendCapture,
         listEntries: api.list,
         home: api.home,
         detail: api.detail,
@@ -315,7 +313,11 @@ describe('desktop file manager', () => {
       expect.objectContaining({ path: '/home/capture.PCAPNG' }),
     )
     expect(wrapper.find('[data-ui="file-traffic-sending"]').exists()).toBe(false)
-    api.centerTasks.push({ kind: 'trafficAnalysis', nodeId: 'file-node' })
+    api.centerTasks.push({
+      kind: 'trafficAnalysis',
+      nodeId: 'file-node',
+      path: '/home/capture.PCAPNG',
+    })
     await wrapper
       .get('[data-ui="file-entry"]')
       .trigger('contextmenu', { clientX: 100, clientY: 100 })

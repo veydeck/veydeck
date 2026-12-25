@@ -1,6 +1,6 @@
 //! 文件管理语义网关：绑定节点、认证身份、稳定契约与最终操作日志。
 
-mod traffic_analysis;
+pub(crate) mod traffic_analysis;
 
 use crate::{
     api::auth::AuthenticatedAdmin,
@@ -71,9 +71,18 @@ pub fn file_router() -> Router<Arc<AppState>> {
         .route("/{node_id}/files/home", get(home))
         .route("/{node_id}/files/list", get(list))
         .route("/{node_id}/file/detail", get(detail))
+        .route("/{node_id}/traffic-imports", post(traffic_analysis::create))
         .route(
-            "/{node_id}/file/send-to-traffic-analysis",
-            post(traffic_analysis::send),
+            "/{node_id}/traffic-imports/active",
+            get(traffic_analysis::active),
+        )
+        .route(
+            "/{node_id}/traffic-import/{id}/detail",
+            get(traffic_analysis::detail),
+        )
+        .route(
+            "/{node_id}/traffic-import/{id}/cancel",
+            post(traffic_analysis::cancel),
         )
         .route("/{node_id}/file/statistics/create", post(create_statistics))
         .route(

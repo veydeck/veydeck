@@ -428,3 +428,48 @@ pub struct FileTransfer {
     pub updated_at: String,
     pub expires_at: String,
 }
+
+/// 主控固定目标实例，Agent 只接受带版本的本机文件作为导入来源。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateTrafficImport {
+    pub task_id: String,
+    pub path: String,
+    pub revision: String,
+    pub target_project: String,
+    pub target_instance_id: String,
+}
+
+/// 发送表单结束标记之前可以取消；提交开始后只能等待目标确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrafficImportStatus {
+    Queued,
+    Running,
+    Committing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TrafficImportStatus {
+    /// 只有终态允许停止轮询。
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// 节点返回的导入快照不携带文件内容或任何入口凭据。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficImportTask {
+    pub task_id: String,
+    pub path: String,
+    pub target_instance_id: String,
+    pub status: TrafficImportStatus,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub import_id: Option<String>,
+    pub error_summary: Option<String>,
+    pub created_at: String,
+}

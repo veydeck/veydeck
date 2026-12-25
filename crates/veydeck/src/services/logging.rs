@@ -1587,6 +1587,7 @@ const REGISTERED_EVENT_GROUPS: &[&[EventRegistration]] = &[
             "file_create",
             "file_content_update",
             "directory_create",
+            "file_send_to_traffic_analysis",
             "file_task_submitted",
             "file_task_succeeded",
         ]
