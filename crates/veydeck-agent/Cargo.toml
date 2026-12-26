@@ -3,6 +3,7 @@ name = "veydeck-agent"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
+license.workspace = true
 
 [dependencies]
 veydeck-api = { workspace = true }

@@ -3,9 +3,10 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 edition = "2024"
 authors = ["gwj"]
+license = "MIT"
 
 [workspace.dependencies]
 veydeck-api = { path = "crates/veydeck-api" }
@@ -67,28 +68,16 @@ xattr = "1.6.1"
 incremental = true
 
 [profile.release]
-# 发布包仍去除符号，减少交付体积；如需生产符号文件，应单独归档 debug 制品。
 strip = true
-# 服务端二进制优先运行性能，避免 opt-level = "s" 为体积牺牲热路径性能。
-opt-level = 3
-# 启用链接期优化，提升跨 crate 优化效果；发布构建时间变长是可接受取舍。
 lto = true
-# 单代码生成单元可获得更充分优化，代价是发布构建速度更慢。
 codegen-units = 1
-# 长期运行服务不使用 abort；panic 应尽量限制在任务边界，避免直接杀死主控或 agent。
 panic = "unwind"
 
 [profile.fast-release]
 inherits = "release"
-# 关闭 LLVM 优化，显著减少代码生成时间
 opt-level = 0
-# 不执行 LTO
 lto = false
-# 提高 crate 内代码生成并行度
 codegen-units = 256
-# 启用增量编译，明显加速修改后的重复构建
 incremental = true
-# 不执行符号剥离
 strip = false
-# 不生成调试信息
 debug = 0

@@ -336,6 +336,35 @@ CREATE INDEX idx_file_transfers_active_expires
     ON file_transfers (expires_at)
     WHERE status IN ('created', 'receiving', 'ready', 'streaming', 'interrupted');
 
+-- 节点只保存任务状态和文件引用，PCAP 内容直接流向本机套件。
+CREATE TABLE traffic_imports (
+    task_id TEXT PRIMARY KEY,
+    actor_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    target_instance_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('queued', 'running', 'committing', 'completed', 'failed', 'cancelled')
+    ),
+    total_bytes INTEGER NOT NULL,
+    transferred_bytes INTEGER NOT NULL DEFAULT 0,
+    import_id TEXT,
+    error_summary TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    finished_at INTEGER,
+    source_instance_id TEXT,
+    artifact_id TEXT
+);
+
+-- 普通文件按用户和路径去重，抓包成品在同一来源和目标套件之间跨用户互斥。
+CREATE UNIQUE INDEX traffic_import_active
+    ON traffic_imports (actor_id, path)
+    WHERE finished_at IS NULL AND artifact_id IS NULL;
+CREATE UNIQUE INDEX capture_import_active
+    ON traffic_imports (source_instance_id, artifact_id, target_instance_id)
+    WHERE finished_at IS NULL AND artifact_id IS NOT NULL;
+CREATE INDEX traffic_import_expiry ON traffic_imports (finished_at);
+
 -- 进程
 
 -- 进程信号请求事实：用于幂等、终态查询与 Agent 重启后的不确定结果恢复。

@@ -4783,7 +4783,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veydeck"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "axum",
@@ -4838,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-agent"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "axum",
@@ -4891,7 +4891,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-api"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "axum",
  "bcrypt",
@@ -4914,7 +4914,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-contracts"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "axum",
  "chrono",
@@ -4926,7 +4926,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-ctl"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "bcrypt",
@@ -4943,7 +4943,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-security"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "rcgen",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-transport"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "anyhow",
  "axum",
@@ -4966,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "veydeck-upgrade"
-version = "0.1.0-alpha.9"
+version = "0.1.0-alpha.10"
 dependencies = [
  "base64 0.22.1",
  "blake2b_simd",

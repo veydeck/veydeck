@@ -1066,6 +1066,18 @@ CREATE TABLE file_transfer_audits (
 CREATE INDEX idx_file_transfer_audits_pending
     ON file_transfer_audits (terminal_logged, created_at);
 
+-- 主控只保存待协调的流量导入任务身份，断线后仍可补记执行结果。
+CREATE TABLE traffic_import_audits (
+    node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    actor_name TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (node_id, task_id)
+);
+
 -- 进程操作
 
 -- Master 持久化进程信号幂等事实；进程与投递事实仍由目标 Agent 校验。
