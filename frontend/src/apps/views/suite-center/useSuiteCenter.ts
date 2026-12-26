@@ -274,11 +274,31 @@ export function useSuiteCenter() {
     }
   }
 
-  function registerTask(task: SuiteInstallTaskResponse) {
-    tasksById.value = { ...tasksById.value, [task.taskId]: task }
-    if (!task.isFinished) {
+  /** 同一任务只接受首次终态，先同步写入共享状态，再执行异步刷新。 */
+  async function applyInstallTask(
+    task: SuiteInstallTaskResponse,
+    source: 'install' | 'restore' | 'poll' | 'cancel',
+  ) {
+    const previous = tasksById.value[task.taskId]
+    if (previous?.isFinished) return
+    tasksById.value[task.taskId] = task
+    if (task.isFinished) {
+      // 首次加载的历史任务只用于展示，不重放已结束的操作。
+      if (source !== 'restore' || previous) await finishTask(task)
+      return
+    }
+    if (source === 'install' || source === 'restore') {
       setOperating(task.suiteId, task.nodeId, true)
       registerInstallOperation(task)
+      startInstallPolling(task.taskId)
+    } else {
+      windowStore.updateGlobalOperation(`suite-install:${task.taskId}`, {
+        cancellable: task.currentStep !== 'enabling' && !task.cancelRequested,
+      })
+      if (source === 'poll') {
+        delete pollingErrors.value[task.taskId]
+        schedulePoll(task.taskId, 1000, 0)
+      }
     }
   }
 
@@ -305,12 +325,7 @@ export function useSuiteCenter() {
       const response = await suitesApi.fetchInstallTasks(nodeId, false)
       if (disposed || nodeId !== currentNodeId.value) return
       if (!response.success || !response.data) throw new Error()
-      for (const task of response.data) {
-        if (tasksById.value[task.taskId]?.isFinished && !task.isFinished) continue
-        registerTask(task)
-        if (task.isFinished) continue
-        startInstallPolling(task.taskId)
-      }
+      await Promise.all(response.data.map((task) => applyInstallTask(task, 'restore')))
     } catch {
       if (!disposed && nodeId === currentNodeId.value)
         toastStore.error(t('app.suiteCenter.restoreTasksFailed'))
@@ -374,8 +389,17 @@ export function useSuiteCenter() {
     if (ticket === syncSequence && onlineEnabled.value) void syncOnline(false)
   }
 
+  /** 只清除尚未发出的轮询，在途请求返回后由共享任务状态判定是否过期。 */
+  function clearInstallPoll(taskId: string) {
+    const timer = pollTimers.get(taskId)
+    if (timer === undefined) return
+    window.clearTimeout(timer)
+    pollTimers.delete(taskId)
+  }
+
+  /** 按任务安排下一次进度查询或故障重试。 */
   function schedulePoll(taskId: string, delay: number, failures: number) {
-    if (pollTimers.has(taskId)) window.clearTimeout(pollTimers.get(taskId))
+    clearInstallPoll(taskId)
     pollTimers.set(
       taskId,
       window.setTimeout(() => {
@@ -385,7 +409,9 @@ export function useSuiteCenter() {
     )
   }
 
+  /** 停止跟踪已结束的安装任务，并向桌面和当前打开的套件中心同步结果。 */
   async function finishTask(task: SuiteInstallTaskResponse) {
+    clearInstallPoll(task.taskId)
     setOperating(task.suiteId, task.nodeId, false)
     windowStore.finishGlobalOperation(`suite-install:${task.taskId}`)
     delete pollingErrors.value[task.taskId]
@@ -403,24 +429,16 @@ export function useSuiteCenter() {
     await windowStore.refreshDesktopState()
   }
 
+  /** 取消请求可能在查询期间结束任务，此时不再处理迟到的进度或安排重试。 */
   async function pollInstallTask(taskId: string, failures = 0) {
-    if (pollingTasks.has(taskId)) return
+    if (pollingTasks.has(taskId) || tasksById.value[taskId]?.isFinished) return
     pollingTasks.add(taskId)
     try {
       const response = await suitesApi.fetchInstallProgress(taskId)
       if (!response.success || !response.data) throw new Error(response.message)
-      const task = response.data
-      tasksById.value = { ...tasksById.value, [taskId]: task }
-      delete pollingErrors.value[taskId]
-      windowStore.updateGlobalOperation(`suite-install:${taskId}`, {
-        cancellable: task.currentStep !== 'enabling' && !task.cancelRequested && !task.isFinished,
-      })
-      if (task.isFinished) {
-        await finishTask(task)
-      } else {
-        schedulePoll(taskId, 1000, 0)
-      }
+      await applyInstallTask(response.data, 'poll')
     } catch {
+      if (tasksById.value[taskId]?.isFinished) return
       const nextFailures = failures + 1
       if (nextFailures >= 3 && !pollingErrors.value[taskId]) {
         toastStore.error(t('app.suiteCenter.messages.pollFailed'))
@@ -444,10 +462,7 @@ export function useSuiteCenter() {
     const next = { ...pollingErrors.value }
     delete next[taskId]
     pollingErrors.value = next
-    if (pollTimers.has(taskId)) {
-      window.clearTimeout(pollTimers.get(taskId))
-      pollTimers.delete(taskId)
-    }
+    clearInstallPoll(taskId)
     void pollInstallTask(taskId, 2)
   }
 
@@ -527,8 +542,7 @@ export function useSuiteCenter() {
         setOperating(suite.suiteId, nodeId, false)
         return false
       }
-      registerTask(response.data)
-      startInstallPolling(response.data.taskId)
+      await applyInstallTask(response.data, 'install')
       return true
     } catch {
       toastStore.error(t('app.suiteCenter.messages.installFailed'))
@@ -537,22 +551,19 @@ export function useSuiteCenter() {
     }
   }
 
+  /** 进度查询可能先于取消响应确认终态，迟到的请求错误不能覆盖已知结果。 */
   async function cancelInstall(taskId: string) {
     const task = tasksById.value[taskId]
     if (!task || task.cancelRequested || task.isFinished) return false
-    try {
-      const response = await suitesApi.cancelInstall(taskId)
-      if (!response.success || !response.data) {
-        toastStore.error(response.message || t('app.suiteCenter.messages.cancelInstallFailed'))
-        return false
-      }
-      tasksById.value = { ...tasksById.value, [taskId]: response.data }
-      if (response.data.isFinished) await finishTask(response.data)
-      return true
-    } catch {
-      toastStore.error(t('app.suiteCenter.messages.cancelInstallFailed'))
+    const response = await suitesApi.cancelInstall(taskId).catch(() => null)
+    const current = tasksById.value[taskId]
+    if (current?.isFinished) return current.status === 'canceled'
+    if (!response?.success || !response.data) {
+      toastStore.error(response?.message || t('app.suiteCenter.messages.cancelInstallFailed'))
       return false
     }
+    await applyInstallTask(response.data, 'cancel')
+    return true
   }
 
   /** 独立上传一份制品，批次工作台统一汇总结果及刷新目录。 */

@@ -111,6 +111,14 @@ const task = (taskId = 'task-1', finished = false): SuiteInstallTaskResponse => 
   updatedAt: '',
 })
 
+/** 取消接口与进度轮询可能先后返回同一份终态。 */
+const canceledTask = (): SuiteInstallTaskResponse => ({
+  ...task('task-1', true),
+  status: 'canceled',
+  currentStep: 'canceled',
+  cancelRequested: true,
+})
+
 const deferred = <T>() => {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((resolvePromise) => {
@@ -393,6 +401,108 @@ describe('useSuiteCenter', () => {
     )
     await flushPromises()
     expect(windowManager.finishGlobalOperation).toHaveBeenCalledWith('suite-install:task-1')
+    second.unmount()
+  })
+
+  it('取消安装后清除已排队的轮询，任务只收尾一次', async () => {
+    api.fetchInstallTasks.mockResolvedValue(response([task()]))
+    api.fetchInstallProgress
+      .mockResolvedValueOnce(response(task()))
+      .mockResolvedValue(response(canceledTask()))
+    api.cancelInstall.mockResolvedValue(response(canceledTask()))
+    const { wrapper } = mountHarness()
+    await flushPromises()
+
+    await wrapper.vm.cancelInstall('task-1')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.fetchInstallProgress).toHaveBeenCalledTimes(1)
+    expect(useToastStore().activeNotifications).toMatchObject([{ message: '取消成功' }])
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledTimes(1)
+    expect(windowManager.refreshDesktopState).toHaveBeenCalledTimes(1)
+    expect(api.fetchSuites).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each(['取消请求', '进度轮询'])('%s先返回取消终态时只通知并刷新一次', async (first) => {
+    const progress = deferred<ReturnType<typeof response<SuiteInstallTaskResponse>>>()
+    const cancellation = deferred<ReturnType<typeof response<SuiteInstallTaskResponse>>>()
+    api.fetchInstallTasks.mockResolvedValue(response([task()]))
+    api.fetchInstallProgress.mockReturnValueOnce(progress.promise)
+    api.cancelInstall.mockReturnValueOnce(cancellation.promise)
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    const pending = wrapper.vm.cancelInstall('task-1')
+    const [earlier, later] =
+      first === '取消请求' ? [cancellation, progress] : [progress, cancellation]
+    earlier.resolve(response(canceledTask()))
+    await flushPromises()
+    expect(wrapper.vm.isOperating('suite-1')).toBe(false)
+    later.resolve(response(canceledTask()))
+    await pending
+    await flushPromises()
+
+    expect(useToastStore().activeNotifications).toMatchObject([{ message: '取消成功' }])
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledTimes(1)
+    expect(windowManager.refreshDesktopState).toHaveBeenCalledTimes(1)
+    expect(api.fetchSuites).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['运行中', response(task())],
+    ['失败', failedResponse],
+  ] as const)('取消后忽略迟到的%s轮询结果，不恢复任务或重试', async (_, result) => {
+    const progress = deferred<typeof result>()
+    api.fetchInstallTasks.mockResolvedValue(response([task()]))
+    api.fetchInstallProgress.mockReturnValueOnce(progress.promise)
+    api.cancelInstall.mockResolvedValue(response(canceledTask()))
+    const { wrapper } = mountHarness()
+    await flushPromises()
+
+    await wrapper.vm.cancelInstall('task-1')
+    progress.resolve(result)
+    await flushPromises()
+    expect(wrapper.vm.tasksById['task-1'].status).toBe('canceled')
+    expect(wrapper.vm.currentNodeTasks).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.fetchInstallProgress).toHaveBeenCalledTimes(1)
+    expect(useToastStore().activeNotifications).toMatchObject([{ message: '取消成功' }])
+    wrapper.unmount()
+  })
+
+  it('轮询已确认取消时，迟到的取消请求错误不再提示失败', async () => {
+    const cancellation = deferred<typeof failedResponse>()
+    api.fetchInstallTasks.mockResolvedValue(response([task()]))
+    api.fetchInstallProgress
+      .mockResolvedValueOnce(response(task()))
+      .mockResolvedValueOnce(response(canceledTask()))
+    api.cancelInstall.mockReturnValueOnce(cancellation.promise)
+    const { wrapper } = mountHarness()
+    await flushPromises()
+    const pending = wrapper.vm.cancelInstall('task-1')
+    await vi.advanceTimersByTimeAsync(1000)
+    cancellation.resolve(failedResponse)
+    expect(await pending).toBe(true)
+    expect(useToastStore().activeNotifications).toMatchObject([{ message: '取消成功' }])
+    wrapper.unmount()
+  })
+
+  it('重开窗口只为跟踪中的任务处理终态，不重放历史通知', async () => {
+    api.fetchInstallTasks.mockResolvedValueOnce(response([task()]))
+    api.fetchInstallProgress.mockResolvedValueOnce(response(task()))
+    const first = mountHarness().wrapper
+    await flushPromises()
+    first.unmount()
+
+    api.fetchInstallTasks.mockResolvedValueOnce(response([canceledTask(), task('history', true)]))
+    const second = mountHarness().wrapper
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(second.vm.tasksById.history.isFinished).toBe(true)
+    expect(second.vm.isOperating('suite-1')).toBe(false)
+    expect(api.fetchInstallProgress).toHaveBeenCalledTimes(1)
+    expect(useToastStore().activeNotifications).toMatchObject([{ message: '取消成功' }])
+    expect(windowManager.finishGlobalOperation).toHaveBeenCalledTimes(1)
     second.unmount()
   })
 
