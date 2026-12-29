@@ -10,6 +10,7 @@ import type {
   SuiteInstanceSummary,
 } from '@/api/interface/suites'
 import { suiteRuntimeStatus } from './suiteHealth'
+import { useSuiteDocker } from './useSuiteDocker'
 import { dockerApi } from '@/api/modules/docker'
 import { suitesApi } from '@/api/modules/suites'
 import { useNodeStore } from '@/stores/node'
@@ -112,6 +113,12 @@ export function useSuiteCenter() {
       nodeStore.currentNodeUnavailable || (!!node && !['online', 'degraded'].includes(node.status))
     )
   })
+  const docker = useSuiteDocker(currentNodeId, currentNodeUnavailable, libraryMode)
+
+  /** 下载和确认可能跨越节点切换，写入前必须重新核对目标和当前运行环境。 */
+  function canOperate(node: string) {
+    return !disposed && node === currentNodeId.value && !libraryMode.value && docker.available
+  }
   const currentNodeTasks = computed(() =>
     Object.values(tasksById.value).filter(
       (task) => task.nodeId === currentNodeId.value && !task.isFinished,
@@ -167,7 +174,7 @@ export function useSuiteCenter() {
     clearTimeout(healthTimer)
     const seq = ++healthSequence
     const node = currentNodeId.value
-    if (currentNodeUnavailable.value || libraryMode.value || !instances.value.length) {
+    if (!canOperate(node) || !instances.value.some((item) => item.nodeId === node)) {
       resetHealth()
       return
     }
@@ -176,6 +183,7 @@ export function useSuiteCenter() {
       const response = await dockerApi.forNode(node).suiteHealth()
       if (seq !== healthSequence || node !== currentNodeId.value) return
       if (!response.success || !response.data) {
+        void docker.recheck()
         const message =
           localizeErrorSummary(response.errorCode, response.message) ||
           t('app.suiteCenter.readError')
@@ -188,6 +196,7 @@ export function useSuiteCenter() {
       healthUpdatedAt.value = Date.now()
     } catch {
       if (seq !== healthSequence || node !== currentNodeId.value) return
+      void docker.recheck()
       if (manual || !healthError.value) toastStore.error(t('app.suiteCenter.readError'))
       healthError.value = t('app.suiteCenter.readError')
     } finally {
@@ -203,8 +212,14 @@ export function useSuiteCenter() {
       }
     }
   }
-  watch(libraryMode, resetHealth)
-  watch(currentNodeUnavailable, () => void refreshHealth())
+  watch(
+    () => docker.available,
+    (available) => {
+      if (available) void refreshHealth()
+      else resetHealth()
+    },
+    { flush: 'sync' },
+  )
   /** 加载当前节点目录，忽略节点或语言切换产生的过期响应。 */
   /** 只有同一目录的成功快照才能复用，空目录也属于有效快照。 */
   function catalogContext() {
@@ -347,6 +362,7 @@ export function useSuiteCenter() {
   /** 刷新失败不清空已经展示的版本，也不阻断本地操作。 */
   async function syncOnline(force = true) {
     if (disposed || syncing.value) return
+    if (force) void docker.recheck(true)
     const ticket = ++syncSequence
     syncing.value = true
     try {
@@ -492,16 +508,17 @@ export function useSuiteCenter() {
     id?: string,
   ) {
     const node = instance.nodeId
-    if (isOperating(suite.suiteId, node) || currentNodeUnavailable.value) return
+    if (isOperating(suite.suiteId, node) || !canOperate(node)) return
     if (id && !suite.versions.some((v) => v.packageId === id && v.upgradeable)) return
     setOperating(suite.suiteId, node, true)
     try {
       const local = id ? await resolvePackage(suite, id, node) : undefined
-      if (local === null) return
+      if (local === null || !canOperate(node)) return
       const result = await suitesApi.upgrade(instance.instanceId, local)
       if (!result.success) throw new Error(result.message)
       toastStore.success(t('app.suiteCenter.upgradeAccepted'))
     } catch {
+      if (node === currentNodeId.value) void docker.recheck()
       toastStore.error(t('app.suiteCenter.upgradeError'))
     } finally {
       setOperating(suite.suiteId, node, false)
@@ -519,14 +536,14 @@ export function useSuiteCenter() {
     const nodeId = currentNodeId.value
     if (
       !suite.versions.some((item) => item.packageId === packageId && item.installable) ||
-      currentNodeUnavailable.value ||
+      !canOperate(nodeId) ||
       isOperating(suite.suiteId, nodeId)
     )
       return false
     setOperating(suite.suiteId, nodeId, true)
     try {
       const local = await resolvePackage(suite, packageId, nodeId)
-      if (!local) {
+      if (!local || !canOperate(nodeId)) {
         setOperating(suite.suiteId, nodeId, false)
         return false
       }
@@ -538,6 +555,7 @@ export function useSuiteCenter() {
         autoEnable,
       )
       if (!response.success || !response.data) {
+        if (nodeId === currentNodeId.value) void docker.recheck()
         toastStore.error(response.message || t('app.suiteCenter.messages.installFailed'))
         setOperating(suite.suiteId, nodeId, false)
         return false
@@ -545,6 +563,7 @@ export function useSuiteCenter() {
       await applyInstallTask(response.data, 'install')
       return true
     } catch {
+      if (nodeId === currentNodeId.value) void docker.recheck()
       toastStore.error(t('app.suiteCenter.messages.installFailed'))
       setOperating(suite.suiteId, nodeId, false)
       return false
@@ -595,7 +614,7 @@ export function useSuiteCenter() {
     action: 'enable' | 'disable' | 'uninstall',
     removeData = false,
   ) {
-    if (isOperating(suite.suiteId, instance.nodeId)) return false
+    if (!canOperate(instance.nodeId) || isOperating(suite.suiteId, instance.nodeId)) return false
     const pendingStatus: Record<typeof action, SuiteInstanceStatus> = {
       enable: 'enabling',
       disable: 'disabling',
@@ -621,6 +640,7 @@ export function useSuiteCenter() {
             : await suitesApi.uninstallInstance(instance.instanceId, { removeData })
       if (!response.success) {
         restorePreviousStatus()
+        if (instance.nodeId === currentNodeId.value) void docker.recheck()
         toastStore.error(response.message || t(`app.suiteCenter.messages.${action}Failed`))
         return false
       }
@@ -639,6 +659,7 @@ export function useSuiteCenter() {
       return true
     } catch {
       restorePreviousStatus()
+      if (instance.nodeId === currentNodeId.value) void docker.recheck()
       toastStore.error(t(`app.suiteCenter.messages.${action}Failed`))
       return false
     } finally {
@@ -759,6 +780,7 @@ export function useSuiteCenter() {
 
   return {
     activeOperations,
+    docker,
     upgrades,
     health,
     refreshHealth,

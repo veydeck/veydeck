@@ -37,7 +37,7 @@ use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use veydeck_contracts::api::ErrorCode;
-use veydeck_contracts::types::DockerStatusSummary;
+use veydeck_contracts::types::{DockerServiceStatus, DockerStatusSummary};
 
 const MAX_SUITE_PACKAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_SUITE_UNPACKED_BYTES: usize = 50 * 1024 * 1024;
@@ -1712,6 +1712,7 @@ async fn enable_installed(
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
     require_entry_https(&client).await?;
+    require_suite_docker(&client, &instance.node_id).await?;
     begin_transition(&state.metadata_db, &instance, "enabling").await?;
 
     let request = AgentSuiteActionRequest {
@@ -1857,10 +1858,10 @@ pub async fn disable_instance(
         .await?
         .ok_or_else(|| ApiError::BadRequest(format!("suite instance not found: {instance_id}")))?;
     validate_instance_transition(&instance, "disable")?;
-    begin_transition(&state.metadata_db, &instance, "disabling").await?;
-
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
+    require_suite_docker(&client, &instance.node_id).await?;
+    begin_transition(&state.metadata_db, &instance, "disabling").await?;
     let request = AgentSuiteActionRequest {
         suite_id: instance.suite_id.clone(),
         suite_instance_id: instance.instance_id.clone(),
@@ -1944,9 +1945,10 @@ pub async fn uninstall_instance(
         ));
     }
     validate_instance_transition(&instance, "uninstall")?;
-    begin_transition(&state.metadata_db, &instance, "uninstalling").await?;
     let client =
         NodeRuntimeClient::from_node_route(&state.metadata_db, Some(&instance.node_id)).await?;
+    require_suite_docker(&client, &instance.node_id).await?;
+    begin_transition(&state.metadata_db, &instance, "uninstalling").await?;
     let request = AgentSuiteActionRequest {
         suite_id: instance.suite_id.clone(),
         suite_instance_id: instance.instance_id.clone(),
@@ -2850,7 +2852,6 @@ fn validate_instance_transition(instance: &SuiteInstanceSummary, action: &str) -
     )))
 }
 
-/// 安装前确认目标节点和 Docker 运行时可用。
 /// 在拉取镜像或改变实例状态之前阻止旧 Agent，实际请求也使用独立的 HTTPS 路由。
 async fn require_entry_https(client: &NodeRuntimeClient) -> ApiResult<()> {
     let supported = client
@@ -2864,9 +2865,15 @@ async fn require_entry_https(client: &NodeRuntimeClient) -> ApiResult<()> {
     Ok(())
 }
 
+/// 新装和升级同时要求 HTTPS 入口能力与可用的容器引擎。
 async fn ensure_suite_node_ready(state: &Arc<AppState>, node_id: &str) -> ApiResult<()> {
     let client = NodeRuntimeClient::from_node_route(&state.metadata_db, Some(node_id)).await?;
     require_entry_https(&client).await?;
+    require_suite_docker(&client, node_id).await
+}
+
+/// 在写入过渡状态之前检查实例所属节点，停用和卸载不额外要求 HTTPS 能力。
+async fn require_suite_docker(client: &NodeRuntimeClient, node_id: &str) -> ApiResult<()> {
     let response: ApiResponse<DockerStatusSummary> = client
         .get_json("/api/v1/agent/docker/status")
         .await
@@ -2888,13 +2895,21 @@ async fn ensure_suite_node_ready(state: &Arc<AppState>, node_id: &str) -> ApiRes
             "docker status check returned empty data on node {node_id}"
         ))
     })?;
-    if !status.docker_available {
-        return Err(ApiError::BadRequest(format!(
-            "docker is not available on node {node_id}: {:?}",
-            status.docker_status
-        )));
+    validate_suite_docker(&status, node_id)
+}
+
+/// 可用标志与状态必须一致，探测失败时不允许写入实例状态。
+fn validate_suite_docker(status: &DockerStatusSummary, node_id: &str) -> ApiResult<()> {
+    if status.docker_available && status.docker_status == DockerServiceStatus::Available {
+        return Ok(());
     }
-    Ok(())
+    Err(ApiError::conflict(
+        ErrorCode::DockerUnavailable,
+        format!(
+            "Docker is not available on node {node_id}: {:?}",
+            status.docker_status
+        ),
+    ))
 }
 
 /// 确认 Agent 安装结果对应本次目标实例和版本。
@@ -3170,6 +3185,33 @@ appEntries: []
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 所有实例写操作共用这一判定，拒绝不可用和互相矛盾的探测结果。
+    #[test]
+    fn suite_writes_require_a_confirmed_docker_engine() {
+        use DockerServiceStatus::*;
+        for docker_status in [
+            Available,
+            NotInstalled,
+            NotRunning,
+            Masked,
+            PermissionDenied,
+            Unknown,
+        ] {
+            for docker_available in [false, true] {
+                let summary = DockerStatusSummary {
+                    docker_available,
+                    docker_status: docker_status.clone(),
+                };
+                let result = validate_suite_docker(&summary, "node-2");
+                if docker_available && docker_status == Available {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::DockerUnavailable);
+                }
+            }
+        }
+    }
 
     /// 模拟持久化任务，恢复进度必须匹配完整部署身份。
     fn persisted_task() -> SuiteInstallTaskRecord {

@@ -291,6 +291,14 @@ fn is_suite_install_canceled_error(message: &str) -> bool {
     message.contains("suite install canceled")
 }
 
+/// 主控预检和实际执行之间引擎可能停止。获取项目锁后、修改文件或启停意图前重新探测。
+async fn require_suite_docker(state: &AppState) -> ApiResult<()> {
+    if !state.docker_available().await {
+        return Err(AgentError::DockerUnavailable.into());
+    }
+    Ok(())
+}
+
 /// 安装套件文件、准备镜像并登记 Compose 项目。
 pub async fn install_suite(
     State(state): State<Arc<AppState>>,
@@ -302,6 +310,7 @@ pub async fn install_suite(
     validate_agent_access(payload.agent_access.as_ref())?;
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&payload.compose_project_name).await;
+    require_suite_docker(&state).await?;
     let log_metadata = install_log_metadata(&payload);
     upsert_install_progress(SuiteInstallProgress {
         suite_id: payload.suite_id.clone(),
@@ -609,6 +618,7 @@ pub async fn enable_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
+        require_suite_docker(&state).await?;
         let metadata = read_suite_metadata(&project).await?;
         entry_tls::check_installation(&metadata)?;
         if metadata.managed() {
@@ -649,6 +659,7 @@ pub async fn disable_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
+        require_suite_docker(&state).await?;
         if read_suite_metadata(&project).await?.managed() {
             set_desired_state(&state, &project, false).await?;
             apply_managed_suite(&state, &project).await
@@ -697,6 +708,7 @@ pub async fn uninstall_suite(
     let _lifecycle = suite_lifecycle::change_guard()?;
     let _project = suite_lifecycle::project_guard(&project).await;
     let result = async {
+        require_suite_docker(&state).await?;
         if read_suite_metadata(&project).await?.managed() {
             set_desired_state(&state, &project, false).await?;
         }

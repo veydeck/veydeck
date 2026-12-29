@@ -6,6 +6,7 @@ import { VeySelect } from '@/components/ui'
 import type { SuiteCatalogItem, SuiteInstanceSummary } from '@/api/interface/suites'
 import zh from '@/locales/zh'
 import SuiteDetailDialog from '../SuiteDetailDialog.vue'
+import { suiteDocker } from './suiteDocker'
 import SuiteCard from '../SuiteCard.vue'
 import i18n from '@/i18n'
 
@@ -52,6 +53,7 @@ function suite(): SuiteCatalogItem {
 function mountDetail(instance?: SuiteInstanceSummary) {
   return mount(SuiteDetailDialog, {
     props: {
+      docker: suiteDocker(),
       suite: suite(),
       instance,
       nodeName: '本地节点',
@@ -121,6 +123,7 @@ describe('SuiteDetailDialog', () => {
     const wrapper = mount(SuiteDetailDialog, {
       attachTo: host,
       props: {
+        docker: suiteDocker(),
         suite: suite(),
         nodeName: '本地节点',
         busy: false,
@@ -221,6 +224,12 @@ it('在线升级只列出高版本，确认中断提示后才提交选定包', a
   await button.trigger('click')
   expect(wrapper.emitted('upgrade')).toBeUndefined()
   expect(wrapper.get('[data-ui="suite-upgrade-warning"]').text()).toContain('2.0.0')
+  await wrapper.setProps({ docker: suiteDocker('notRunning') })
+  expect(button.attributes('disabled')).toBeDefined()
+  expect(wrapper.find('[data-ui="suite-upgrade-warning"]').exists()).toBe(false)
+  await wrapper.setProps({ docker: suiteDocker() })
+  await button.trigger('click')
+  expect(wrapper.emitted('upgrade')).toBeUndefined()
   await button.trigger('click')
   expect(wrapper.emitted('upgrade')).toEqual([['package-2.0.0']])
   wrapper.unmount()

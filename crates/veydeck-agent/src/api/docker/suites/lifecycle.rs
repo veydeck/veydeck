@@ -150,6 +150,10 @@ pub(crate) async fn reconcile_projects(
     )
     .fetch_all(&state.metadata_db)
     .await?;
+    // 引擎停用期间保留各实例的启停意图，恢复后再统一核对，避免逐项目执行 Compose。
+    if projects.is_empty() || !state.docker_available().await {
+        return Ok(());
+    }
     for project in projects {
         if retries
             .get(&project)

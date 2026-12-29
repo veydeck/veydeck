@@ -60,6 +60,7 @@ impl AppState {
                 tracing::warn!("Docker unavailable: permission denied")
             }
             DockerServiceStatus::NotRunning => tracing::warn!("Docker daemon is not running"),
+            DockerServiceStatus::Masked => tracing::warn!("Docker service is masked"),
             DockerServiceStatus::Unknown => tracing::warn!("Docker probe failed"),
             DockerServiceStatus::Available => {}
         }
@@ -68,39 +69,53 @@ impl AppState {
     /// 探测函数不单独告警，由持有前次状态的调用方决定是否需要记录。
     async fn probe_docker() -> (Option<Arc<Docker>>, DockerServiceStatus) {
         let socket_path = Path::new("/var/run/docker.sock");
-        let docker_bin_exists = Path::new("/usr/bin/docker").exists()
-            || Path::new("/usr/local/bin/docker").exists()
-            || Path::new("/bin/docker").exists();
-        if !socket_path.exists() {
-            return (
-                None,
-                if docker_bin_exists {
-                    DockerServiceStatus::NotRunning
-                } else {
-                    DockerServiceStatus::NotInstalled
-                },
-            );
+        // 停止服务后 socket 仍可能由 systemd 监听。先查看服务状态，避免一次只读探测将它拉起。
+        if let Some(status) = docker_unit_status().await {
+            return (None, status);
+        }
+        match socket_path.try_exists() {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return (None, DockerServiceStatus::PermissionDenied);
+            }
+            Err(_) => return (None, DockerServiceStatus::Unknown),
+            Ok(false) => {
+                // 客户端可独立安装，只有 dockerd 才能说明节点上存在可启动的引擎。
+                let installed = [
+                    "/usr/bin/dockerd",
+                    "/usr/local/bin/dockerd",
+                    "/usr/sbin/dockerd",
+                    "/bin/dockerd",
+                ]
+                .iter()
+                .any(|file| Path::new(file).exists());
+                return (
+                    None,
+                    if installed {
+                        DockerServiceStatus::NotRunning
+                    } else {
+                        DockerServiceStatus::NotInstalled
+                    },
+                );
+            }
+            Ok(true) => {}
         }
         // Bollard 0.22 默认使用 API 1.57，协商后会在请求路径中携带版本号。
         // 必须先协商版本，确保 Docker 26、28 及较早的 29.x 使用其支持的 API。
-        match Docker::connect_with_socket_defaults() {
-            Ok(client) => match client.negotiate_version().await {
-                Ok(client) => match client.info().await {
-                    Ok(_) => (Some(Arc::new(client)), DockerServiceStatus::Available),
-                    Err(err) => (
-                        None,
-                        classify_docker_error(socket_path, &err.to_string()).await,
-                    ),
-                },
-                Err(err) => (
-                    None,
-                    classify_docker_error(socket_path, &err.to_string()).await,
-                ),
-            },
-            Err(err) => (
+        let probe = async {
+            let client = Docker::connect_with_socket_defaults()?
+                .negotiate_version()
+                .await?;
+            client.info().await?;
+            Ok::<_, bollard::errors::Error>(client)
+        };
+        // 服务无响应时及时返回未知状态，避免节点预检和业务目录读取长时间阻塞。
+        match tokio::time::timeout(std::time::Duration::from_secs(5), probe).await {
+            Ok(Ok(client)) => (Some(Arc::new(client)), DockerServiceStatus::Available),
+            Ok(Err(err)) => (
                 None,
                 classify_docker_error(socket_path, &err.to_string()).await,
             ),
+            Err(_) => (None, DockerServiceStatus::Unknown),
         }
     }
 
@@ -142,6 +157,50 @@ impl AppState {
     }
 }
 
+/// 在 systemd 明确报告服务停止、切换状态或被屏蔽时短路，其他环境由 Docker API 判断。
+async fn docker_unit_status() -> Option<DockerServiceStatus> {
+    if !Path::new("/run/systemd/system").exists() {
+        return None;
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::process::Command::new("/usr/bin/systemctl")
+            .args([
+                "show",
+                "docker.service",
+                "--property=LoadState,ActiveState,UnitFileState",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    classify_docker_unit(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 开机自启策略与运行状态独立。运行中的服务仍须通过 API 探测，不能仅凭 enabled 放行。
+fn classify_docker_unit(properties: &str) -> Option<DockerServiceStatus> {
+    if properties.lines().any(|line| {
+        matches!(
+            line,
+            "LoadState=masked" | "UnitFileState=masked" | "UnitFileState=masked-runtime"
+        )
+    }) {
+        return Some(DockerServiceStatus::Masked);
+    }
+    if properties.lines().any(|line| line == "LoadState=loaded") {
+        return properties.lines().find_map(|line| match line {
+            "ActiveState=inactive" | "ActiveState=failed" => Some(DockerServiceStatus::NotRunning),
+            "ActiveState=activating" | "ActiveState=deactivating" => {
+                Some(DockerServiceStatus::Unknown)
+            }
+            _ => None,
+        });
+    }
+    None
+}
+
 /// Docker 停止后可能留下套接字，HTTP 客户端的通用错误会隐藏系统错误码。
 async fn classify_docker_error(path: &Path, message: &str) -> DockerServiceStatus {
     let status = map_docker_error(message);
@@ -171,10 +230,7 @@ fn map_docker_error(message: &str) -> DockerServiceStatus {
     if lower.contains("permission denied") || lower.contains("os error 13") {
         return DockerServiceStatus::PermissionDenied;
     }
-    if lower.contains("connection refused")
-        || lower.contains("is the docker daemon running")
-        || lower.contains("connection error")
-    {
+    if lower.contains("connection refused") || lower.contains("is the docker daemon running") {
         return DockerServiceStatus::NotRunning;
     }
     DockerServiceStatus::Unknown
@@ -183,6 +239,40 @@ fn map_docker_error(message: &str) -> DockerServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 禁用自启不影响运行中的引擎，屏蔽则不能提示用户直接启动。
+    #[test]
+    fn docker_unit_distinguishes_activation_from_boot_policy() {
+        for policy in ["enabled", "disabled"] {
+            let unit = format!("LoadState=loaded\nUnitFileState={policy}\n");
+            assert_eq!(
+                classify_docker_unit(&format!("{unit}ActiveState=active")),
+                None
+            );
+            for state in ["inactive", "failed"] {
+                assert_eq!(
+                    classify_docker_unit(&format!("{unit}ActiveState={state}")),
+                    Some(DockerServiceStatus::NotRunning)
+                );
+            }
+            for state in ["activating", "deactivating"] {
+                assert_eq!(
+                    classify_docker_unit(&format!("{unit}ActiveState={state}")),
+                    Some(DockerServiceStatus::Unknown)
+                );
+            }
+        }
+        for property in ["LoadState=masked", "UnitFileState=masked-runtime"] {
+            assert_eq!(
+                classify_docker_unit(property),
+                Some(DockerServiceStatus::Masked)
+            );
+        }
+        assert_eq!(
+            classify_docker_unit("LoadState=not-found\nActiveState=inactive"),
+            None
+        );
+    }
 
     /// 模拟停止服务后残留的 socket，区分连接被拒绝和未知协议错误。
     #[tokio::test]

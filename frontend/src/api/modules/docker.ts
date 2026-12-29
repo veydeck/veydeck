@@ -44,12 +44,12 @@ const createScopedDockerApi = (nodeId?: string) => ({
   suiteHealth: () =>
     http.get<SuiteHealth[]>(buildDockerPath('/agent/docker/suites/health', nodeId)),
   suiteStorage: (measure: boolean) =>
-    http.get<{ items: SuiteStorage[]; partial: boolean }>(
+    http.get<{ items: SuiteStorage[]; partial: boolean; dockerStatus: docker.DockerServiceStatus }>(
       buildDockerPath('/agent/docker/suites/storage', nodeId),
       { measure },
     ),
   fetchStatus: () => {
-    return http.get<{ dockerAvailable?: boolean; dockerStatus?: string }>(
+    return http.get<{ dockerAvailable: boolean; dockerStatus: docker.DockerServiceStatus }>(
       buildDockerPath('/agent/docker/status', nodeId),
     )
   },

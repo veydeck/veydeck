@@ -38,6 +38,8 @@ const hint = computed(() => {
       return t('app.docker.install.notDetectedDesc')
     case 'notRunning':
       return t('app.docker.install.stoppedHint')
+    case 'masked':
+      return t('app.docker.install.maskedHint')
     case 'permissionDenied':
       return t('app.docker.install.permissionHint')
     default:

@@ -22,6 +22,7 @@ import RefreshButton from '@/components/RefreshButton.vue'
 import SuiteChannelNotice from './suite-center/SuiteChannelNotice.vue'
 import SuiteDangerDialogs from './suite-center/SuiteDangerDialogs.vue'
 import SuiteDetailDialog from './suite-center/SuiteDetailDialog.vue'
+import SuiteDockerNotice from './suite-center/SuiteDockerNotice.vue'
 import SuiteImportWorkspace from './suite-center/SuiteImportWorkspace.vue'
 import { useSuiteCenter } from './suite-center/useSuiteCenter'
 
@@ -41,6 +42,7 @@ const props = defineProps<{ payload?: Record<string, unknown> }>()
 const { t } = useI18n()
 const nodeStore = useNodeStore()
 const {
+  docker,
   health,
   refreshHealth,
   checkingHealth,
@@ -117,9 +119,11 @@ const suiteCards = computed<SuiteCardModel[]>(() =>
     const observed =
       instance &&
       !libraryMode.value &&
-      !currentNodeUnavailable.value &&
       ['enabled', 'installed', 'disabled'].includes(instance.status)
-        ? suiteRuntimeStatus(instance, health.value[instance.instanceId])
+        ? suiteRuntimeStatus(
+            instance,
+            docker.available ? health.value[instance.instanceId] : undefined,
+          )
         : undefined
     const runtime =
       observed === 'stopped' && instance?.status === 'installed' ? 'installed' : observed
@@ -204,12 +208,7 @@ function resolveCategory(suite: SuiteCatalogItem): SuiteCategory {
 function matchesStatusFilter(card: SuiteCardModel, filter: SuiteStatusFilter) {
   if (filter === 'all') return true
   if (filter === 'available')
-    return (
-      !!card.suite.recommendedPackageId &&
-      !currentNodeUnavailable.value &&
-      !card.instance &&
-      !card.task
-    )
+    return !!card.suite.recommendedPackageId && docker.available && !card.instance && !card.task
   if (filter === 'update') return card.suite.hasUpdate
   if (filter === 'installed') return !!card.instance
   if (filter === 'running') return ['healthy', 'active'].includes(card.status)
@@ -217,6 +216,8 @@ function matchesStatusFilter(card: SuiteCardModel, filter: SuiteStatusFilter) {
 }
 
 function statusLabel(status: string) {
+  // 包在中心库可用，并不表示当前节点已经满足安装条件。
+  if (status === 'available' && !docker.available) return t('app.suiteCenter.notInstalled')
   const knownStatuses = new Set([
     'healthy',
     'abnormal',
@@ -244,6 +245,7 @@ function statusLabel(status: string) {
 }
 
 function statusType(status: string) {
+  if (status === 'available' && !docker.available) return 'default' as const
   if (['healthy', 'active', 'enabled'].includes(status)) return 'success' as const
   if (['error', 'failed', 'abnormal'].includes(status)) return 'danger' as const
   if (['installed', 'disabled', 'canceled', 'unobserved', 'stopped'].includes(status))
@@ -422,6 +424,12 @@ watch(currentNodeId, () => {
   deleteTarget.value = null
   uninstallTarget.value = null
 })
+watch(
+  () => docker.available,
+  (available) => {
+    if (!available) uninstallTarget.value = null
+  },
+)
 </script>
 
 <template>
@@ -525,6 +533,11 @@ watch(currentNodeId, () => {
         >
           {{ t('app.suiteCenter.offlineHint') }}
         </div>
+        <SuiteDockerNotice
+          v-else-if="!libraryMode && !docker.available && docker.status !== 'checking'"
+          class="suite-engine"
+          :docker="docker"
+        />
         <div
           class="suite-results"
           data-slot="suite-results"
@@ -587,6 +600,7 @@ watch(currentNodeId, () => {
       <SuiteStoragePanel
         v-else-if="viewMode === 'storage'"
         v-bind="storageCatalog"
+        :docker="docker"
         :node-id="currentNodeId"
         :node-name="nodeName(currentNodeId)"
         :offline="currentNodeUnavailable"
@@ -657,6 +671,7 @@ watch(currentNodeId, () => {
       </template>
     </ApplicationDialog>
     <SuiteDetailDialog
+      :docker="docker"
       :upgrade-task="
         selectedCard?.instance ? upgrades[selectedCard.instance.instanceId] : undefined
       "
@@ -853,7 +868,8 @@ watch(currentNodeId, () => {
   flex-direction: column;
 }
 
-.suite-toolbar {
+.suite-toolbar,
+.suite-engine {
   margin: var(--vdl-space-3) var(--vdl-space-3) 0;
 }
 .suite-results {

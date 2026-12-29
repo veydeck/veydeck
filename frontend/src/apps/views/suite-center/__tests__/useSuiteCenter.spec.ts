@@ -18,6 +18,8 @@ import {
 } from '@/apps/views/suite-center/useSuiteCenter'
 
 const api = vi.hoisted(() => ({
+  upgrade: vi.fn(),
+  download: vi.fn(),
   upgrades: vi.fn(),
   fetchSuites: vi.fn(),
   fetchInstallTasks: vi.fn(),
@@ -32,6 +34,7 @@ const api = vi.hoisted(() => ({
   deletePackage: vi.fn(),
 }))
 const windowManager = vi.hoisted(() => ({
+  openWindowWithPayload: vi.fn(),
   registerGlobalOperation: vi.fn(),
   updateGlobalOperation: vi.fn(),
   finishGlobalOperation: vi.fn(),
@@ -40,8 +43,16 @@ const windowManager = vi.hoisted(() => ({
 }))
 
 const healthRequest = vi.hoisted(() => vi.fn())
+const statusRequest = vi.hoisted(() => vi.fn())
+const startService = vi.hoisted(() => vi.fn())
 vi.mock('@/api/modules/docker', () => ({
-  dockerApi: { forNode: (node: string) => ({ suiteHealth: () => healthRequest(node) }) },
+  dockerApi: {
+    forNode: (node: string) => ({
+      suiteHealth: () => healthRequest(node),
+      fetchStatus: () => statusRequest(node),
+      startService: () => startService(node),
+    }),
+  },
 }))
 vi.mock('@/api/modules/suites', () => ({ suitesApi: api }))
 vi.mock('@/stores/window-manager', () => ({ useWindowManagerStore: () => windowManager }))
@@ -140,7 +151,10 @@ function mountHarness() {
     messages: {
       zh: {
         app: {
+          nodes: { master: '主控' },
           suiteCenter: {
+            checkError: '无法检测运行环境',
+            dockerStartFailed: '无法启动 Docker',
             upgradePollFailed: '无法获取升级进度',
             installOperationTitle: '安装 {name}',
             messages: {
@@ -165,6 +179,7 @@ describe('useSuiteCenter', () => {
     resetSuiteCenterRuntimeForTests()
     vi.clearAllMocks()
     healthRequest.mockResolvedValue(response([]))
+    statusRequest.mockResolvedValue(response({ dockerAvailable: true, dockerStatus: 'available' }))
     localStorage.clear()
     api.fetchSuites.mockResolvedValue(
       response<SuiteListResponse>({
@@ -180,6 +195,109 @@ describe('useSuiteCenter', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it.each(['notInstalled', 'notRunning', 'masked', 'permissionDenied', 'unknown'])(
+    'Docker 为 %s 时保留目录与包操作，阻止全部实例写入和容器探测',
+    async (dockerStatus) => {
+      statusRequest.mockResolvedValue(response({ dockerAvailable: false, dockerStatus }))
+      const item = suite('suite-1')
+      const installed = instance('suite-1')
+      api.fetchSuites.mockResolvedValue(response({ catalog: [item], instances: [installed] }))
+      api.importSuite.mockResolvedValue(response({ version: '1.0.0' }))
+      const { wrapper } = mountHarness()
+      await flushPromises()
+      expect(wrapper.vm.docker.status).toBe(dockerStatus)
+      expect(wrapper.vm.catalog).toHaveLength(1)
+      expect(wrapper.vm.instances[0]?.status).toBe('installed')
+      expect(await wrapper.vm.installSuite(item, item.recommendedPackageId!)).toBe(false)
+      await wrapper.vm.upgradeSuite(item, installed)
+      for (const action of ['enable', 'disable', 'uninstall'] as const) {
+        expect(await wrapper.vm.runInstanceAction(item, installed, action)).toBe(false)
+      }
+      for (const request of [
+        api.installSuite,
+        api.upgrade,
+        api.enableInstance,
+        api.disableInstance,
+        api.uninstallInstance,
+        healthRequest,
+        startService,
+      ]) {
+        expect(request).not.toHaveBeenCalled()
+      }
+      expect((await wrapper.vm.importSuite(new File(['suite'], 'suite.vsp'))).valid).toBe(true)
+      if (dockerStatus !== 'notRunning') await wrapper.vm.docker.start()
+      expect(startService).not.toHaveBeenCalled()
+      wrapper.unmount()
+    },
+  )
+
+  it('跨节点迟到的探测不会放行当前节点，安装引导定位到当前节点', async () => {
+    const late = deferred<unknown>()
+    statusRequest
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(response({ dockerAvailable: false, dockerStatus: 'notInstalled' }))
+    const { wrapper, nodeStore } = mountHarness()
+    expect(wrapper.vm.docker.available).toBe(false)
+    nodeStore.currentNodeId = 'node-2'
+    await flushPromises()
+    late.resolve(response({ dockerAvailable: true, dockerStatus: 'available' }))
+    await flushPromises()
+    expect(wrapper.vm.docker.status).toBe('notInstalled')
+    wrapper.vm.docker.openDocker()
+    expect(windowManager.openWindowWithPayload).toHaveBeenCalledWith('docker-manager', {
+      nodeId: 'node-2',
+    })
+    wrapper.unmount()
+  })
+
+  it('启动只作用于用户选中的节点，复检成功后恢复实例健康检查', async () => {
+    const { wrapper, nodeStore } = mountHarness()
+    await flushPromises()
+    statusRequest.mockResolvedValueOnce(
+      response({ dockerAvailable: false, dockerStatus: 'notRunning' }),
+    )
+    api.fetchSuites.mockResolvedValue(
+      response({ catalog: [suite('example')], instances: [instance('example', 'node-2')] }),
+    )
+    nodeStore.currentNodeId = 'node-2'
+    await flushPromises()
+    expect(healthRequest).not.toHaveBeenCalled()
+    startService.mockResolvedValue(response(true))
+    await Promise.all([wrapper.vm.docker.start(), wrapper.vm.docker.start()])
+    await flushPromises()
+    expect(startService).toHaveBeenCalledExactlyOnceWith('node-2')
+    expect(statusRequest).toHaveBeenLastCalledWith('node-2')
+    expect(wrapper.vm.docker.available).toBe(true)
+    expect(healthRequest).toHaveBeenCalledExactlyOnceWith('node-2')
+    wrapper.unmount()
+  })
+
+  it('状态读取失败后按故障去重，恢复、离线和窗口销毁都停止沿用旧结果', async () => {
+    statusRequest.mockResolvedValue(failedResponse)
+    const { wrapper, nodeStore } = mountHarness()
+    const error = vi.spyOn(useToastStore(), 'error')
+    await flushPromises()
+    expect(wrapper.vm.docker.status).toBe('unknown')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statusRequest).toHaveBeenCalledTimes(2)
+    expect(error).toHaveBeenCalledExactlyOnceWith('无法检测运行环境')
+    error.mockRestore()
+    statusRequest.mockResolvedValue(response({ dockerAvailable: true, dockerStatus: 'available' }))
+    await wrapper.vm.docker.recheck(true)
+    expect(wrapper.vm.docker.available).toBe(true)
+    nodeStore.currentNodeUnavailable = true
+    expect(wrapper.vm.docker.available).toBe(false)
+    statusRequest.mockClear()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statusRequest).not.toHaveBeenCalled()
+    nodeStore.currentNodeUnavailable = false
+    await flushPromises()
+    expect(wrapper.vm.docker.available).toBe(true)
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statusRequest).toHaveBeenCalledTimes(1)
   })
 
   it('有效空目录刷新失败时保留原画面，自动故障去重，手动重试独立反馈', async () => {

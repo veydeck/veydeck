@@ -8,6 +8,7 @@ import zh from '@/locales/zh'
 import { suiteRuntimeStatus } from '../suiteHealth'
 import SuiteStoragePanel from '../SuiteStoragePanel.vue'
 import SuiteDiagnostics from '../SuiteDiagnostics.vue'
+import { suiteDocker } from './suiteDocker'
 
 const mocks = vi.hoisted(() => ({
   open: vi.fn(),
@@ -149,10 +150,101 @@ describe('套件运行诊断', () => {
     expect(wrapper.find('[data-ui=suite-container]').exists()).toBe(false)
     wrapper.unmount()
   })
+  it('Docker 停止时仍可查看和统计业务目录，禁止备份，恢复后重读卷', async () => {
+    const directory = {
+      project: 'project',
+      volume: null,
+      path: '/data/suite',
+      retained: false,
+      bytes: null,
+    }
+    const volume = { ...directory, volume: 'data', path: '/data/volume' }
+    mocks.storage
+      .mockResolvedValueOnce({
+        success: true,
+        data: { items: [directory], partial: false, dockerStatus: 'notRunning' },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          items: [{ ...directory, bytes: 1024 }],
+          partial: false,
+          dockerStatus: 'notRunning',
+        },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: { items: [directory, volume], partial: false, dockerStatus: 'available' },
+      })
+    mocks.list.mockResolvedValueOnce({ success: true, data: [] })
+    const docker = suiteDocker('notRunning')
+    const wrapper = mount(SuiteStoragePanel, {
+      props: {
+        docker,
+        nodeId: 'node-2',
+        nodeName: 'N2',
+        project: 'project',
+        instance: { ...instance, status: 'disabled' },
+        offline: false,
+      },
+      global,
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('卷信息不完整')
+    expect(wrapper.get('[data-ui=suite-storage-item]').text()).toContain('/data/suite')
+    await wrapper.get('[data-ui=suite-measure]').trigger('click')
+    await flushPromises()
+    expect(mocks.storage).toHaveBeenLastCalledWith('node-2', true)
+    expect(wrapper.text()).toContain('1.0 KB')
+    expect(wrapper.get('[data-ui=suite-backup]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-ui=suite-browse]').trigger('click')
+    expect(mocks.open).toHaveBeenCalledWith(
+      'file-manager',
+      { nodeId: 'node-2', path: '/data/suite' },
+      expect.anything(),
+    )
+    await wrapper.get('[data-ui=suite-start-docker]').trigger('click')
+    expect(docker.start).toHaveBeenCalledOnce()
+    await wrapper.setProps({ docker: suiteDocker() })
+    await flushPromises()
+    expect(wrapper.find('[data-ui=suite-docker-notice]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-ui=suite-storage-item]')).toHaveLength(2)
+    expect(wrapper.get('[data-ui=suite-measure]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-ui=suite-backup]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+  it('区分 Docker 未安装与运行中卷清单不完整，不显示误导性的空数据', async () => {
+    const docker = suiteDocker('notInstalled')
+    mocks.storage
+      .mockResolvedValueOnce({
+        success: true,
+        data: { items: [], partial: false, dockerStatus: 'notInstalled' },
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        data: { items: [], partial: true, dockerStatus: 'available' },
+      })
+    const wrapper = mount(SuiteStoragePanel, {
+      props: { docker, nodeId: 'node-2', nodeName: 'N2', offline: false },
+      global,
+    })
+    await flushPromises()
+    expect(wrapper.find('[role=alert]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('未找到匹配')
+    expect(wrapper.get('[data-ui=suite-measure]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-ui=suite-open-docker]').trigger('click')
+    expect(docker.openDocker).toHaveBeenCalledOnce()
+    await wrapper.setProps({ docker: suiteDocker() })
+    await flushPromises()
+    expect(wrapper.get('[role=alert]').text()).toContain('卷信息不完整')
+    expect(wrapper.find('[data-ui=suite-docker-notice]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('统计和刷新原位更新，失败保留上次容量，切换节点丢弃迟到结果', async () => {
     const result = (path: string, bytes: number | null) => ({
       success: true,
       data: {
+        dockerStatus: 'available',
         partial: false,
         items: [{ project: 'demo', path, volume: 'data', retained: true, bytes }],
       },
@@ -167,7 +259,7 @@ describe('套件运行诊断', () => {
       )
     mocks.storage.mockResolvedValueOnce(result('/a', null))
     const wrapper = mount(SuiteStoragePanel, {
-      props: { nodeId: 'one', nodeName: 'one', offline: false },
+      props: { docker: suiteDocker(), nodeId: 'one', nodeName: 'one', offline: false },
       global,
     })
     await flushPromises()
@@ -215,11 +307,13 @@ describe('套件运行诊断', () => {
             bytes: measure ? 1024 : null,
           },
         ],
+        dockerStatus: 'available',
         partial: false,
       },
     }))
     const wrapper = mount(SuiteStoragePanel, {
       props: {
+        docker: suiteDocker(),
         nodeId: 'node-2',
         nodeName: 'N2',
         names: new Map([['demo', '主机扫描']]),
@@ -264,6 +358,7 @@ describe('套件运行诊断', () => {
         items: [
           { project: 'project', volume: 'data', path: '/data/x', retained: false, bytes: null },
         ],
+        dockerStatus: 'available',
         partial: false,
       },
     })
@@ -274,7 +369,14 @@ describe('套件运行诊断', () => {
     mocks.backup.mockResolvedValue({ success: true })
     mocks.restore.mockResolvedValue({ success: true })
     const wrapper = mount(SuiteStoragePanel, {
-      props: { nodeId: 'node-2', nodeName: 'N2', project: 'project', instance, offline: false },
+      props: {
+        docker: suiteDocker(),
+        nodeId: 'node-2',
+        nodeName: 'N2',
+        project: 'project',
+        instance,
+        offline: false,
+      },
       global,
     })
     await flushPromises()

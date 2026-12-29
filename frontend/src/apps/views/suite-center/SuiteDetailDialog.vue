@@ -17,6 +17,8 @@ import { suitesApi } from '@/api/modules/suites'
 import { suiteRuntimeStatus } from './suiteHealth'
 import SuiteStoragePanel from './SuiteStoragePanel.vue'
 import SuiteDiagnostics from './SuiteDiagnostics.vue'
+import SuiteDockerNotice from './SuiteDockerNotice.vue'
+import type { SuiteDocker } from './useSuiteDocker'
 import SuiteInstallProgress from './SuiteInstallProgress.vue'
 
 const props = defineProps<{
@@ -38,6 +40,7 @@ const props = defineProps<{
   downloading?: boolean
   busy: boolean
   nodeUnavailable: boolean
+  docker: SuiteDocker
   pollingError?: string
 }>()
 const emit = defineEmits<{
@@ -60,11 +63,12 @@ const autoEnable = ref(true)
 type DetailTab = 'overview' | 'versions' | 'diagnostics' | 'data'
 const tab = ref<DetailTab>('overview')
 const tabs: DetailTab[] = ['overview', 'diagnostics', 'data']
+const runtimeBlocked = computed(() => props.nodeUnavailable || !props.docker.available)
 /** 仅在实例意图与节点实际运行情况不符时补充说明。 */
 const mismatch = computed(() => {
   const instance = props.instance
   if (
-    props.nodeUnavailable ||
+    runtimeBlocked.value ||
     !instance ||
     !['enabled', 'installed', 'disabled'].includes(instance.status) ||
     suiteRuntimeStatus(instance, props.snapshot) !== 'abnormal'
@@ -89,7 +93,7 @@ const canUpgrade = computed(
 const canInstall = computed(
   () => !props.library && (!props.instance || canUpgrade.value) && !props.task,
 )
-watch([packageId, () => props.instance?.instanceId, () => props.nodeId], () => {
+watch([packageId, () => props.instance?.instanceId, () => props.nodeId, runtimeBlocked], () => {
   confirmed.value = false
 })
 const available = computed(
@@ -145,7 +149,7 @@ async function checkNode() {
   checking.value = false
   if (
     !props.nodeId ||
-    props.nodeUnavailable ||
+    runtimeBlocked.value ||
     !props.suite ||
     !canInstall.value ||
     !available.value.length
@@ -154,10 +158,15 @@ async function checkNode() {
   checking.value = true
   try {
     const result = await suitesApi.preflight(props.nodeId)
-    if (id === checkSequence && !result.success)
+    if (id === checkSequence && !result.success) {
       checkError.value = result.message || t('app.suiteCenter.checkError')
+      void props.docker.recheck()
+    }
   } catch {
-    if (id === checkSequence) checkError.value = t('app.suiteCenter.checkError')
+    if (id === checkSequence) {
+      checkError.value = t('app.suiteCenter.checkError')
+      void props.docker.recheck()
+    }
   } finally {
     if (id === checkSequence) checking.value = false
   }
@@ -166,7 +175,7 @@ watch(
   [
     () => props.nodeId,
     () => props.suite?.suiteId,
-    () => props.nodeUnavailable,
+    runtimeBlocked,
     canInstall,
     () => available.value.length,
   ],
@@ -177,7 +186,7 @@ const blocked = computed(
   () =>
     !selectedPackage.value ||
     props.busy ||
-    props.nodeUnavailable ||
+    runtimeBlocked.value ||
     checking.value ||
     !!checkError.value,
 )
@@ -274,8 +283,13 @@ function install() {
           </div>
         </div>
       </div>
+      <SuiteDockerNotice
+        v-if="!library && !nodeUnavailable && !docker.available && tab !== 'data'"
+        :docker="docker"
+        :centered="tab === 'diagnostics'"
+      />
       <SuiteDiagnostics
-        v-if="tab === 'diagnostics' && instance"
+        v-else-if="tab === 'diagnostics' && instance"
         :instance="instance"
         :snapshot="snapshot"
         :suite-name="displayPackage?.name || suite.name"
@@ -287,6 +301,7 @@ function install() {
       />
       <SuiteStoragePanel
         v-if="tab === 'data' && instance"
+        :docker="docker"
         :node-id="instance.nodeId"
         :node-name="nodeName"
         :project="instance.composeProjectName"
@@ -329,22 +344,19 @@ function install() {
           @retry="$emit('retry', task.taskId)"
         />
         <div class="suite-detail__actions" data-ui="suite-instance-actions">
-          <VeyButton
-            v-if="canEnable"
-            :disabled="busy || nodeUnavailable"
-            @click="$emit('enable')"
-            >{{ t('app.suiteCenter.actions.enable') }}</VeyButton
-          >
+          <VeyButton v-if="canEnable" :disabled="busy || runtimeBlocked" @click="$emit('enable')">{{
+            t('app.suiteCenter.actions.enable')
+          }}</VeyButton>
           <VeyButton
             v-if="instance?.status === 'enabled'"
-            :disabled="busy || !!task || nodeUnavailable"
+            :disabled="busy || !!task || runtimeBlocked"
             @click="$emit('disable')"
             >{{ t('app.suiteCenter.actions.disable') }}</VeyButton
           >
           <VeyButton
             v-if="instance && instance.status !== 'upgrading'"
             type="danger"
-            :disabled="busy || !!task || nodeUnavailable"
+            :disabled="busy || !!task || runtimeBlocked"
             data-ui="suite-uninstall-action"
             @click="$emit('uninstall')"
             >{{ t('app.suiteCenter.actions.uninstall') }}</VeyButton
@@ -396,7 +408,7 @@ function install() {
       </div>
       <VeyButton
         v-if="!library && instance?.status === 'upgrading' && upgradeTask?.status === 'pending'"
-        :disabled="busy || nodeUnavailable"
+        :disabled="busy || runtimeBlocked"
         data-ui="suite-resume"
         @click="$emit('upgrade')"
         >{{ t('app.suiteCenter.resume') }}</VeyButton
@@ -414,13 +426,13 @@ function install() {
       >
         <div v-if="!available.length">{{ t('app.suiteCenter.noVersion') }}</div>
         <div v-else-if="nodeUnavailable">{{ t('app.suiteCenter.nodeUnavailable') }}</div>
-        <div v-else-if="checkError" role="alert">
+        <div v-else-if="docker.available && checkError" role="alert">
           {{ checkError }}
           <VeyButton size="small" @click="checkNode">{{
             t('app.suiteCenter.retryCheck')
           }}</VeyButton>
         </div>
-        <div v-else-if="!confirmed" aria-live="polite">
+        <div v-else-if="docker.available && !confirmed" aria-live="polite">
           {{ t(checking ? 'app.suiteCenter.check' : 'app.suiteCenter.ready') }}
         </div>
         <div v-if="available.length && !selectedPackage" role="alert">

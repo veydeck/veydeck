@@ -23,6 +23,7 @@ pub(in crate::api::docker) async fn upgrade(
         validate_agent_access(request.target.agent_access.as_ref())?;
         let _guard = suite_lifecycle::change_guard()?;
         let _lock = suite_lifecycle::project_guard(project).await;
+        require_suite_docker(&state).await?;
         let result = switch(&state, &request).await;
         // 文件仍在备份目录时不能让主控解除升级锁，重试将再次执行恢复。
         if suite_project_dir(project)

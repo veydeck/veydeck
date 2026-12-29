@@ -1,6 +1,7 @@
 //! 节点套件的只读快照。容器状态与用户设定的启停意图分别返回。
 use super::*;
 use crate::models::docker::DockerContainerState;
+use veydeck_contracts::types::DockerServiceStatus;
 
 /// 只返回排障必需的容器字段，避免把环境变量、命令及挂载凭据发给浏览器。
 #[derive(Serialize)]
@@ -28,6 +29,8 @@ pub(in crate::api::docker) async fn health(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Response> {
     let projects = registered(&state).await?;
+    // 定时健康检查可能先于前端探测发现停机，不能复用旧客户端触发 socket 激活。
+    require_suite_docker(&state).await?;
     let docker = state.docker_client().await?;
     let rows = docker
         .list_containers(Some(
@@ -135,6 +138,15 @@ struct StorageItem {
     bytes: Option<u64>,
 }
 
+/// 卷清单的完整性和引擎可用性分开表达，宿主机目录无需依赖 Docker。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageSnapshot {
+    items: Vec<StorageItem>,
+    docker_status: DockerServiceStatus,
+    partial: bool,
+}
+
 /// 采用文件系统实际分配空间，不跨挂载点，不跟随目录中的链接。
 async fn disk_usage(path: &FsPath) -> Option<u64> {
     if !path.is_absolute() || !tokio::fs::symlink_metadata(path).await.ok()?.is_dir() {
@@ -181,19 +193,41 @@ pub(in crate::api::docker) async fn storage(
             bytes: None,
         });
     }
-    let volumes = async {
-        let docker = state.docker_client().await?;
-        Ok::<_, ApiError>(
-            docker
-                .list_volumes(Some(query_parameters::ListVolumesOptions::default()))
-                .await?,
-        )
-    }
-    .await;
-    let partial = volumes
-        .as_ref()
-        .map_or(true, |v| v.warnings.as_ref().is_some_and(|w| !w.is_empty()));
-    if let Ok(response) = volumes {
+    let docker_status = state.docker_status().await;
+    let snapshot = storage_snapshot(&state, &projects, items, docker_status, query.measure).await;
+    Ok(ApiResponse::success_with_raw("Suite storage", snapshot).into_response())
+}
+
+/// 在已验证的业务目录上补充可用的卷及容量，只在引擎正常却未完整读取卷时标记 partial。
+async fn storage_snapshot(
+    state: &AppState,
+    projects: &BTreeSet<String>,
+    mut items: Vec<StorageItem>,
+    mut docker_status: DockerServiceStatus,
+    measure: bool,
+) -> StorageSnapshot {
+    let mut partial = false;
+    if docker_status == DockerServiceStatus::Available {
+        let volumes = async {
+            let docker = state.docker_client().await?;
+            Ok::<_, ApiError>(
+                docker
+                    .list_volumes(Some(query_parameters::ListVolumesOptions::default()))
+                    .await?,
+            )
+        }
+        .await;
+        let response = match volumes {
+            Ok(response) => {
+                partial = response.warnings.as_ref().is_some_and(|w| !w.is_empty());
+                response
+            }
+            Err(_) => {
+                docker_status = state.docker_status().await;
+                partial = docker_status == DockerServiceStatus::Available;
+                Default::default()
+            }
+        };
         for volume in response.volumes.unwrap_or_default() {
             let Some(project) = volume.labels.get("com.docker.compose.project") else {
                 continue;
@@ -222,7 +256,7 @@ pub(in crate::api::docker) async fn storage(
         }
     }
     items.sort_by(|a, b| (&a.project, &a.volume).cmp(&(&b.project, &b.volume)));
-    if query.measure {
+    if measure {
         // 整次请求共享时间预算，超时只影响未完成的容量统计。
         let _ = timeout(Duration::from_secs(8), async {
             let sizes = if items.iter().any(|item| item.volume.is_some())
@@ -243,15 +277,57 @@ pub(in crate::api::docker) async fn storage(
         })
         .await;
     }
-    Ok(
-        ApiResponse::success_with_raw("Suite storage", json!({"items":items,"partial":partial}))
-            .into_response(),
-    )
+    StorageSnapshot {
+        items,
+        docker_status,
+        partial,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 引擎不可用时不尝试读卷，仍能统计已确认归属的业务目录。
+    #[tokio::test]
+    async fn unavailable_engine_preserves_directory_measurement() {
+        let state = crate::test_support::setup_test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("example"), b"data")
+            .await
+            .unwrap();
+        for status in [
+            DockerServiceStatus::NotInstalled,
+            DockerServiceStatus::NotRunning,
+            DockerServiceStatus::Masked,
+            DockerServiceStatus::PermissionDenied,
+            DockerServiceStatus::Unknown,
+        ] {
+            let directory = StorageItem {
+                project: "example".into(),
+                path: dir.path().to_owned(),
+                retained: true,
+                volume: None,
+                bytes: None,
+            };
+            let snapshot = storage_snapshot(
+                &state,
+                &BTreeSet::new(),
+                vec![directory],
+                status.clone(),
+                true,
+            )
+            .await;
+            assert_eq!(snapshot.docker_status, status);
+            assert!(!snapshot.partial);
+            assert_eq!(snapshot.items.len(), 1);
+            assert!(snapshot.items[0].bytes.is_some());
+            assert_eq!(
+                *state.docker_status.read().await,
+                DockerServiceStatus::NotInstalled
+            );
+        }
+    }
 
     /// 启动独立测试项目，通过真实 Agent 鉴权路由核对健康、容量和卸载保留状态。
     #[tokio::test]

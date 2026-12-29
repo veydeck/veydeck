@@ -399,6 +399,14 @@ const en = {
       reading: 'Reading node data…',
       readError: 'Could not read node data. Check the Agent and Docker and retry.',
       partialData: 'Volume information is incomplete. Check Docker and refresh.',
+      dockerChecking: 'Checking Docker on this node…',
+      dockerInstallHint:
+        'Install Docker to run suites on this node. You can still browse the catalog and manage local packages.',
+      dockerStartHint: 'Start Docker to manage suite instances and volumes on this node.',
+      dockerStartFailed: 'Could not start Docker. Check the service on this node.',
+      dockerReadOnly:
+        'Only verified data directories are shown. Volumes, backups and restores require Docker.',
+      openDocker: 'Open Docker',
       noData: 'No matching named volumes or data directories.',
       directory: 'Data directory',
       sizeUnknown: 'Size unknown',
@@ -645,6 +653,7 @@ const en = {
         available: 'Docker is running normally',
         notInstalled: 'Docker environment not detected',
         notRunning: 'Docker service is not running',
+        masked: 'Docker service is masked',
         permissionDenied: 'No permission to access Docker service',
         unknown: 'Docker service status unknown',
       },
@@ -676,6 +685,8 @@ const en = {
         notDetectedDesc:
           'Install Docker Engine on this node to manage containers, images and Compose projects.',
         stoppedHint: 'Docker is installed. Start the service to manage resources on this node.',
+        maskedHint:
+          'The system prevents docker.service from starting. Check the service policy with your administrator and try again.',
         permissionHint: 'Check Agent access to /var/run/docker.sock, then check again.',
         unknownHint: 'Check the node connection and Docker service, then try again.',
         retry: 'Check again',

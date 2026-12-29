@@ -4,6 +4,15 @@
  * 注意：TS 类型是手动映射的，可能和 Rust 类型存在微小差异。
  */
 
+/** Agent 探测到的引擎状态。禁用开机自启不影响已经运行的引擎。 */
+export type DockerServiceStatus =
+  | 'available'
+  | 'notInstalled'
+  | 'notRunning'
+  | 'masked'
+  | 'permissionDenied'
+  | 'unknown'
+
 interface OciPlatform {
   /** The CPU architecture, for example `amd64` or `ppc64`. */
   architecture?: string

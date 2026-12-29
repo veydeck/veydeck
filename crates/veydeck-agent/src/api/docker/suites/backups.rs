@@ -45,6 +45,7 @@ async fn resolve(state: &AppState, r: &Resource) -> ApiResult<PathBuf> {
             "Stop the matching suite version first".into(),
         ));
     }
+    require_suite_docker(state).await?;
     let docker = state.docker_client().await?;
     let path = if let Some(name) = &r.volume {
         validate_id("volume", name)?;

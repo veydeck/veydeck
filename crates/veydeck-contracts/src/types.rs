@@ -21,6 +21,8 @@ pub enum DockerServiceStatus {
     Available,
     NotInstalled,
     NotRunning,
+    /// 服务已被 systemd 屏蔽，不允许直接启动。
+    Masked,
     PermissionDenied,
     #[default]
     Unknown,

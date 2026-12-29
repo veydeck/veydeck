@@ -16,11 +16,14 @@ import type {
   SuiteBackupResource,
 } from '@/api/interface/suites'
 import { formatBytes } from '@/utils/units'
+import SuiteDockerNotice from './SuiteDockerNotice.vue'
+import type { SuiteDocker } from './useSuiteDocker'
 
 const props = defineProps<{
   nodeId: string
   nodeName: string
   offline: boolean
+  docker: SuiteDocker
   names?: Map<string, string>
   icons?: Map<string, string>
   project?: string
@@ -38,7 +41,12 @@ let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 const error = ref(false)
 const partial = ref(false)
 const retainedOnly = ref(false)
-const visible = computed(() => items.value.filter((item) => !retainedOnly.value || item.retained))
+const visible = computed(() =>
+  items.value.filter(
+    (item) => (props.docker.available || !item.volume) && (!retainedOnly.value || item.retained),
+  ),
+)
+const readOnly = computed(() => props.offline || !props.docker.available)
 const backups = ref<SuiteBackup[]>([])
 const volumeNames = computed(() => {
   const volumes = new Map<string, Set<string>>()
@@ -84,7 +92,7 @@ async function readBackups() {
 }
 /** 恢复需要用户再次确认，提交后刷新快照以显示自动保留的恢复点。 */
 async function changeData(volume: string | null, id?: string) {
-  if (!stopped.value || props.offline || writing.value || !props.instance) return
+  if (!stopped.value || readOnly.value || writing.value || !props.instance) return
   if (id && confirmRestore.value !== id) {
     confirmRestore.value = id
     return
@@ -103,7 +111,10 @@ async function changeData(volume: string | null, id?: string) {
       await Promise.all([readBackups(), load()])
     }
   } catch {
-    if (token === identity) toast.error(t('app.suiteCenter.backupError'))
+    if (token === identity) {
+      toast.error(t('app.suiteCenter.backupError'))
+      void props.docker.recheck()
+    }
   } finally {
     if (token === identity) writing.value = false
   }
@@ -127,13 +138,14 @@ watch(
 )
 /** 同步刷新目录归属与备份记录。 */
 function refresh() {
-  if (busy.value) return
+  if (busy.value || props.offline) return
   void load()
   void readBackups()
 }
 let sequence = 0
 /** 同一上下文保留快照，只有最新请求可以更新列表和结束反馈。 */
 async function load(measure = false) {
+  if (props.offline || (measure && !visible.value.length)) return
   const current = ++sequence
   clearTimeout(feedbackTimer)
   delayed.value = false
@@ -145,6 +157,8 @@ async function load(measure = false) {
     const result = await dockerApi.forNode(props.nodeId).suiteStorage(measure)
     if (current !== sequence) return
     if (!result.success || !result.data) throw new Error(result.message)
+    // 读取卷期间引擎可能已启停。重新探测，避免旧快照直接覆盖更晚的节点状态。
+    if (props.docker.status !== result.data.dockerStatus) void props.docker.recheck()
     const next = result.data.items.filter((i) => !props.project || i.project === props.project)
     // 普通刷新不计算容量，同一路径保留上次统计值，新资源仍显示未统计。
     const previous = new Map(items.value.map((item) => [resourceKey(item), item]))
@@ -190,9 +204,17 @@ watch(
     delayed.value = loaded.value = error.value = partial.value = false
     items.value = []
     retainedOnly.value = false
-    if (!props.offline) void load()
+    if (!props.offline && props.docker.status !== 'checking') void load()
   },
   { immediate: true },
+)
+/** 引擎恢复后重新查询卷；停用时仅保留可确认归属的业务目录。 */
+watch(
+  () => props.docker.status,
+  (status) => {
+    confirmRestore.value = ''
+    if (!props.offline && status !== 'checking') void load()
+  },
 )
 /** 复制实际资源路径，剪贴板不可用时保留可手动选择的路径文本。 */
 async function copyPath(path: string) {
@@ -234,8 +256,8 @@ function browse(path: string) {
           @click="refresh"
         />
         <VeyButton
-          :disabled="offline || delayed || !items.length"
-          :aria-disabled="offline || busy || !items.length"
+          :disabled="offline || delayed || !visible.length"
+          :aria-disabled="offline || busy || !visible.length"
           :aria-busy="request === 'measure'"
           data-ui="suite-measure"
           @click="!busy && load(true)"
@@ -245,6 +267,11 @@ function browse(path: string) {
     </header>
     <div class="workspace-list" data-slot="suite-storage-list">
       <div role="status" v-if="offline">{{ t('app.suiteCenter.nodeUnavailable') }}</div>
+      <SuiteDockerNotice
+        v-else-if="!docker.available"
+        :docker="docker"
+        :centered="!visible.length && !backups.length"
+      />
       <div role="alert" v-else-if="error || partial">
         {{ t(error ? 'app.suiteCenter.readError' : 'app.suiteCenter.partialData') }}
       </div>
@@ -257,11 +284,13 @@ function browse(path: string) {
         <div v-for="n in 3" :key="n" class="workspace-item" />
       </div>
       <VeyEmpty
-        v-if="loaded && !partial && !visible.length"
+        v-if="!readOnly && loaded && !partial && !visible.length"
         icon="database"
         :description="t('app.suiteCenter.noData')"
       />
-      <small v-if="instance && items.length">{{ t('app.suiteCenter.backupNote') }}</small>
+      <small v-if="!readOnly && instance && items.length">{{
+        t('app.suiteCenter.backupNote')
+      }}</small>
 
       <div v-if="writing" role="status">{{ t('app.suiteCenter.backupBusy') }}</div>
       <article
@@ -310,7 +339,7 @@ function browse(path: string) {
             v-if="instance"
             data-ui="suite-backup"
             size="small"
-            :disabled="!stopped || writing || offline"
+            :disabled="!stopped || writing || readOnly"
             @click="changeData(item.volume)"
             >{{ t('app.suiteCenter.backup') }}</VeyButton
           >
@@ -343,7 +372,9 @@ function browse(path: string) {
           <VeyButton
             data-ui="suite-restore"
             size="small"
-            :disabled="!stopped || writing || offline || row.resource.version !== instance?.version"
+            :disabled="
+              !stopped || writing || readOnly || row.resource.version !== instance?.version
+            "
             @click="changeData(row.resource.volume, row.id)"
             >{{
               t(
@@ -361,7 +392,13 @@ function browse(path: string) {
     </div>
     <div class="storage-note" data-slot="suite-storage-note">
       <VeyIcon name="info" :size="16" decorative />
-      <span>{{ t('app.suiteCenter.dataNote') }}</span>
+      <span>{{
+        t(
+          !offline && !docker.available
+            ? 'app.suiteCenter.dockerReadOnly'
+            : 'app.suiteCenter.dataNote',
+        )
+      }}</span>
     </div>
   </section>
 </template>

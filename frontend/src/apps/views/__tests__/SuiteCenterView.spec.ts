@@ -13,6 +13,7 @@ import en from '@/locales/en'
 import zh from '@/locales/zh'
 import SuiteCenterView from '@/apps/views/SuiteCenterView.vue'
 import SuiteDetailDialog from '@/apps/views/suite-center/SuiteDetailDialog.vue'
+import { suiteDocker } from '@/apps/views/suite-center/__tests__/suiteDocker'
 
 const state = vi.hoisted(() => ({
   value: {} as Record<string, unknown>,
@@ -27,7 +28,10 @@ vi.mock('@/api/modules/suites', () => ({
 vi.mock('@/api/modules/docker', () => ({
   dockerApi: {
     forNode: () => ({
-      suiteStorage: async () => ({ success: true, data: { items: [], partial: false } }),
+      suiteStorage: async () => ({
+        success: true,
+        data: { items: [], partial: false, dockerStatus: 'available' },
+      }),
     }),
   },
 }))
@@ -101,6 +105,7 @@ const installingTask: SuiteInstallTaskResponse = {
 
 function setupState() {
   state.value = {
+    docker: suiteDocker(),
     activeOperations: ref({}),
     health: ref({}),
     upgrades: ref({}),
@@ -147,6 +152,53 @@ describe('SuiteCenterView', () => {
   beforeEach(() => {
     localStorage.clear()
     setupState()
+  })
+
+  it.each([
+    ['notInstalled', '未检测到 Docker 环境'],
+    ['notRunning', 'Docker 服务未运行'],
+    ['masked', 'Docker 服务已被系统屏蔽'],
+    ['permissionDenied', '无权限访问 Docker 服务'],
+    ['unknown', 'Docker 服务状态未知'],
+  ] as const)('按 %s 提供处理引导，保留浏览和导入，禁用安装', async (status, title) => {
+    const docker = suiteDocker(status)
+    state.value.docker = docker
+    const wrapper = mountView()
+    const notice = wrapper.get('[data-ui=suite-docker-notice]')
+    expect(notice.text()).toContain(title)
+    expect(wrapper.get('[data-slot=scanner] [data-ui=suite-status]').text()).toBe('未安装')
+    expect(wrapper.get('[data-slot=protocol] [data-ui=suite-status]').text()).toBe('运行状态未知')
+    expect(notice.find('[data-ui=suite-open-docker]').exists()).toBe(status === 'notInstalled')
+    expect(notice.find('[data-ui=suite-start-docker]').exists()).toBe(status === 'notRunning')
+    await notice.get('[data-ui=suite-recheck-docker]').trigger('click')
+    expect(docker.recheck).toHaveBeenCalledWith(true)
+    expect(wrapper.get('[data-ui=suite-import]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-ui=suite-card][data-slot=scanner] button').trigger('click')
+    expect(wrapper.get('[data-ui=suite-install-action]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('被系统屏蔽时本地套件管理不受影响', async () => {
+    state.value.docker = suiteDocker('masked')
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=suite-library]').trigger('click')
+    expect(wrapper.find('[data-ui=suite-docker-notice]').exists()).toBe(false)
+    expect(wrapper.get('[data-ui=suite-import]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('被系统屏蔽时禁用实例操作和容器诊断', async () => {
+    state.value.docker = suiteDocker('masked')
+    const wrapper = mountView()
+    await wrapper.get('[data-ui=suite-card][data-slot=protocol] button').trigger('click')
+    const detail = wrapper.get('[data-slot=suite-detail-content]')
+    const actions = detail.findAll('[data-ui=suite-instance-actions] button')
+    expect(actions).toHaveLength(2)
+    for (const action of actions) expect(action.attributes('disabled')).toBeDefined()
+    await detail.get('[data-ui=suite-tab-diagnostics]').trigger('click')
+    expect(detail.get('[data-ui=suite-docker-notice]').text()).toContain('系统禁止启动')
+    expect(detail.find('[data-ui=suite-refresh-health]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it.each(['enabled', 'error'])('加载完成后定位通知对应的 %s 实例', async (status) => {

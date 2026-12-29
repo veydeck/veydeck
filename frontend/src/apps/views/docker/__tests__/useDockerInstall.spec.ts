@@ -61,7 +61,7 @@ describe('Docker 安装流程', () => {
     vi.useRealTimers()
   })
 
-  it.each(['notInstalled', 'notRunning', 'unknown', 'permissionDenied'])(
+  it.each(['notInstalled', 'notRunning', 'masked', 'unknown', 'permissionDenied'])(
     '仅为对应状态展示安装或启动操作：%s',
     async (dockerStatusCode) => {
       const wrapper = mount(DockerInstallConsole, {
