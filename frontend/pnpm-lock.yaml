@@ -189,14 +189,14 @@ importers:
         specifier: 0.1.0
         version: 0.1.0
       '@veydeck/suite-sdk':
-        specifier: 0.2.0-beta.1
-        version: 0.2.0-beta.1
+        specifier: 0.2.0
+        version: 0.2.0
       '@veydeck/tokens':
-        specifier: 0.2.0-beta.1
-        version: 0.2.0-beta.1
+        specifier: 0.2.0
+        version: 0.2.0
       '@veydeck/vue':
-        specifier: 0.2.0-beta.1
-        version: 0.2.0-beta.1(vue@3.5.42(typescript@6.0.3))
+        specifier: 0.2.0
+        version: 0.2.0(vue@3.5.42(typescript@6.0.3))
       '@xterm/addon-fit':
         specifier: ^0.11.0
         version: 0.11.0
@@ -752,17 +752,17 @@ packages:
   '@veydeck/icons@0.1.0':
     resolution: {integrity: sha512-jDnf4tEFwZFgdWJ5fG7YWbPdsuL3VhIWBC8rWU2AvzH6ZJvgtz+/beNSSN4ieiAHjrAT8I2+tJiygz63L6p7vw==}
 
-  '@veydeck/locale@0.1.0':
-    resolution: {integrity: sha512-OLHcDuRDJzjsgUv8hXlxnrk07AXHLombbJXMxl1XEu8w5TCSCptHJGX3WQ6OjVa+aN4cd+tY8fv8w2VHadES+w==}
+  '@veydeck/locale@0.2.0':
+    resolution: {integrity: sha512-WEnrR2xM18JKXW/h9A96u1nNY0feTtcCbJ38HTatWpEViPs0SeVvB8YfbyhoHtiSS0F00dIwGpZ/Bdt6254VpA==}
 
-  '@veydeck/suite-sdk@0.2.0-beta.1':
-    resolution: {integrity: sha512-weGG9bxr92qHrDv1lGWTeNmk88Cd5coLg9dipKE6wQ5NKMWKzm2RMAHCj8qa3WqD99+dI5ecBzd2D8CD7s7hww==}
+  '@veydeck/suite-sdk@0.2.0':
+    resolution: {integrity: sha512-EdMz13toAmXkbl60qJ2NLO90FF7nVwqMU5JeoJ4Cv3C10lBUkFq27P/TjKOm3GMi62wyIuTlPDfBWcAo0xy9Xg==}
 
-  '@veydeck/tokens@0.2.0-beta.1':
-    resolution: {integrity: sha512-riPc5Eje5n694rXK9OTtaoyQeNnaOMamfl/NVg5nwaKsm7yNTpssrZHsHmjE6Gq2nB0TGMygJ5HUvAotLdXkBw==}
+  '@veydeck/tokens@0.2.0':
+    resolution: {integrity: sha512-HPiBw4avTaw3XuVxgE4EzcJ+yXmMDaUmqK6/g1DBspeaIM2tRHBkvsWDvBkbJQLIwkQRV4B4Fj55eWdcDT8ZZg==}
 
-  '@veydeck/vue@0.2.0-beta.1':
-    resolution: {integrity: sha512-el2inC3G7/3WBvO2x1139VfQvphe7YGyrU85hTOa1jWiwAomDkULhslMLRB/eltmWL6sD+Ti4+k7jPpobfLzoQ==}
+  '@veydeck/vue@0.2.0':
+    resolution: {integrity: sha512-7LH6DLoXlFgr1LIx6EZvq5jZ6XYKGtlOqAFxlVJAmM7BpDmbgCQOZrLOhH/y4cvHMlI0b4hauSO2uVZhQ4MLhA==}
     peerDependencies:
       vue: ^3.0.0
 
@@ -2733,17 +2733,17 @@ snapshots:
 
   '@veydeck/icons@0.1.0': {}
 
-  '@veydeck/locale@0.1.0': {}
+  '@veydeck/locale@0.2.0': {}
 
-  '@veydeck/suite-sdk@0.2.0-beta.1': {}
+  '@veydeck/suite-sdk@0.2.0': {}
 
-  '@veydeck/tokens@0.2.0-beta.1': {}
+  '@veydeck/tokens@0.2.0': {}
 
-  '@veydeck/vue@0.2.0-beta.1(vue@3.5.42(typescript@6.0.3))':
+  '@veydeck/vue@0.2.0(vue@3.5.42(typescript@6.0.3))':
     dependencies:
       '@veydeck/icons': 0.1.0
-      '@veydeck/locale': 0.1.0
-      '@veydeck/tokens': 0.2.0-beta.1
+      '@veydeck/locale': 0.2.0
+      '@veydeck/tokens': 0.2.0
       vue: 3.5.42(typescript@6.0.3)
 
   '@vitejs/plugin-vue@6.0.8(vite@8.4.2(@types/node@25.9.6)(jiti@2.7.0))(vue@3.5.42(typescript@6.0.3))':
